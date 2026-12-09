@@ -121,14 +121,15 @@ modulo(const uint32_t *spv, size_t tam)
 
 /* Render pass de un color (+ profundidad opcional), con borrado */
 static VkRenderPass
-render_pass(bool z)
+render_pass(int z)   /* 0 solo color; 1 + D16; 2 + D24S8 (con plantilla) */
 {
    VkAttachmentDescription at[2] = {
       { 0, FMT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
         VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL },
-      { 0, VK_FORMAT_D16_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
-        VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      { 0, z == 2 ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D16_UNORM, VK_SAMPLE_COUNT_1_BIT,
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        z == 2 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
    };
    VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
@@ -151,6 +152,8 @@ struct pipe_cfg {
    int cara;        /* 0 sin eliminar caras; 1 elimina traseras con frontal horaria; 2 antihoraria */
    VkPipelineLayout pl;
    VkRenderPass rp;
+   bool mezcla;     /* color = 0.5·nuevo + 0.5·anterior (constantes de mezcla) */
+   int plantilla;   /* 1: escribe 1 en la plantilla; 2: dibuja solo donde vale 1 */
 };
 
 static VkPipeline
@@ -167,6 +170,15 @@ tuberia(const struct pipe_cfg *c)
       va[0] = (VkVertexInputAttributeDescription){ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 };
    }
    VkPipelineColorBlendAttachmentState blend = { .colorWriteMask = 0xf };
+   if (c->mezcla)
+      blend = (VkPipelineColorBlendAttachmentState){ .blendEnable = true,
+         .srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR,
+         .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, .colorBlendOp = VK_BLEND_OP_ADD,
+         .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+         .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = 0xf };
+   VkStencilOpState so = { VK_STENCIL_OP_KEEP, c->plantilla == 1 ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP,
+                           VK_STENCIL_OP_KEEP,
+                           c->plantilla == 1 ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, 0xff, 0xff, 1 };
    VkPipeline p;
    MIRA(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
@@ -198,10 +210,11 @@ tuberia(const struct pipe_cfg *c)
            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
         .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-           .depthTestEnable = c->z, .depthWriteEnable = c->z, .depthCompareOp = VK_COMPARE_OP_LESS },
+           .depthTestEnable = c->z, .depthWriteEnable = c->z, .depthCompareOp = VK_COMPARE_OP_LESS,
+           .stencilTestEnable = c->plantilla != 0, .front = so, .back = so },
         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-           .attachmentCount = 1, .pAttachments = &blend },
+           .attachmentCount = 1, .pAttachments = &blend, .blendConstants = { 0.5f, 0.5f, 0.5f, 0.5f } },
         .layout = c->pl, .renderPass = c->rp }, NULL, &p));
    vkDestroyShaderModule(dev, vs, NULL);
    vkDestroyShaderModule(dev, fs, NULL);
@@ -362,16 +375,32 @@ p_borrado(void)
 static int
 p_geometria(const char *nombre)
 {
-   const bool z = !strcmp(nombre, "profundidad"), idx = !strcmp(nombre, "indices");
+   const bool z = !strcmp(nombre, "profundidad");
+   bool idx = !strcmp(nombre, "indices");
    /* El triángulo 0 va (0,0) → (64,0) → (0,64) en la ventana (Y abajo): en Vulkan es horario */
    const int cara = !strcmp(nombre, "cara_cw") ? 1 : !strcmp(nombre, "cara_ccw") ? 2 : 0;
    const bool sec = !strcmp(nombre, "secundario");   /* el dibujo va en un command buffer secundario */
+   const bool mez = !strcmp(nombre, "mezcla"), pla = !strcmp(nombre, "plantilla");
+   const bool occ = !strcmp(nombre, "consultas");   /* oclusión del cuadrado (índices) y marcas de tiempo */
+   if (occ)
+      idx = true;
+   const int zfmt = pla ? 2 : z ? 1 : 0;
    struct img c = imagen(FMT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, W, H,
                          VK_IMAGE_ASPECT_COLOR_BIT);
    struct img d = { 0 };
    if (z)
       d = imagen(VK_FORMAT_D16_UNORM, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, W, H,
                  VK_IMAGE_ASPECT_DEPTH_BIT);
+   if (pla)
+      d = imagen(VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, W, H,
+                 VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+   VkQueryPool qo = VK_NULL_HANDLE, qt = VK_NULL_HANDLE;
+   if (occ) {
+      MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+           .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1 }, NULL, &qo));
+      MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+           .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 }, NULL, &qt));
+   }
    struct buf out = buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
    struct buf vb = buffer(4096, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
    struct buf ib = buffer(256, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
@@ -393,12 +422,22 @@ p_geometria(const char *nombre)
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1,
         .pPushConstantRanges = &(VkPushConstantRange){ VK_SHADER_STAGE_VERTEX_BIT, 0, 4 } }, NULL, &pl));
-   VkRenderPass rp = render_pass(z);
-   struct pipe_cfg cfg = { tri_vert, tri_frag, sizeof(tri_vert), sizeof(tri_frag), true, false, z, cara, pl, rp };
-   VkPipeline p = tuberia(&cfg);
-   VkFramebuffer fb = framebuffer(rp, c.v, z ? d.v : VK_NULL_HANDLE);
+   VkRenderPass rp = render_pass(zfmt);
+   struct pipe_cfg cfg = { tri_vert, tri_frag, sizeof(tri_vert), sizeof(tri_frag), true, false, z, cara, pl, rp,
+                           mez, pla ? 1 : 0 };
+   VkPipeline p = tuberia(&cfg), p2 = VK_NULL_HANDLE;
+   if (pla) {
+      cfg.plantilla = 2;
+      p2 = tuberia(&cfg);
+   }
+   VkFramebuffer fb = framebuffer(rp, c.v, zfmt ? d.v : VK_NULL_HANDLE);
 
    VkCommandBuffer cb = empezar();
+   if (occ) {
+      vkCmdResetQueryPool(cb, qo, 0, 1);
+      vkCmdResetQueryPool(cb, qt, 0, 2);
+      vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qt, 0);
+   }
    VkCommandBuffer prim = cb, cb2 = VK_NULL_HANDLE;
    empezar_pase_c(cb, rp, fb, 0xff000000,
                   sec ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
@@ -417,7 +456,19 @@ p_geometria(const char *nombre)
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
    vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
    float zv = 0.5f;
-   if (z) {
+   if (mez) {
+      /* rojo y luego verde, mezclados al 50 % sobre negro */
+      vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &zv);
+      vkCmdDraw(cb, 3, 1, 3, 0);
+      vkCmdDraw(cb, 3, 1, 6, 0);
+   } else if (pla) {
+      /* el cuadrado escribe 1 en la plantilla; el triángulo rojo grande solo pinta ahí */
+      vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &zv);
+      vkCmdBindIndexBuffer(cb, ib.b, 0, VK_INDEX_TYPE_UINT16);
+      vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p2);
+      vkCmdDraw(cb, 3, 1, 3, 0);
+   } else if (z) {
       /* lejano (rojo, z 0.7) y cercano (verde, z 0.3) en un orden; luego cercano antes que lejano
        * en la otra mitad no hace falta: con LESS el verde gana siempre */
       zv = 0.3f;
@@ -429,7 +480,11 @@ p_geometria(const char *nombre)
    } else if (idx) {
       vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &zv);
       vkCmdBindIndexBuffer(cb, ib.b, 0, VK_INDEX_TYPE_UINT16);
+      if (occ)
+         vkCmdBeginQuery(cb, qo, 0, 0);
       vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+      if (occ)
+         vkCmdEndQuery(cb, qo, 0);
    } else {
       vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &zv);
       vkCmdDraw(cb, 3, 1, 0, 0);
@@ -440,19 +495,41 @@ p_geometria(const char *nombre)
       vkCmdExecuteCommands(cb, 1, &cb2);
    }
    vkCmdEndRenderPass(cb);
+   if (occ)
+      vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qt, 1);
    leer(cb, c.i, &out);
    terminar(cb);
+   int mal_q = 0;
+   if (occ) {
+      uint64_t o = 0, t[2] = { 0, 0 };
+      MIRA(vkGetQueryPoolResults(dev, qo, 0, 1, 8, &o, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+      MIRA(vkGetQueryPoolResults(dev, qt, 0, 2, 16, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+      if (o != 32 * 32 || !t[0] || t[1] <= t[0]) {
+         printf("%-12s MAL: oclusión %llu (quería 1024), tiempos %llu → %llu\n", nombre, (unsigned long long)o,
+                (unsigned long long)t[0], (unsigned long long)t[1]);
+         mal_q = 1;
+      }
+      vkDestroyQueryPool(dev, qo, NULL);
+      vkDestroyQueryPool(dev, qt, NULL);
+   }
    if (cb2)
       vkFreeCommandBuffers(dev, pool, 1, &cb2);
 
    int r;
-   if (z) {
+   if (mez) {
+      const struct pixel ps[] = { { 32, 32, 0xff408000, 2 }, { 2, 2, 0xff408000, 2 } };
+      r = comprobar(nombre, out.p, ps, 2);
+   } else if (pla) {
+      const struct pixel ps[] = { { 32, 32, 0xffff0000, 0 }, { 20, 20, 0xffff0000, 0 }, { 43, 43, 0xffff0000, 0 },
+                                  { 4, 4, 0xff000000, 0 }, { 60, 32, 0xff000000, 0 } };
+      r = comprobar(nombre, out.p, ps, 5);
+   } else if (z) {
       const struct pixel ps[] = { { 32, 32, 0xff00ff00, 0 }, { 2, 2, 0xff00ff00, 0 }, { 60, 60, 0xff00ff00, 0 } };
       r = comprobar(nombre, out.p, ps, 3);
    } else if (idx) {
       const struct pixel ps[] = { { 32, 32, 0xff0000ff, 0 }, { 20, 20, 0xff0000ff, 0 }, { 43, 43, 0xff0000ff, 0 },
                                   { 4, 4, 0xff000000, 0 }, { 60, 32, 0xff000000, 0 } };
-      r = comprobar(nombre, out.p, ps, 5);
+      r = comprobar(nombre, out.p, ps, 5) + mal_q;
    } else if (cara == 2) {
       /* horario con frontal antihoraria = trasera: no se dibuja */
       const struct pixel ps[] = { { 2, 2, 0xff000000, 0 }, { 20, 20, 0xff000000, 0 } };
@@ -466,6 +543,8 @@ p_geometria(const char *nombre)
    }
 
    vkDestroyPipeline(dev, p, NULL);
+   if (p2)
+      vkDestroyPipeline(dev, p2, NULL);
    vkDestroyFramebuffer(dev, fb, NULL);
    vkDestroyRenderPass(dev, rp, NULL);
    vkDestroyPipelineLayout(dev, pl, NULL);
@@ -473,7 +552,7 @@ p_geometria(const char *nombre)
    buffer_fin(&vb);
    buffer_fin(&ib);
    imagen_fin(&c);
-   if (z)
+   if (zfmt)
       imagen_fin(&d);
    return r;
 }
@@ -951,6 +1030,9 @@ main(int argc, char **argv)
    if (SI("inst_indices")) fallos += p_instancias("inst_indices", 1);
    if (SI("indirecto")) fallos += p_instancias("indirecto", 2);
    if (SI("indirecto_idx")) fallos += p_instancias("indirecto_idx", 3);
+   if (SI("mezcla")) fallos += p_geometria("mezcla");
+   if (SI("plantilla")) fallos += p_geometria("plantilla");
+   if (SI("consultas")) fallos += p_geometria("consultas");
    if (SI("cubo")) fallos += p_tipos("cubo", 0);
    if (SI("tex3d")) fallos += p_tipos("tex3d", 1);
    if (SI("array")) fallos += p_tipos("array", 2);

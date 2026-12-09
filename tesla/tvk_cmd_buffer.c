@@ -343,20 +343,40 @@ tvk_cmd_slot_desc(const struct tvk_desc_state *ds, const struct tvk_slot *slot, 
    return d;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t baseY, uint32_t baseZ,
-                    uint32_t gx, uint32_t gy, uint32_t gz)
+/* Lanza el grid con el estado ya emitido (también desde el envío, para los indirectos) */
+void
+tvk_emit_dispatch(struct tvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz)
 {
-   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   uint32_t *p;
+   if (!gx || !gy || !gz)
+      return;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GRIDDIM, 1);
+   p[0] = (gy << 16) | gx;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GRIDID, 1);
+   p[0] = 1;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_USER_PARAM_COUNT, 1);
+   p[0] = 1 << 8;
+
+   /* el hardware solo tiene grid de 2 dimensiones: una tanda por cada z */
+   for (uint32_t z = 0; z < gz; z++) {
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_USER_PARAM(0), 1);
+      p[0] = gz | (z << 16);
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_LAUNCH, 1);
+      p[0] = 0;
+   }
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_GRAPH_SERIALIZE, 1);
+   p[0] = 0;
+}
+
+/* Estado del cálculo: buffers, constantes, programa y bloque */
+static bool
+tvk_flush_compute(struct tvk_cmd_buffer *cmd)
+{
    struct tvk_shader *sh = cmd->cs.shader;
    uint32_t *p;
 
-   if (!sh || !gx || !gy || !gz)
-      return;
-   if (baseX || baseY || baseZ) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return;
-   }
+   if (!sh)
+      return false;
 
    /* SSBO → g[i] (+ tamaño en AUX para el compilador) */
    for (uint32_t i = 0; i < sh->ssbo_count; i++) {
@@ -423,28 +443,40 @@ tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t base
    p[0] = (1 << 16) | threads;
    p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_BLOCKDIM_LATCH, 1);
    p[0] = 1;
-   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GRIDDIM, 1);
-   p[0] = (gy << 16) | gx;
-   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GRIDID, 1);
-   p[0] = 1;
-   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_USER_PARAM_COUNT, 1);
-   p[0] = 1 << 8;
-
-   /* el hardware solo tiene grid de 2 dimensiones: una tanda por cada z */
-   for (uint32_t z = 0; z < gz; z++) {
-      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_USER_PARAM(0), 1);
-      p[0] = gz | (z << 16);
-      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_LAUNCH, 1);
-      p[0] = 0;
-   }
-   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_GRAPH_SERIALIZE, 1);
-   p[0] = 0;
+   return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
-tvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset)
+tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t baseY, uint32_t baseZ,
+                    uint32_t gx, uint32_t gy, uint32_t gz)
 {
-   /* Tesla no puede leer el tamaño del grid de memoria: haría falta esperar a la CPU */
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   if (!gx || !gy || !gz)
+      return;
+   if (baseX || baseY || baseZ) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   if (tvk_flush_compute(cmd))
+      tvk_emit_dispatch(cmd, gx, gy, gz);
+}
+
+/* Tesla no lee el tamaño del grid de memoria: se resuelve al enviar, como los draws indirectos */
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer, VkDeviceSize offset)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tvk_buffer, buf, _buffer);
+   if (!buf->mem || !tvk_flush_compute(cmd))
+      return;
+   struct tvk_cmd_indirect ind = {
+      .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
+      .ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
+      .dispatch = true,
+      .bo = &buf->mem->bo,
+      .offset = buf->offset + offset,
+      .count = 1,
+   };
+   tvk_cmd_ref_bo(cmd, ind.bo, false);
+   util_dynarray_append(&cmd->indirect, ind);
 }

@@ -69,6 +69,9 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   como nv50 para 3D): cada nivel lleva sus rebanadas seguidas y `tvk_image_layer_size(img, nivel)` da el paso entre
   rebanadas (arrays: layer_stride); `tvk_image_addr` vale para capa o rebanada (copias, blit, borrado, RT). Pruebas
   cubo, tex3d, array, tex1d.
+  DispatchIndirect igual que los draws (`tvk_cmd_indirect.dispatch`; estado en `tvk_flush_compute`, lanzamiento en
+  `tvk_emit_dispatch`); calculo.c `indirecto` con los argumentos escritos por la GPU. Pruebas mezcla, plantilla
+  (D24S8) y consultas (oclusión = 1024 muestras exactas, marcas de tiempo crecientes).
   Falta: DrawIndirectCount, storage images,
   multimuestreo, distancias de recorte, tamaño de punto, caché de shaders.
 

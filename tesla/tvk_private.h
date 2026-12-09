@@ -556,6 +556,7 @@ struct tvk_draw {
 struct tvk_cmd_indirect {
    uint32_t at;              /* palabra de cmds donde va */
    uint32_t ib_at;           /* trozos IB grabados antes */
+   bool dispatch;            /* DispatchIndirect: {x, y, z} */
    struct tvk_draw draw;     /* plantilla: primitiva e índices */
    struct tvk_bo *bo;        /* argumentos */
    uint64_t offset;
@@ -563,6 +564,7 @@ struct tvk_cmd_indirect {
 };
 
 void tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d);
+void tvk_emit_dispatch(struct tvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz);
 
 int tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
                    const struct tvk_cmd_ib *ibs, uint32_t ib_count,

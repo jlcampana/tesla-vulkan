@@ -108,9 +108,18 @@ prueba(const char *nombre, const uint32_t *spv, size_t spv_tam)
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
    vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+   struct buf ind = buffer(64, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   ind.p[0] = ind.p[1] = ind.p[2] = 0;
    if (!strcmp(nombre, "completo"))
       vkCmdDispatch(cb, ANCHO / 64, 4, 1);
-   else
+   else if (!strcmp(nombre, "indirecto")) {
+      /* los argumentos los escribe la gráfica en el mismo command buffer */
+      const uint32_t args[3] = { ANCHO / 64, 4, 1 };
+      vkCmdUpdateBuffer(cb, ind.b, 0, sizeof(args), args);
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                           0, 0, NULL, 0, NULL, 0, NULL);
+      vkCmdDispatchIndirect(cb, ind.b, 0);
+   } else
       vkCmdDispatch(cb, 16, 1, 1);
    MIRA(vkEndCommandBuffer(cb));
 
@@ -125,7 +134,7 @@ prueba(const char *nombre, const uint32_t *spv, size_t spv_tam)
       uint32_t esperado;
       if (!strcmp(nombre, "simple"))
          esperado = i;
-      else if (!strcmp(nombre, "completo"))
+      else if (!strcmp(nombre, "completo") || !strcmp(nombre, "indirecto"))
          esperado = i < N ? ((a.p[i] * 5 + 1000) ^ 0x5a5a5a5a) : 0xdeadbeef;
       else
          esperado = a.p[(i & ~63u) + 63 - (i & 63)];
@@ -147,6 +156,8 @@ prueba(const char *nombre, const uint32_t *spv, size_t spv_tam)
    vkDestroyDescriptorSetLayout(dev, dsl, NULL);
    struct buf *bs[] = { &a, &b, &u };
    for (int i = 0; i < 3; i++) { vkDestroyBuffer(dev, bs[i]->b, NULL); vkFreeMemory(dev, bs[i]->m, NULL); }
+   vkDestroyBuffer(dev, ind.b, NULL);
+   vkFreeMemory(dev, ind.m, NULL);
    return mal != 0;
 }
 
@@ -205,6 +216,7 @@ main(int argc, char **argv)
    if (!solo || !strcmp(solo, "simple")) fallos += prueba("simple", simple, sizeof(simple));
    if (!solo || !strcmp(solo, "completo")) fallos += prueba("completo", completo, sizeof(completo));
    if (!solo || !strcmp(solo, "compartida")) fallos += prueba("compartida", compartida, sizeof(compartida));
+   if (!solo || !strcmp(solo, "indirecto")) fallos += prueba("indirecto", completo, sizeof(completo));
 
    vkDestroyCommandPool(dev, pool, NULL);
    vkDestroyDevice(dev, NULL);

@@ -200,6 +200,10 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    util_dynarray_init(&tmp->ibs, NULL);
    for (uint32_t k = 0; k < ind->count; k++) {
       const uint32_t *a = (const uint32_t *)((const char *)bo->map + ind->offset + (uint64_t)k * ind->stride);
+      if (ind->dispatch) {
+         tvk_emit_dispatch(tmp, a[0], a[1], a[2]);
+         continue;
+      }
       struct tvk_draw d = ind->draw;
       d.count = a[0];
       d.instances = a[1];
