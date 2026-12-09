@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Compila las pruebas del driver en el contenedor (Debian 13) y las copia al Mac mini (~/vk/).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+MAC=${MAC:-pandi@192.168.1.91}
+INC="-I/v/tesla -I/v/fuentes/mesa/include -I/v/fuentes/mesa/src -I/v/fuentes/mesa/src/nouveau/drm -I/usr/include/libdrm"
+podman run --rm -v "$PWD:/v:Z" macmini-mesa bash -euc "
+  gcc -O1 -g -Wall -o /v/fuentes/salida/memoria /v/pruebas/memoria.c -lvulkan
+  gcc -O1 -g -Wall -o /v/fuentes/salida/copia /v/pruebas/copia.c -lvulkan
+  gcc -O1 -g -Wall $INC -o /v/fuentes/salida/m2mf /v/pruebas/m2mf.c /v/tesla/tvk_drm.c -ldrm
+"
+scp -q fuentes/salida/memoria fuentes/salida/m2mf fuentes/salida/copia "$MAC":vk/

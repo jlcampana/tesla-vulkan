@@ -5,11 +5,15 @@
 #include "tvk_drm.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <xf86drm.h>
 
+#include "util/macros.h"
+
 #include "drm-uapi/nouveau_drm.h"
+#include "nvif/ioctl.h"
 
 int
 tvk_drm_getparam(int fd, uint64_t param, uint64_t *value)
@@ -99,4 +103,149 @@ tvk_bo_wait(int fd, struct tvk_bo *bo, bool write, bool no_block)
    if (drmCommandWrite(fd, DRM_NOUVEAU_GEM_CPU_PREP, &req, sizeof(req)))
       return -errno;
    return 0;
+}
+
+int
+tvk_channel_new(int fd, struct tvk_channel *chan)
+{
+   memset(chan, 0, sizeof(*chan));
+   chan->fd = fd;
+
+   struct drm_nouveau_channel_alloc req = {
+      .fb_ctxdma_handle = TVK_CTXDMA_VRAM,
+      .tt_ctxdma_handle = TVK_CTXDMA_GART,
+   };
+   if (drmCommandWriteRead(fd, DRM_NOUVEAU_CHANNEL_ALLOC, &req, sizeof(req)))
+      return -errno;
+   chan->id = req.channel;
+   chan->pushbuf_domains = req.pushbuf_domains;
+
+   struct drm_nouveau_notifierobj_alloc ntfy = {
+      .channel = chan->id,
+      .handle = TVK_NOTIFIER,
+      .size = 32,
+   };
+   if (drmCommandWriteRead(fd, DRM_NOUVEAU_NOTIFIEROBJ_ALLOC, &ntfy, sizeof(ntfy))) {
+      int ret = -errno;
+      tvk_channel_free(chan);
+      return ret;
+   }
+   chan->notifier_offset = ntfy.offset;
+   return 0;
+}
+
+int
+tvk_channel_object_new(struct tvk_channel *chan, uint32_t handle, uint32_t oclass)
+{
+   if (chan->object_count >= ARRAY_SIZE(chan->objects))
+      return -ENOSPC;
+
+   /* El kernel identifica cada objeto con un número nuestro: basta con que sea único */
+   uint64_t token = ((uint64_t)chan->id << 32) | handle;
+   struct {
+      struct nvif_ioctl_v0 ioctl;
+      struct nvif_ioctl_new_v0 new;
+   } args = {
+      .ioctl = {
+         .version = 0,
+         .type = NVIF_IOCTL_V0_NEW,
+         .route = 0xff,
+         .token = chan->id,
+      },
+      .new = {
+         .version = 0,
+         .route = NVIF_IOCTL_V0_ROUTE_NVIF,
+         .token = token,
+         .object = token,
+         .handle = handle,
+         .oclass = oclass,
+      },
+   };
+   if (drmCommandWrite(chan->fd, DRM_NOUVEAU_NVIF, &args, sizeof(args)))
+      return -errno;
+
+   chan->objects[chan->object_count++] = token;
+   return 0;
+}
+
+void
+tvk_channel_free(struct tvk_channel *chan)
+{
+   for (uint32_t i = 0; i < chan->object_count; i++) {
+      struct {
+         struct nvif_ioctl_v0 ioctl;
+         struct nvif_ioctl_del del;
+      } args = {
+         .ioctl = {
+            .version = 0,
+            .type = NVIF_IOCTL_V0_DEL,
+            .owner = NVIF_IOCTL_V0_OWNER_ANY,
+            .route = 0x00,
+            .object = chan->objects[i],
+         },
+      };
+      drmCommandWrite(chan->fd, DRM_NOUVEAU_NVIF, &args, sizeof(args));
+   }
+   chan->object_count = 0;
+
+   if (chan->id || chan->pushbuf_domains) {
+      struct drm_nouveau_channel_free req = { .channel = chan->id };
+      drmCommandWrite(chan->fd, DRM_NOUVEAU_CHANNEL_FREE, &req, sizeof(req));
+      chan->pushbuf_domains = 0;
+   }
+}
+
+int
+tvk_channel_submit(struct tvk_channel *chan, struct tvk_bo *cmd, uint32_t cmd_offset,
+                   uint32_t cmd_bytes, const struct tvk_submit_bo *bos, uint32_t bo_count)
+{
+   struct drm_nouveau_gem_pushbuf_bo *kbo = calloc(bo_count + 1, sizeof(*kbo));
+   if (!kbo)
+      return -ENOMEM;
+
+   const uint32_t all = NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART;
+   kbo[0] = (struct drm_nouveau_gem_pushbuf_bo) {
+      .handle = cmd->handle,
+      .read_domains = cmd->domain,
+      .valid_domains = all,
+      .presumed = { .valid = 1, .domain = cmd->domain, .offset = cmd->offset },
+   };
+   uint32_t n = 1;
+   for (uint32_t i = 0; i < bo_count; i++) {
+      /* El mismo BO dos veces no se puede: se juntan lectura y escritura */
+      uint32_t j;
+      for (j = 0; j < n; j++)
+         if (kbo[j].handle == bos[i].bo->handle)
+            break;
+      if (j == n) {
+         kbo[n++] = (struct drm_nouveau_gem_pushbuf_bo) {
+            .handle = bos[i].bo->handle,
+            .valid_domains = all,
+            .presumed = { .valid = 1, .domain = bos[i].bo->domain,
+                          .offset = bos[i].bo->offset },
+         };
+      }
+      if (bos[i].write)
+         kbo[j].write_domains |= bos[i].bo->domain;
+      else
+         kbo[j].read_domains |= bos[i].bo->domain;
+   }
+
+   struct drm_nouveau_gem_pushbuf_push push = {
+      .bo_index = 0,
+      .offset = cmd_offset,
+      .length = cmd_bytes,
+   };
+   struct drm_nouveau_gem_pushbuf req = {
+      .channel = chan->id,
+      .nr_buffers = n,
+      .buffers = (uintptr_t)kbo,
+      .nr_push = 1,
+      .push = (uintptr_t)&push,
+   };
+   int ret = 0;
+   if (drmCommandWriteRead(chan->fd, DRM_NOUVEAU_GEM_PUSHBUF, &req, sizeof(req)))
+      ret = -errno;
+   free(kbo);
+   return ret;
 }

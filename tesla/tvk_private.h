@@ -13,6 +13,8 @@
 #include "tvk_entrypoints.h"
 
 #include "vk_buffer.h"
+#include "vk_command_buffer.h"
+#include "util/u_dynarray.h"
 #include "vk_device.h"
 #include "vk_device_memory.h"
 #include "vk_instance.h"
@@ -24,6 +26,14 @@
 #define TVK_VENDOR_ID 0x10de
 #define TVK_MAX_MEMORY_HEAPS 2
 #define TVK_MAX_MEMORY_TYPES 3
+
+/* Subcanales y objetos de motor (los mismos números que el driver OpenGL nv50) */
+#define TVK_SUBC_3D   3
+#define TVK_SUBC_2D   4
+#define TVK_SUBC_M2MF 5
+#define TVK_SUBC_CP   6
+#define TVK_HANDLE_M2MF 0xbeef5039
+#define TVK_CLASS_M2MF  0x5039
 
 /* Cómo se reserva cada tipo de memoria que se ofrece */
 enum tvk_mem_kind {
@@ -71,6 +81,7 @@ struct tvk_queue {
 struct tvk_device {
    struct vk_device vk;
    int fd;
+   struct tvk_channel chan;
    struct tvk_queue queue;
 };
 
@@ -98,6 +109,27 @@ struct tvk_buffer {
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_buffer, vk.base, VkBuffer, VK_OBJECT_TYPE_BUFFER)
+
+struct tvk_cmd_buffer {
+   struct vk_command_buffer vk;
+   struct util_dynarray cmds;    /* uint32_t: órdenes grabadas */
+   struct util_dynarray refs;    /* struct tvk_submit_bo: BOs que usan las órdenes */
+   struct util_dynarray owned;   /* struct tvk_bo *: BOs propios (temporales y el de órdenes) */
+   struct tvk_bo *upload;
+   uint32_t upload_used;
+   struct tvk_bo *push;          /* las órdenes ya en un BO (tras vkEndCommandBuffer) */
+   uint32_t push_bytes;
+};
+
+VK_DEFINE_HANDLE_CASTS(tvk_cmd_buffer, vk.base, VkCommandBuffer, VK_OBJECT_TYPE_COMMAND_BUFFER)
+
+extern const struct vk_command_buffer_ops tvk_cmd_buffer_ops;
+
+uint32_t *tvk_cmd_space(struct tvk_cmd_buffer *cmd, uint32_t words);
+void tvk_cmd_ref_bo(struct tvk_cmd_buffer *cmd, struct tvk_bo *bo, bool write);
+VkResult tvk_cmd_upload(struct tvk_cmd_buffer *cmd, uint32_t size, uint32_t align,
+                        struct tvk_bo **bo_out, uint32_t *offset_out, void **map_out);
+void tvk_cmd_m2mf_copy(struct tvk_cmd_buffer *cmd, uint64_t dst, uint64_t src, uint64_t size);
 
 VkResult tvk_create_drm_physical_device(struct vk_instance *vk_instance,
                                         struct _drmDevice *drm_device,

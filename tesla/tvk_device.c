@@ -5,6 +5,7 @@
 #include "tvk_private.h"
 
 #include <fcntl.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "drm-uapi/nouveau_drm.h"
@@ -20,15 +21,31 @@ tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
    struct tvk_device *dev = container_of(vk_queue->base.device, struct tvk_device, vk);
 
-   /* Fase 1: todavía no se mandan órdenes a la gráfica (eso es la fase 2, GEM_PUSHBUF).
-    * Un envío sin comandos solo espera y señala. */
-   if (submit->command_buffer_count > 0)
-      return vk_queue_set_lost(vk_queue, "tesla: todavía no ejecuta comandos");
-
    VkResult result = vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
                                        VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
    if (result != VK_SUCCESS)
       return result;
+
+   /* De momento síncrono: se manda todo y se espera a que la gráfica acabe; luego se señala.
+    * El canal ejecuta en orden, así que basta con esperar al último buffer de órdenes. */
+   struct tvk_bo *last = NULL;
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      struct tvk_cmd_buffer *cmd =
+         container_of(submit->command_buffers[i], struct tvk_cmd_buffer, vk);
+      if (!cmd->push_bytes)
+         continue;
+      int ret = tvk_channel_submit(&dev->chan, cmd->push, 0, cmd->push_bytes,
+                                   util_dynarray_begin(&cmd->refs),
+                                   util_dynarray_num_elements(&cmd->refs, struct tvk_submit_bo));
+      if (ret)
+         return vk_queue_set_lost(vk_queue, "GEM_PUSHBUF: %s", strerror(-ret));
+      last = cmd->push;
+   }
+   if (last) {
+      int ret = tvk_bo_wait(dev->fd, last, true, false);
+      if (ret)
+         return vk_queue_set_lost(vk_queue, "esperando a la gráfica: %s", strerror(-ret));
+   }
 
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       result = vk_sync_signal(&dev->vk, submit->signals[i].sync,
@@ -36,6 +53,43 @@ tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       if (result != VK_SUCCESS)
          return result;
    }
+   return VK_SUCCESS;
+}
+
+/* Estado inicial del canal: objetos en sus subcanales y modo lineal de M2MF */
+static VkResult
+tvk_channel_init_state(struct tvk_device *dev)
+{
+   int ret = tvk_channel_object_new(&dev->chan, TVK_HANDLE_M2MF, TVK_CLASS_M2MF);
+   if (ret)
+      return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "objeto M2MF: %s", strerror(-ret));
+
+   struct tvk_bo bo;
+   if (tvk_bo_new(dev->fd, 4096, 0x1000, NOUVEAU_GEM_DOMAIN_GART, 0, 0, &bo))
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   if (tvk_bo_map(dev->fd, &bo)) {
+      tvk_bo_free(dev->fd, &bo);
+      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+   }
+
+   uint32_t *p = bo.map, n = 0;
+   p[n++] = tvk_pkhdr(TVK_SUBC_M2MF, 0x0000, 1);
+   p[n++] = TVK_HANDLE_M2MF;
+   p[n++] = tvk_pkhdr(TVK_SUBC_M2MF, 0x0180, 3);   /* DMA_NOTIFY, DMA_BUFFER_IN, DMA_BUFFER_OUT */
+   p[n++] = TVK_NOTIFIER;
+   p[n++] = TVK_CTXDMA_VRAM;
+   p[n++] = TVK_CTXDMA_VRAM;
+   p[n++] = tvk_pkhdr(TVK_SUBC_M2MF, 0x0200, 1);   /* LINEAR_IN */
+   p[n++] = 1;
+   p[n++] = tvk_pkhdr(TVK_SUBC_M2MF, 0x021c, 1);   /* LINEAR_OUT */
+   p[n++] = 1;
+
+   ret = tvk_channel_submit(&dev->chan, &bo, 0, n * 4, NULL, 0);
+   if (!ret)
+      ret = tvk_bo_wait(dev->fd, &bo, true, false);
+   tvk_bo_free(dev->fd, &bo);
+   if (ret)
+      return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "estado inicial: %s", strerror(-ret));
    return VK_SUCCESS;
 }
 
@@ -89,16 +143,29 @@ tvk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    vk_device_set_drm_fd(&dev->vk, dev->fd);
    dev->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+   dev->vk.command_buffer_ops = &tvk_cmd_buffer_ops;
+
+   int ret = tvk_channel_new(dev->fd, &dev->chan);
+   if (ret) {
+      result = vk_errorf(pdev, VK_ERROR_INITIALIZATION_FAILED, "CHANNEL_ALLOC: %s",
+                         strerror(-ret));
+      goto fail_fd;
+   }
+   result = tvk_channel_init_state(dev);
+   if (result != VK_SUCCESS)
+      goto fail_chan;
 
    if (pCreateInfo->queueCreateInfoCount > 0) {
       result = tvk_queue_init(dev, &dev->queue, &pCreateInfo->pQueueCreateInfos[0]);
       if (result != VK_SUCCESS)
-         goto fail_fd;
+         goto fail_chan;
    }
 
    *pDevice = tvk_device_to_handle(dev);
    return VK_SUCCESS;
 
+fail_chan:
+   tvk_channel_free(&dev->chan);
 fail_fd:
    close(dev->fd);
 fail_init:
@@ -117,6 +184,7 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (dev->queue.vk.base.device)
       tvk_queue_finish(dev, &dev->queue);
+   tvk_channel_free(&dev->chan);
    close(dev->fd);
    vk_device_finish(&dev->vk);
    vk_free(&dev->vk.alloc, dev);

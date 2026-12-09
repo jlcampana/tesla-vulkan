@@ -15,6 +15,7 @@ tvk_entrypoints = custom_target(
 )
 
 tvk_files = files(
+  'tvk_cmd_buffer.c',
   'tvk_device.c',
   'tvk_drm.c',
   'tvk_drm.h',
@@ -37,7 +38,7 @@ tvk_deps = [
 libtvk = static_library(
   'tvk',
   [tvk_entrypoints, tvk_files, sha1_h],
-  include_directories : [inc_include, inc_src],
+  include_directories : [inc_include, inc_src, include_directories('../nouveau/drm')],
   dependencies : tvk_deps,
   c_args : [no_override_init_args],
   gnu_symbol_visibility : 'hidden',
