@@ -1,0 +1,59 @@
+# tesla-vulkan — notas de desarrollo
+
+Responder siempre en español.
+
+## Reglas
+- Repo **público**: nada de datos de la red local, usuarios, contraseñas ni tokens (el equipo de pruebas va en
+  `local.env`, fuera de git).
+- No tocar el árbol de Mesa salvo `src/tesla/` (lo copia `compilar.sh`) y `parches/`: el AGENTS.md de Mesa prohíbe a la
+  IA cambiar `src/nouveau` y `src/gallium/drivers/nouveau`; el codegen nv50 se usa tal cual. Nada de MR ni comentarios
+  en Mesa.
+- Probar siempre en el hardware real (`./compilar.sh && ./desplegar.sh && pruebas/compilar-pruebas.sh`, luego
+  `./triangulo`, `./calculo` y vkcube) y mirar el dmesg.
+
+## Historia y estructura
+Decisión del usuario (2026-12-09): construir un driver Vulkan para Tesla como proyecto, aunque sea largo.
+Estudio de viabilidad en `ESTUDIO.md`. Resumen: MCP89 = chipset 0xaf, clase NVA3_3D, GLES 3.1 en nv50;
+Vulkan 1.0 casi completo es viable (cálculo sí, memoria global solo en cálculo). VM_BIND del kernel no admite Tesla →
+usar la interfaz clásica GEM_PUSHBUF (libdrm_nouveau) como el driver GL nv50. Reutilizar runtime Vulkan de Mesa y el
+compilador codegen (nv50_ir, emisor nv50); NVK y nv50 gallium como referencia. Solo se puede probar en el Mac real.
+Fuentes de linux (sparse) y mesa en `fuentes/` (fuera de git).
+Driver **«tesla»** (prefijo `tvk_`) en `tesla/`; `compilar.sh` lo copia a `src/tesla/` de Mesa (main), aplica
+`parches/` (opción `-Dvulkan-drivers=tesla`) y compila en podman Debian 13 (`Containerfile`, obra en
+`fuentes/obra`); `desplegar.sh` lo deja en el equipo de pruebas en `~/vk/tesla/` (sin root):
+`VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json`. vulkan-tools extraído sin root en `~/vk/raiz/usr/bin/`. Pruebas en
+`pruebas/`. Interfaz con el kernel propia (`tvk_drm.c`: GETPARAM, GEM_NEW, mmap, CPU_PREP), no libdrm_nouveau.
+En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesión abierta); `MAC=` o `local.env`
+(fuera de git) dicen cuál es.
+- Fase 1 hecha (2026-12-09): vulkaninfo lista «NVIDIA GeForce 320M (MCP89) (NVAF, tesla)»; memoria VRAM 256 MB
+  (+ tipo mapeable por la BAR) y GART; `pruebas/memoria.c` reserva, mapea, escribe/lee, enlaza buffers, valla (syncobj).
+- Fase 2 hecha (2026-12-09): canal (CHANNEL_ALLOC con ctxdma 0xbeef0201/0202 + notificador 0xbeef0301), objetos
+  por NVIF (route 0xff, token = canal), GEM_PUSHBUF. M2MF en el subcanal 5 (como nv50). Command buffers grabados en
+  memoria y copiados a un BO GART al terminar; envío **síncrono** (espera con CPU_PREP al último BO de órdenes y
+  luego señala). CopyBuffer/UpdateBuffer/FillBuffer (relleno = patrón + M2MF). `pruebas/m2mf.c` (sin Vulkan) y
+  `pruebas/copia.c`: 8 MiB RAM→VRAM→RAM bien, ~550 MB/s. Compilar pruebas: `pruebas/compilar-pruebas.sh`.
+- Fase 3 (cálculo) funcionando (2026-12-09): shaders con el runtime vk_shader de Mesa (`tvk_shader.c`): SPIR-V → NIR →
+  codegen nv50_ir del driver OpenGL (se compila desde `src/gallium/drivers/nouveau/codegen` sin tocarlo: el AGENTS.md de
+  Mesa prohíbe a la IA cambiar src/nouveau y src/gallium/drivers/nouveau). SSBO → ranuras g[0..14], UBO → c1..c14,
+  constantes de empuje → c0 (CB_DATA en cada dispatch), c15 = AUX. Memoria compartida desplazada 0x20 (s[0..0x14] lleva
+  el grid). Código en el segmento FP del objeto 3D (el cálculo lo toma de ahí), subido por la BAR; reparto sin liberar.
+  Descriptores (`tvk_descriptor.c`) solo de buffers, en memoria de la CPU. Clase de cálculo 0x50c0 (como nv50 en NVAF).
+  **Anillo de órdenes por dispositivo** (1 MiB GART, nunca se libera): si se libera un BO de órdenes y otro reutiliza su
+  dirección virtual, el DMA pusher lee lo antiguo (INVALID_CMD «push 00400040»). `pruebas/calculo.c` (simple, completo
+  con UBO/empuje/grid 2D, compartida con barrera) bien. Depuración: TVK_DEBUG_SHADER=1, TVK_DEBUG_PUSH=1; sin gdb en
+  el equipo de pruebas, calculo.c imprime la pila (addr2line con fuentes/salida/libvulkan_tesla.so). Falta: DispatchIndirect, scratch
+  > 256 B/hilo, imágenes/texturas, caché de shaders.
+- Fase 4 (gráficos) funcionando (2026-12-09): **vkcube --wsi wayland bien en el Mac mini** (~83 fps con MAILBOX).
+  Formatos en `tvk_format.c`; el tipo de almacenamiento (kind) va en el BO → un tipo de memoria Vulkan por kind
+  (lineal + 5 en mosaico) y cada imagen pide el suyo. Imágenes en mosaico (`tvk_image.c`, TIC/TSC escritos por la BAR
+  al crear vista/sampler), copias imagen↔buffer por M2MF (`tvk_cmd_image.c`), render passes del runtime, dibujado
+  (`tvk_cmd_draw.c`: todo el estado 3D se reemite en cada draw; índices leídos por el FIFO con una entrada IB),
+  varyings y enlace VP→FP portados de nv50_program.c. Cara frontal: el sentido del hardware ya es el de Vulkan.
+  WSI de Mesa con copia a buffer lineal exportado como dma-buf (sin modificadores), BGRA8 primero. Consultas de
+  oclusión y tiempo (`tvk_query.c`). Pruebas: `pruebas/triangulo.c` (borrado, triángulo, profundidad, índices,
+  textura, cara_cw/ccw). `TVK_DEBUG_VOLCAR=f.ppm` guarda un fotograma presentado (con la sesión bloqueada niri no
+  enseña la ventana ni deja capturar, y da 1 aviso de fotograma por segundo). `LD_PRELOAD=~/vk/pila.so` imprime la
+  pila al caerse. Imágenes y samplers separados (unidades TIC y TSC independientes, LINKED_TSC 0) e inmutables.
+  Falta: firstInstance, storage images, cubos,
+  multimuestreo, distancias de recorte, tamaño de punto, caché de shaders.
+
