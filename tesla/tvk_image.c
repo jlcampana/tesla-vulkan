@@ -48,15 +48,22 @@ tvk_image_layout(struct tvk_image *img)
       return;
    }
 
+   /* 3D: mosaico sin profundidad (cada rebanada es un 2D) y bloques de 32 filas como mucho, como
+    * nv50_tex_choose_tile_dims para 3D; los niveles llevan todas sus rebanadas */
+   const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
+   uint32_t d = is_3d ? img->vk.extent.depth : 1;
    uint64_t total = 0;
    for (uint32_t l = 0; l < img->vk.mip_levels; l++) {
       struct tvk_image_level *lvl = &img->level[l];
       lvl->offset = total;
       lvl->tile_mode = tvk_choose_tile_mode(h);
+      if (is_3d && lvl->tile_mode > 0x20)
+         lvl->tile_mode = 0x20;
       lvl->pitch = align(w * bpp, TVK_TILE_W(lvl->tile_mode));
-      total += (uint64_t)lvl->pitch * align(h, TVK_TILE_H(lvl->tile_mode));
+      total += (uint64_t)lvl->pitch * align(h, TVK_TILE_H(lvl->tile_mode)) * d;
       w = u_minify(w, 1);
       h = u_minify(h, 1);
+      d = u_minify(d, 1);
    }
    if (img->vk.array_layers > 1) {
       uint32_t tm = img->level[0].tile_mode;
@@ -75,8 +82,7 @@ tvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
    VK_FROM_HANDLE(tvk_device, dev, device);
 
    const struct tvk_format *fmt = tvk_format(pCreateInfo->format);
-   if (!fmt || pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
-       pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
+   if (!fmt || pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
        pCreateInfo->mipLevels > TVK_MAX_MIP)
       return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
 
@@ -86,7 +92,8 @@ tvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
 
    img->fmt = fmt;
    img->linear = pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR || !fmt->kind;
-   if (img->linear && (img->vk.mip_levels > 1 || img->vk.array_layers > 1)) {
+   if (img->linear && (img->vk.mip_levels > 1 || img->vk.array_layers > 1 ||
+                       img->vk.image_type != VK_IMAGE_TYPE_2D)) {
       vk_image_destroy(&dev->vk, pAllocator, &img->vk);
       return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
@@ -180,11 +187,11 @@ tvk_image_subresource_layout(const struct tvk_image *img, const VkImageSubresour
    uint32_t h = u_minify(img->vk.extent.height, s->mipLevel);
 
    layout->subresourceLayout = (VkSubresourceLayout) {
-      .offset = img->layer_stride * s->arrayLayer + lvl->offset,
+      .offset = img->layer_stride * s->arrayLayer + lvl->offset,   /* 3D: arrayLayer es 0 */
       .size = (uint64_t)lvl->pitch * (img->linear ? h : align(h, TVK_TILE_H(lvl->tile_mode))),
       .rowPitch = lvl->pitch,
       .arrayPitch = img->layer_stride,
-      .depthPitch = img->layer_stride,
+      .depthPitch = tvk_image_layer_size(img, s->mipLevel),
    };
 }
 
@@ -313,13 +320,27 @@ tvk_view_tic(const struct tvk_image_view *view, uint32_t tic[8])
    }
 
    const uint32_t tm = img->level[0].tile_mode;
-   const bool array = view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY || view->vk.layer_count > 1;
+   uint32_t depth = view->vk.layer_count, type;
+   switch (view->vk.view_type) {
+   case VK_IMAGE_VIEW_TYPE_1D:         type = G80_TIC_2_TEXTURE_TYPE_ONE_D; depth = 1; break;
+   case VK_IMAGE_VIEW_TYPE_1D_ARRAY:   type = G80_TIC_2_TEXTURE_TYPE_ONE_D_ARRAY; break;
+   case VK_IMAGE_VIEW_TYPE_2D:         type = G80_TIC_2_TEXTURE_TYPE_TWO_D; depth = 1; break;
+   case VK_IMAGE_VIEW_TYPE_2D_ARRAY:   type = G80_TIC_2_TEXTURE_TYPE_TWO_D_ARRAY; break;
+   case VK_IMAGE_VIEW_TYPE_CUBE:       type = G80_TIC_2_TEXTURE_TYPE_CUBEMAP; depth = 1; break;
+   case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: type = G80_TIC_2_TEXTURE_TYPE_CUBE_ARRAY; depth /= 6; break;
+   case VK_IMAGE_VIEW_TYPE_3D:
+      type = G80_TIC_2_TEXTURE_TYPE_THREE_D;
+      depth = img->vk.extent.depth;
+      addr = img->addr;
+      break;
+   default:                            type = G80_TIC_2_TEXTURE_TYPE_TWO_D; depth = 1; break;
+   }
    tic[1] = addr;
    tic[2] |= ((addr >> 32) & 0xff) | ((tm & 0x0f0) << (22 - 4)) | ((tm & 0xf00) << (25 - 8));
-   tic[2] |= array ? G80_TIC_2_TEXTURE_TYPE_TWO_D_ARRAY : G80_TIC_2_TEXTURE_TYPE_TWO_D;
+   tic[2] |= type;
    tic[3] = 0x00300000;
    tic[4] = (1u << 31) | img->vk.extent.width;
-   tic[5] = (img->vk.extent.height & 0xffff) | ((array ? view->vk.layer_count : 1) << 16) |
+   tic[5] = (img->vk.extent.height & 0xffff) | (depth << 16) |
             ((img->vk.mip_levels - 1) << G80_TIC_5_MAP_MIP_LEVEL__SHIFT);
    tic[6] = 0x03000000;
    uint32_t first = view->vk.base_mip_level, last = first + view->vk.level_count - 1;

@@ -104,7 +104,7 @@ tvk_image_rect(const struct tvk_image *img, uint32_t level, uint32_t layer,
                uint32_t x, uint32_t y, struct tvk_rect *r)
 {
    const struct tvk_image_level *lvl = &img->level[level];
-   uint64_t base = img->addr + img->layer_stride * layer + lvl->offset;
+   uint64_t base = tvk_image_addr(img, level, layer);
 
    *r = (struct tvk_rect) { .pitch = lvl->pitch };
    if (img->linear) {
@@ -133,6 +133,19 @@ tvk_buffer_rect(const struct tvk_buffer *buf, const VkBufferImageCopy2 *region,
    };
 }
 
+/* Capas de una copia, o rebanadas si la imagen es 3D: cuántas y la primera */
+static uint32_t
+tvk_copy_layers(const struct tvk_image *img, const VkImageSubresourceLayers *sub, int32_t z, uint32_t depth,
+                uint32_t *first)
+{
+   if (img->vk.image_type == VK_IMAGE_TYPE_3D) {
+      *first = z;
+      return depth;
+   }
+   *first = sub->baseArrayLayer;
+   return vk_image_subresource_layer_count(&img->vk, sub);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2 *pInfo)
 {
@@ -145,11 +158,11 @@ tvk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIma
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkBufferImageCopy2 *region = &pInfo->pRegions[r];
       const VkImageSubresourceLayers *sub = &region->imageSubresource;
-      uint32_t layers = vk_image_subresource_layer_count(&img->vk, sub);
+      uint32_t first, layers = tvk_copy_layers(img, sub, region->imageOffset.z, region->imageExtent.depth, &first);
       for (uint32_t l = 0; l < layers; l++) {
          struct tvk_rect src, dst;
          tvk_buffer_rect(buf, region, img, l, &src);
-         tvk_image_rect(img, sub->mipLevel, sub->baseArrayLayer + l,
+         tvk_image_rect(img, sub->mipLevel, first + l,
                         region->imageOffset.x, region->imageOffset.y, &dst);
          tvk_m2mf_rect(cmd, &dst, &src, img->fmt->bpp,
                        region->imageExtent.width, region->imageExtent.height);
@@ -169,10 +182,10 @@ tvk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuff
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkBufferImageCopy2 *region = &pInfo->pRegions[r];
       const VkImageSubresourceLayers *sub = &region->imageSubresource;
-      uint32_t layers = vk_image_subresource_layer_count(&img->vk, sub);
+      uint32_t first, layers = tvk_copy_layers(img, sub, region->imageOffset.z, region->imageExtent.depth, &first);
       for (uint32_t l = 0; l < layers; l++) {
          struct tvk_rect src, dst;
-         tvk_image_rect(img, sub->mipLevel, sub->baseArrayLayer + l,
+         tvk_image_rect(img, sub->mipLevel, first + l,
                         region->imageOffset.x, region->imageOffset.y, &src);
          tvk_buffer_rect(buf, region, img, l, &dst);
          tvk_m2mf_rect(cmd, &dst, &src, img->fmt->bpp,
@@ -200,14 +213,19 @@ tvk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
    tvk_cmd_ref_bo(cmd, &dst->mem->bo, true);
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkImageCopy2 *region = &pInfo->pRegions[r];
-      uint32_t layers = vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+      /* 3D ↔ 2D array: las rebanadas se corresponden con las capas */
+      uint32_t sfirst, dfirst;
+      uint32_t layers = tvk_copy_layers(src, &region->srcSubresource, region->srcOffset.z,
+                                        region->extent.depth, &sfirst);
+      uint32_t dlayers = tvk_copy_layers(dst, &region->dstSubresource, region->dstOffset.z,
+                                         region->extent.depth, &dfirst);
+      if (src->vk.image_type != VK_IMAGE_TYPE_3D)
+         layers = MAX2(layers, dlayers);
       for (uint32_t l = 0; l < layers; l++) {
          struct tvk_rect s, d;
-         tvk_image_rect(src, region->srcSubresource.mipLevel,
-                        region->srcSubresource.baseArrayLayer + l,
+         tvk_image_rect(src, region->srcSubresource.mipLevel, sfirst + l,
                         region->srcOffset.x, region->srcOffset.y, &s);
-         tvk_image_rect(dst, region->dstSubresource.mipLevel,
-                        region->dstSubresource.baseArrayLayer + l,
+         tvk_image_rect(dst, region->dstSubresource.mipLevel, dfirst + l,
                         region->dstOffset.x, region->dstOffset.y, &d);
          tvk_m2mf_rect(cmd, &d, &s, src->fmt->bpp, region->extent.width, region->extent.height);
       }

@@ -175,13 +175,23 @@ tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if (u & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if (pInfo->type != VK_IMAGE_TYPE_2D || (pInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT))
+   /* lineal: solo 2D de un nivel (la pantalla y las copias); en mosaico 1D, 2D (y cubos) y 3D */
+   if (linear && pInfo->type != VK_IMAGE_TYPE_2D)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if ((pInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && (linear || pInfo->type != VK_IMAGE_TYPE_2D))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if (pInfo->type == VK_IMAGE_TYPE_3D && (f->flags & TVK_FMT_ZS))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
+   VkExtent3D ext = { 8192, 8192, 1 };
+   if (pInfo->type == VK_IMAGE_TYPE_1D)
+      ext.height = 1;
+   else if (pInfo->type == VK_IMAGE_TYPE_3D)
+      ext = (VkExtent3D) { 2048, 2048, 2048 };
    pProps->imageFormatProperties = (VkImageFormatProperties) {
-      .maxExtent = { 8192, 8192, 1 },
+      .maxExtent = ext,
       .maxMipLevels = linear ? 1 : 14,
-      .maxArrayLayers = linear ? 1 : 512,
+      .maxArrayLayers = linear || pInfo->type == VK_IMAGE_TYPE_3D ? 1 : 512,
       .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxResourceSize = UINT32_MAX,
    };

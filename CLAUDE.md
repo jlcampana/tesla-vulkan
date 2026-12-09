@@ -65,6 +65,10 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   de VERTEX_ARRAY_FETCH se escribe siempre (es persistente). **Indirectos**: el hardware no lee argumentos de memoria;
   se graban como `tvk_cmd_indirect` y `tvk_run_cmd` (envío) manda hasta ahí, espera, lee los argumentos con la CPU y
   genera los draws. Pruebas instancias, inst_indices, indirecto, indirecto_idx.
-  Falta: DrawIndirectCount, storage images, cubos,
+  Imágenes 1D, cubo y 3D (`tvk_view_tic` por tipo de vista). 3D en mosaico **sin profundidad** (bloques de ≤32 filas,
+  como nv50 para 3D): cada nivel lleva sus rebanadas seguidas y `tvk_image_layer_size(img, nivel)` da el paso entre
+  rebanadas (arrays: layer_stride); `tvk_image_addr` vale para capa o rebanada (copias, blit, borrado, RT). Pruebas
+  cubo, tex3d, array, tex1d.
+  Falta: DrawIndirectCount, storage images,
   multimuestreo, distancias de recorte, tamaño de punto, caché de shaders.
 

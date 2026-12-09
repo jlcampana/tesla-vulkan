@@ -70,7 +70,7 @@ tvk_emit_framebuffer(struct tvk_cmd_buffer *cmd)
       p[2] = tvk_format(view->vk.format)->rt;
       if (!img->linear) {
          p[3] = img->level[lvl].tile_mode;
-         p[4] = img->layer_stride >> 2;
+         p[4] = tvk_image_layer_size(img, lvl) >> 2;
          p = tvk_cmd_mthd(cmd, S3D, NV50_3D_RT_HORIZ(i), 2);
          p[0] = w;
          p[1] = h;
@@ -98,7 +98,7 @@ tvk_emit_framebuffer(struct tvk_cmd_buffer *cmd)
       p[1] = addr;
       p[2] = img->fmt->rt;
       p[3] = img->level[lvl].tile_mode;
-      p[4] = img->layer_stride >> 2;
+      p[4] = tvk_image_layer_size(img, lvl) >> 2;
       tvk_cmd_1(cmd, S3D, NV50_3D_ZETA_ENABLE, 1);
       p = tvk_cmd_mthd(cmd, S3D, NV50_3D_ZETA_HORIZ, 3);
       p[0] = w;

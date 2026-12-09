@@ -30,6 +30,7 @@
 #include "util/list.h"
 #include "util/simple_mtx.h"
 #include "util/bitset.h"
+#include "util/u_math.h"
 #include "util/log.h"
 #include "vk_sampler.h"
 #include "vk_buffer_view.h"
@@ -408,9 +409,21 @@ struct tvk_buffer_view {
 VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_buffer_view, vk.base, VkBufferView, VK_OBJECT_TYPE_BUFFER_VIEW)
 
 static inline uint64_t
+tvk_image_layer_size(const struct tvk_image *img, uint32_t level)
+{
+   /* 3D: las rebanadas de un nivel van seguidas (mosaico sin profundidad); arrays: cada capa con sus niveles */
+   if (img->vk.image_type != VK_IMAGE_TYPE_3D)
+      return img->layer_stride;
+   const struct tvk_image_level *lvl = &img->level[level];
+   uint32_t h = u_minify(img->vk.extent.height, level);
+   return (uint64_t)lvl->pitch * (img->linear ? h : align(h, TVK_TILE_H(lvl->tile_mode)));
+}
+
+/* «layer» es la capa de un array o la rebanada z de una imagen 3D */
+static inline uint64_t
 tvk_image_addr(const struct tvk_image *img, uint32_t level, uint32_t layer)
 {
-   return img->addr + img->layer_stride * layer + img->level[level].offset;
+   return img->addr + tvk_image_layer_size(img, level) * layer + img->level[level].offset;
 }
 
 /* ---- Command buffers ---- */

@@ -5,6 +5,8 @@
  */
 #include "tvk_private.h"
 
+#include <math.h>
+
 #include <stdio.h>
 #include <string.h>
 
@@ -134,12 +136,22 @@ tvk_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
       const int64_t srcx = (int64_t)(sx0 + (sw < 0 ? -1 : 0)) << 32;
       const int64_t srcy = (int64_t)(sy0 + (sh < 0 ? -1 : 0)) << 32;
 
-      uint32_t layers = vk_image_subresource_layer_count(&src->vk, &b->srcSubresource);
+      /* capas, o rebanadas z de una imagen 3D (sin escalar en z: la del origen que cae en el centro) */
+      const bool d3 = dst->vk.image_type == VK_IMAGE_TYPE_3D, s3 = src->vk.image_type == VK_IMAGE_TYPE_3D;
+      int32_t dz0 = b->dstOffsets[0].z, dz1 = b->dstOffsets[1].z;
+      int32_t sz0 = b->srcOffsets[0].z, sz1 = b->srcOffsets[1].z;
+      if (dz0 > dz1) {
+         int32_t t = dz0; dz0 = dz1; dz1 = t;
+         t = sz0; sz0 = sz1; sz1 = t;
+      }
+      const uint32_t layers = d3 ? (uint32_t)(dz1 - dz0)
+                                 : vk_image_subresource_layer_count(&dst->vk, &b->dstSubresource);
       for (uint32_t l = 0; l < layers; l++) {
-         eng2d_surface(cmd, true, dst, b->dstSubresource.mipLevel,
-                       b->dstSubresource.baseArrayLayer + l, dfmt);
-         eng2d_surface(cmd, false, src, b->srcSubresource.mipLevel,
-                       b->srcSubresource.baseArrayLayer + l, sfmt);
+         uint32_t dl = d3 ? dz0 + l : b->dstSubresource.baseArrayLayer + l;
+         uint32_t sl = s3 ? (uint32_t)floorf(sz0 + (l + 0.5f) * (sz1 - sz0) / layers)
+                          : b->srcSubresource.baseArrayLayer + l;
+         eng2d_surface(cmd, true, dst, b->dstSubresource.mipLevel, dl, dfmt);
+         eng2d_surface(cmd, false, src, b->srcSubresource.mipLevel, sl, sfmt);
          uint32_t *p = tvk_cmd_mthd(cmd, S2D, NV50_2D_BLIT_DST_X, 4);
          p[0] = dx0;
          p[1] = dy0;
@@ -187,7 +199,7 @@ clear_level(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, u
       p[1] = addr;
       p[2] = img->fmt->rt;
       p[3] = img->level[level].tile_mode;
-      p[4] = img->layer_stride >> 2;
+      p[4] = tvk_image_layer_size(img, level) >> 2;
       tvk_cmd_1(cmd, S3D, NV50_3D_ZETA_ENABLE, 1);
       p = tvk_cmd_mthd(cmd, S3D, NV50_3D_ZETA_HORIZ, 3);
       p[0] = w;
@@ -209,7 +221,7 @@ clear_level(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, u
          tvk_cmd_1(cmd, S3D, NV50_3D_RT_ARRAY_MODE, 0);
       } else {
          p[3] = img->level[level].tile_mode;
-         p[4] = img->layer_stride >> 2;
+         p[4] = tvk_image_layer_size(img, level) >> 2;
          p = tvk_cmd_mthd(cmd, S3D, NV50_3D_RT_HORIZ(0), 2);
          p[0] = w;
          p[1] = h;
@@ -234,9 +246,14 @@ clear_image(struct tvk_cmd_buffer *cmd, struct tvk_image *img, const VkImageSubr
 {
    const uint32_t levels = vk_image_subresource_level_count(&img->vk, range);
    const uint32_t layers = vk_image_subresource_layer_count(&img->vk, range);
-   for (uint32_t lv = 0; lv < levels; lv++)
-      for (uint32_t ly = 0; ly < layers; ly++)
-         clear_level(cmd, img, range->baseMipLevel + lv, range->baseArrayLayer + ly, zs, mode);
+   const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
+   for (uint32_t lv = 0; lv < levels; lv++) {
+      const uint32_t level = range->baseMipLevel + lv;
+      /* 3D: todas las rebanadas del nivel */
+      const uint32_t n = is_3d ? u_minify(img->vk.extent.depth, level) : layers;
+      for (uint32_t ly = 0; ly < n; ly++)
+         clear_level(cmd, img, level, (is_3d ? 0 : range->baseArrayLayer) + ly, zs, mode);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
