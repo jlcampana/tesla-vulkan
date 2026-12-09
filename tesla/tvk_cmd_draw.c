@@ -682,6 +682,16 @@ tvk_emit_programs(struct tvk_cmd_buffer *cmd, bool points)
 }
 
 /* UBO (buffers 64+j para vértices, 80+j para fragmentos), constantes de empuje y texturas */
+/* Descriptor de imagen o sampler (un sampler suelto no tiene BO: tvk_cmd_slot_desc no sirve) */
+static const struct tvk_descriptor *
+tvk_slot_image_desc(const struct tvk_desc_state *ds, const struct tvk_slot *slot)
+{
+   const struct tvk_descriptor_set *set = ds->sets[slot->set];
+   if (!set || slot->desc_index >= set->layout->desc_count)
+      return NULL;
+   return &set->desc[slot->desc_index];
+}
+
 static void
 tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsigned stage)
 {
@@ -717,19 +727,24 @@ tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsi
    tvk_cmd_1(cmd, S3D, NV50_3D_SET_PROGRAM_CB,
              (pcb << 12) | (0 << 8) | prog | NV50_3D_SET_PROGRAM_CB_VALID);
 
-   /* texturas: la unidad u usa la entrada TIC/TSC del descriptor */
+   /* texturas y samplers: la unidad u usa la entrada TIC o TSC del descriptor */
    const unsigned tstage = stage == 0 ? 0 : 2;
    for (uint32_t u = 0; u < sh->tex_count; u++) {
-      uint64_t addr;
-      const struct tvk_descriptor *d = tvk_cmd_slot_desc(ds, &sh->tex[u], &addr);
+      const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->tex[u]);
       if (!d || !d->tic) {
          tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TIC(tstage), u << 1);
-         tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TSC(tstage), u << 4);
          continue;
       }
-      tvk_cmd_ref_bo(cmd, d->bo, false);
+      if (d->bo)
+         tvk_cmd_ref_bo(cmd, d->bo, false);
       tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TIC(tstage), (d->tic << 9) | (u << 1) | 1);
-      tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TSC(tstage), (d->tsc << 12) | (u << 4) | 1);
+   }
+   for (uint32_t u = 0; u < sh->smp_count; u++) {
+      const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->smp[u]);
+      if (!d || !d->tsc)
+         tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TSC(tstage), u << 4);
+      else
+         tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TSC(tstage), (d->tsc << 12) | (u << 4) | 1);
    }
    (void)dev;
 }
@@ -747,7 +762,8 @@ tvk_flush_gfx(struct tvk_cmd_buffer *cmd)
    tvk_emit_programs(cmd, points);
    tvk_emit_resources(cmd, cmd->gfx.vs, 0);
    tvk_emit_resources(cmd, cmd->gfx.fs, 1);
-   if (cmd->gfx.vs->tex_count || cmd->gfx.fs->tex_count) {
+   if (cmd->gfx.vs->tex_count || cmd->gfx.fs->tex_count ||
+       cmd->gfx.vs->smp_count || cmd->gfx.fs->smp_count) {
       tvk_cmd_1(cmd, S3D, NV50_3D_TIC_FLUSH, 0);
       tvk_cmd_1(cmd, S3D, NV50_3D_TSC_FLUSH, 0);
    }

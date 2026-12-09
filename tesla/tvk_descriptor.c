@@ -13,6 +13,12 @@
 #include "vk_descriptors.h"
 
 static bool
+tvk_descriptor_has_sampler(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_SAMPLER || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+}
+
+static bool
 tvk_descriptor_is_dynamic(VkDescriptorType type)
 {
    return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
@@ -26,16 +32,22 @@ tvk_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreate
 {
    VK_FROM_HANDLE(tvk_device, dev, device);
 
-   uint32_t binding_count = 0;
-   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
-      binding_count = MAX2(binding_count, pCreateInfo->pBindings[i].binding + 1);
+   uint32_t binding_count = 0, imm_count = 0;
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
+      binding_count = MAX2(binding_count, b->binding + 1);
+      if (tvk_descriptor_has_sampler(b->descriptorType) && b->pImmutableSamplers)
+         imm_count += b->descriptorCount;
+   }
 
+   size_t bsize = sizeof(struct tvk_descriptor_set_layout) +
+                  binding_count * sizeof(struct tvk_descriptor_set_binding);
    struct tvk_descriptor_set_layout *layout =
-      vk_descriptor_set_layout_zalloc(&dev->vk, sizeof(*layout) +
-                                      binding_count * sizeof(layout->binding[0]), pCreateInfo);
+      vk_descriptor_set_layout_zalloc(&dev->vk, bsize + imm_count * sizeof(uint16_t), pCreateInfo);
    if (!layout)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    layout->binding_count = binding_count;
+   layout->imm = (uint16_t *)((char *)layout + bsize);
 
    struct vk_sorted_bindings *sorted = NULL;
    VkResult result = vk_create_sorted_bindings(&dev->vk, pCreateInfo, pAllocator, &sorted);
@@ -48,13 +60,22 @@ tvk_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreate
    _mesa_blake3_init(&h);
    _mesa_blake3_update(&h, &binding_count, sizeof(binding_count));
 
-   uint32_t desc = 0, dyn = 0;
+   uint32_t desc = 0, dyn = 0, imm = 0;
+   for (uint32_t b = 0; b < binding_count; b++)
+      layout->binding[b].imm_index = -1;
    for (uint32_t i = 0; i < sorted->count; i++) {
       const VkDescriptorSetLayoutBinding *b = &sorted->bindings[i];
       struct tvk_descriptor_set_binding *bd = &layout->binding[b->binding];
       bd->type = b->descriptorType;
       bd->count = b->descriptorCount;
       bd->desc_index = desc;
+      if (tvk_descriptor_has_sampler(b->descriptorType) && b->pImmutableSamplers) {
+         bd->imm_index = imm;
+         for (uint32_t j = 0; j < b->descriptorCount; j++) {
+            VK_FROM_HANDLE(tvk_sampler, smp, b->pImmutableSamplers[j]);
+            layout->imm[imm++] = smp->tsc;
+         }
+      }
       desc += b->descriptorCount;
       if (tvk_descriptor_is_dynamic(b->descriptorType)) {
          bd->dynamic_index = dyn;
@@ -155,6 +176,14 @@ tvk_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *p
       }
       vk_descriptor_set_layout_ref(&layout->vk);
       set->layout = layout;
+      /* los samplers inmutables ya están puestos y las escrituras no los cambian */
+      for (uint32_t b = 0; b < layout->binding_count; b++) {
+         const struct tvk_descriptor_set_binding *bd = &layout->binding[b];
+         if (bd->imm_index < 0)
+            continue;
+         for (uint32_t j = 0; j < bd->count; j++)
+            set->desc[bd->desc_index + j].tsc = layout->imm[bd->imm_index + j];
+      }
       list_addtail(&set->link, &pool->sets);
       pDescriptorSets[i] = tvk_descriptor_set_to_handle(set);
    }
@@ -177,7 +206,8 @@ tvk_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool, uint32_
 /* Posición del descriptor (enlace, elemento) en el conjunto; los elementos sobrantes pasan al enlace
  * siguiente, como dice la especificación */
 static struct tvk_descriptor *
-tvk_set_desc(struct tvk_descriptor_set *set, uint32_t binding, uint32_t elem)
+tvk_set_desc_b(struct tvk_descriptor_set *set, uint32_t binding, uint32_t elem,
+               const struct tvk_descriptor_set_binding **bd)
 {
    const struct tvk_descriptor_set_layout *l = set->layout;
    while (binding < l->binding_count && elem >= l->binding[binding].count) {
@@ -186,7 +216,15 @@ tvk_set_desc(struct tvk_descriptor_set *set, uint32_t binding, uint32_t elem)
    }
    if (binding >= l->binding_count)
       return NULL;
+   if (bd)
+      *bd = &l->binding[binding];
    return &set->desc[l->binding[binding].desc_index + elem];
+}
+
+static struct tvk_descriptor *
+tvk_set_desc(struct tvk_descriptor_set *set, uint32_t binding, uint32_t elem)
+{
+   return tvk_set_desc_b(set, binding, elem, NULL);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -218,24 +256,33 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
          }
          break;
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_SAMPLER:
          for (uint32_t i = 0; i < wr->descriptorCount; i++) {
-            struct tvk_descriptor *d = tvk_set_desc(set, wr->dstBinding, wr->dstArrayElement + i);
+            const struct tvk_descriptor_set_binding *bd;
+            struct tvk_descriptor *d =
+               tvk_set_desc_b(set, wr->dstBinding, wr->dstArrayElement + i, &bd);
             const VkDescriptorImageInfo *ii = &wr->pImageInfo[i];
-            VK_FROM_HANDLE(tvk_image_view, view, ii->imageView);
-            VK_FROM_HANDLE(tvk_sampler, smp, ii->sampler);
             if (!d)
                continue;
-            *d = (struct tvk_descriptor) { 0 };
-            if (!view || !smp || !view->tic)
-               continue;
-            struct tvk_image *img = tvk_view_image(view);
-            d->bo = img->mem ? &img->mem->bo : NULL;
-            d->tic = view->tic;
-            d->tsc = smp->tsc;
+            if (wr->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) {
+               VK_FROM_HANDLE(tvk_image_view, view, ii->imageView);
+               d->bo = NULL;
+               d->tic = 0;
+               if (view && view->tic) {
+                  struct tvk_image *img = tvk_view_image(view);
+                  d->bo = img->mem ? &img->mem->bo : NULL;
+                  d->tic = view->tic;
+               }
+            }
+            if (wr->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && bd->imm_index < 0) {
+               VK_FROM_HANDLE(tvk_sampler, smp, ii->sampler);
+               d->tsc = smp ? smp->tsc : 0;
+            }
          }
          break;
       default:
-         /* imágenes sueltas, samplers sueltos, almacenamiento…: todavía no */
+         /* almacenamiento, adjuntos de entrada…: todavía no */
          break;
       }
    }

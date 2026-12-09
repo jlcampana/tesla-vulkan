@@ -89,8 +89,9 @@ tvk_hash_state(struct vk_physical_device *vk_pdev, const struct vk_graphics_pipe
 struct tvk_slot_map {
    /* base de ranura por (conjunto, enlace); -1 si no es un buffer */
    int16_t base[TVK_MAX_SETS][64];
-   /* unidad de textura por (conjunto, enlace); -1 si no es una imagen con sampler */
+   /* unidad de textura (TIC) y de sampler (TSC) por (conjunto, enlace); -1 si no tiene */
    int16_t tex[TVK_MAX_SETS][64];
+   int16_t smp[TVK_MAX_SETS][64];
 };
 
 static void
@@ -110,16 +111,22 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
                      bd->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
          bool ubo = bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
                     bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-         if (bd->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+         bool has_tex = bd->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                        bd->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+         bool has_smp = bd->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                        bd->type == VK_DESCRIPTOR_TYPE_SAMPLER;
+         if (has_tex) {
             map->tex[s][b] = sh->tex_count;
-            for (uint32_t i = 0; i < bd->count && sh->tex_count < TVK_MAX_TEXTURES; i++) {
-               sh->tex[sh->tex_count++] = (struct tvk_slot) {
-                  .set = s,
-                  .desc_index = bd->desc_index + i,
-               };
-            }
-            continue;
+            for (uint32_t i = 0; i < bd->count && sh->tex_count < TVK_MAX_TEXTURES; i++)
+               sh->tex[sh->tex_count++] = (struct tvk_slot) { .set = s, .desc_index = bd->desc_index + i };
          }
+         if (has_smp) {
+            map->smp[s][b] = sh->smp_count;
+            for (uint32_t i = 0; i < bd->count && sh->smp_count < TVK_MAX_TEXTURES; i++)
+               sh->smp[sh->smp_count++] = (struct tvk_slot) { .set = s, .desc_index = bd->desc_index + i };
+         }
+         if (has_tex || has_smp)
+            continue;
          if (!ssbo && !ubo)
             continue;
          uint8_t *count = ssbo ? &sh->ssbo_count : &sh->ubo_count;
@@ -174,6 +181,23 @@ tvk_lower_descriptors_instr(nir_builder *b, nir_intrinsic_instr *intr, void *dat
 }
 
 /* Texturas: la deref de la variable → unidad de textura (TIC) y de sampler (TSC), las mismas */
+/* Unidad del hardware para un deref de imagen o sampler (los índices dinámicos no: elemento 0) */
+static unsigned
+tvk_tex_unit(nir_src src, const int16_t units[TVK_MAX_SETS][64])
+{
+   nir_deref_instr *deref = nir_src_as_deref(src);
+   uint32_t elem = 0;
+   if (deref->deref_type == nir_deref_type_array) {
+      if (nir_src_is_const(deref->arr.index))
+         elem = nir_src_as_uint(deref->arr.index);
+      deref = nir_deref_instr_parent(deref);
+   }
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   uint32_t set = var->data.descriptor_set, binding = var->data.binding;
+   int unit = (set < TVK_MAX_SETS && binding < 64) ? units[set][binding] : -1;
+   return unit < 0 ? 0 : unit + elem;
+}
+
 static bool
 tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -185,25 +209,15 @@ tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
    int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
    if (idx < 0)
       return false;
-   nir_deref_instr *deref = nir_src_as_deref(tex->src[idx].src);
-   uint32_t elem = 0;
-   if (deref->deref_type == nir_deref_type_array) {
-      if (nir_src_is_const(deref->arr.index))
-         elem = nir_src_as_uint(deref->arr.index);
-      deref = nir_deref_instr_parent(deref);
-   }
-   nir_variable *var = nir_deref_instr_get_variable(deref);
-   uint32_t set = var->data.descriptor_set, binding = var->data.binding;
-   int unit = (set < TVK_MAX_SETS && binding < 64) ? map->tex[set][binding] : -1;
-   if (unit < 0)
-      unit = 0;
-
-   tex->texture_index = unit + elem;
-   tex->sampler_index = unit + elem;
+   tex->texture_index = tvk_tex_unit(tex->src[idx].src, map->tex);
    nir_tex_instr_remove_src(tex, idx);
+
    idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
-   if (idx >= 0)
+   tex->sampler_index = 0;
+   if (idx >= 0) {
+      tex->sampler_index = tvk_tex_unit(tex->src[idx].src, map->smp);
       nir_tex_instr_remove_src(tex, idx);
+   }
    return true;
 }
 

@@ -244,12 +244,14 @@ struct tvk_descriptor_set_binding {
    uint32_t count;
    uint32_t desc_index;    /* primer descriptor del conjunto */
    uint32_t dynamic_index; /* primer desplazamiento dinámico (si es _DYNAMIC) */
+   int32_t imm_index;      /* primer sampler inmutable en layout->imm, o -1 */
 };
 
 struct tvk_descriptor_set_layout {
    struct vk_descriptor_set_layout vk;
    uint32_t desc_count;
    uint32_t binding_count;
+   uint16_t *imm;          /* entradas TSC de los samplers inmutables (tras binding[]) */
    struct tvk_descriptor_set_binding binding[];
 };
 
@@ -328,8 +330,10 @@ struct tvk_shader {
    uint8_t ssbo_count, ubo_count;
    struct tvk_slot ssbo[TVK_MAX_SSBOS];
    struct tvk_slot ubo[TVK_MAX_UBOS];
-   uint8_t tex_count;
+   uint8_t tex_count;      /* unidades de textura (TIC) */
    struct tvk_slot tex[TVK_MAX_TEXTURES];
+   uint8_t smp_count;      /* unidades de sampler (TSC) */
+   struct tvk_slot smp[TVK_MAX_TEXTURES];
    struct tvk_gfx_prog gfx;
 };
 

@@ -23,6 +23,7 @@
 #include "tri_frag.spv.h"
 #include "tex_vert.spv.h"
 #include "tex_frag.spv.h"
+#include "texsep_frag.spv.h"
 
 #define MIRA(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
    fprintf(stderr, "FALLO %s = %d (línea %d)\n", #x, r_, __LINE__); exit(1); } } while (0)
@@ -434,8 +435,9 @@ p_geometria(const char *nombre)
    return r;
 }
 
+/* modo 0: imagen con sampler; 1: sampler inmutable; 2: imagen y sampler por separado */
 static int
-p_textura(void)
+p_textura(const char *nombre, int modo)
 {
    struct img c = imagen(FMT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, W, H,
                          VK_IMAGE_ASPECT_COLOR_BIT);
@@ -464,39 +466,51 @@ p_textura(void)
         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.25f }, NULL, &smp));
-   VkDescriptorSetLayoutBinding binds[2] = {
+   VkDescriptorSetLayoutBinding binds[3] = {
       { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL },
-      { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+        modo == 1 ? &smp : NULL },
+      { 2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
    };
+   if (modo == 2)
+      binds[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
    VkDescriptorSetLayout dsl;
    MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = binds },
-        NULL, &dsl));
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = modo == 2 ? 3 : 2,
+        .pBindings = binds }, NULL, &dsl));
    VkPipelineLayout pl;
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl },
         NULL, &pl));
    VkDescriptorPool dp;
    MIRA(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2,
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 4,
         .pPoolSizes = (VkDescriptorPoolSize[]){ { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
-                                                { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 } } },
+                                                { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
+                                                { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
+                                                { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } } },
         NULL, &dp));
    VkDescriptorSet ds;
    MIRA(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp,
         .descriptorSetCount = 1, .pSetLayouts = &dsl }, &ds));
-   vkUpdateDescriptorSets(dev, 2, (VkWriteDescriptorSet[]){
+   /* con sampler inmutable el que se escribe (ninguno) no cuenta */
+   vkUpdateDescriptorSets(dev, modo == 2 ? 3 : 2, (VkWriteDescriptorSet[]){
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         .pBufferInfo = &(VkDescriptorBufferInfo){ ub.b, 0, 256 } },
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1, .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .pImageInfo = &(VkDescriptorImageInfo){ smp, t.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } },
+        .descriptorType = binds[1].descriptorType,
+        .pImageInfo = &(VkDescriptorImageInfo){ modo == 0 ? smp : VK_NULL_HANDLE, t.v,
+                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 2, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+        .pImageInfo = &(VkDescriptorImageInfo){ smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED } },
    }, 0, NULL);
 
    VkRenderPass rp = render_pass(false);
-   struct pipe_cfg cfg = { tex_vert, tex_frag, sizeof(tex_vert), sizeof(tex_frag), false, false, 0, pl, rp };
+   struct pipe_cfg cfg = { tex_vert, modo == 2 ? texsep_frag : tex_frag, sizeof(tex_vert),
+                           modo == 2 ? sizeof(texsep_frag) : sizeof(tex_frag), false, false, 0, pl, rp };
    VkPipeline p = tuberia(&cfg);
    VkFramebuffer fb = framebuffer(rp, c.v, VK_NULL_HANDLE);
 
@@ -516,7 +530,7 @@ p_textura(void)
 
    const struct pixel ps[] = { { 8, 8, 0xffff0000, 0 }, { 56, 8, 0xff00ff00, 0 },
                                { 8, 56, 0xff0000ff, 0 }, { 56, 56, 0xffffffff, 0 } };
-   int r = comprobar("textura", out.p, ps, 4);
+   int r = comprobar(nombre, out.p, ps, 4);
 
    vkDestroyPipeline(dev, p, NULL);
    vkDestroyFramebuffer(dev, fb, NULL);
@@ -591,7 +605,9 @@ main(int argc, char **argv)
    if (SI("triangulo")) fallos += p_geometria("triangulo");
    if (SI("profundidad")) fallos += p_geometria("profundidad");
    if (SI("indices")) fallos += p_geometria("indices");
-   if (SI("textura")) fallos += p_textura();
+   if (SI("textura")) fallos += p_textura("textura", 0);
+   if (SI("inmutable")) fallos += p_textura("inmutable", 1);
+   if (SI("separados")) fallos += p_textura("separados", 2);
    if (SI("cara_cw")) fallos += p_geometria("cara_cw");
    if (SI("cara_ccw")) fallos += p_geometria("cara_ccw");
 
