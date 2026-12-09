@@ -73,9 +73,12 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
 static void
 tvk_get_device_features(struct vk_features *f)
 {
-   /* De momento nada opcional: se irá encendiendo según funcione cada cosa */
+   /* Se va encendiendo según funcione cada cosa (cada una con su prueba en pruebas/triangulo.c) */
    *f = (struct vk_features) {
       .robustBufferAccess = false,
+      .fullDrawIndexUint32 = true,
+      .multiDrawIndirect = true,          /* indirecto, inst_indices */
+      .drawIndirectFirstInstance = true,  /* indirecto */
    };
 }
 
@@ -144,7 +147,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .subTexelPrecisionBits = 8,
       .mipmapPrecisionBits = 8,
       .maxDrawIndexedIndexValue = UINT32_MAX,
-      .maxDrawIndirectCount = 1,
+      .maxDrawIndirectCount = UINT32_MAX,
       .maxSamplerLodBias = 15,
       .maxSamplerAnisotropy = 16,
       .maxViewports = 1,

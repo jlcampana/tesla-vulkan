@@ -273,6 +273,21 @@ tvk_lower_push_shared_instr(nir_builder *b, nir_intrinsic_instr *intr, void *dat
       nir_instr_remove(&intr->instr);
       return true;
    }
+   /* el codegen nv50 no tiene registro para estos: van en el AUX (c15), escritos en cada draw */
+   case nir_intrinsic_load_first_vertex:
+   case nir_intrinsic_load_base_vertex:
+   case nir_intrinsic_load_base_instance:
+   case nir_intrinsic_load_draw_id: {
+      b->cursor = nir_before_instr(&intr->instr);
+      unsigned k = intr->intrinsic == nir_intrinsic_load_base_instance ? 1 :
+                   intr->intrinsic == nir_intrinsic_load_draw_id ? 2 : 0;
+      nir_def *v = nir_load_ubo(b, 1, 32, nir_imm_int(b, 15), nir_imm_int(b, TVK_CB_AUX_DRAW_OFFSET + k * 4),
+                                .align_mul = 4, .align_offset = 0,
+                                .range_base = 0, .range = ~0);
+      nir_def_rewrite_uses(&intr->def, v);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
    case nir_intrinsic_load_shared:
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:

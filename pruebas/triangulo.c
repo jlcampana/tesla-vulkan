@@ -25,6 +25,7 @@
 #include "tex_frag.spv.h"
 #include "texsep_frag.spv.h"
 #include "texbuf_frag.spv.h"
+#include "inst_vert.spv.h"
 
 #define MIRA(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
    fprintf(stderr, "FALLO %s = %d (línea %d)\n", #x, r_, __LINE__); exit(1); } } while (0)
@@ -141,6 +142,7 @@ struct pipe_cfg {
    const uint32_t *vs, *fs;
    size_t vs_tam, fs_tam;
    bool vertices;   /* pos vec2 + color vec3 en un buffer */
+   bool inst;       /* solo color vec3 por instancia (inst.vert) */
    bool z;
    int cara;        /* 0 sin eliminar caras; 1 elimina traseras con frontal horaria; 2 antihoraria */
    VkPipelineLayout pl;
@@ -156,6 +158,10 @@ tuberia(const struct pipe_cfg *c)
       { 0, 0, VK_FORMAT_R32G32_SFLOAT, 0 },
       { 1, 0, VK_FORMAT_R32G32B32_SFLOAT, 2 * sizeof(float) },
    };
+   if (c->inst) {
+      vb = (VkVertexInputBindingDescription){ 0, 3 * sizeof(float), VK_VERTEX_INPUT_RATE_INSTANCE };
+      va[0] = (VkVertexInputAttributeDescription){ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 };
+   }
    VkPipelineColorBlendAttachmentState blend = { .colorWriteMask = 0xf };
    VkPipeline p;
    MIRA(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
@@ -167,8 +173,9 @@ tuberia(const struct pipe_cfg *c)
              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" } },
         .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-           .vertexBindingDescriptionCount = c->vertices ? 1 : 0, .pVertexBindingDescriptions = &vb,
-           .vertexAttributeDescriptionCount = c->vertices ? 2 : 0, .pVertexAttributeDescriptions = va },
+           .vertexBindingDescriptionCount = c->vertices || c->inst ? 1 : 0, .pVertexBindingDescriptions = &vb,
+           .vertexAttributeDescriptionCount = c->inst ? 1 : c->vertices ? 2 : 0,
+           .pVertexAttributeDescriptions = va },
         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST },
@@ -383,7 +390,7 @@ p_geometria(const char *nombre)
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1,
         .pPushConstantRanges = &(VkPushConstantRange){ VK_SHADER_STAGE_VERTEX_BIT, 0, 4 } }, NULL, &pl));
    VkRenderPass rp = render_pass(z);
-   struct pipe_cfg cfg = { tri_vert, tri_frag, sizeof(tri_vert), sizeof(tri_frag), true, z, cara, pl, rp };
+   struct pipe_cfg cfg = { tri_vert, tri_frag, sizeof(tri_vert), sizeof(tri_frag), true, false, z, cara, pl, rp };
    VkPipeline p = tuberia(&cfg);
    VkFramebuffer fb = framebuffer(rp, c.v, z ? d.v : VK_NULL_HANDLE);
 
@@ -553,7 +560,7 @@ p_textura(const char *nombre, int modo)
    struct pipe_cfg cfg = { tex_vert, modo == 2 ? texsep_frag : modo == 3 ? texbuf_frag : tex_frag,
                            sizeof(tex_vert),
                            modo == 2 ? sizeof(texsep_frag) : modo == 3 ? sizeof(texbuf_frag) : sizeof(tex_frag),
-                           false, false, 0, pl, rp };
+                           false, false, false, 0, pl, rp };
    VkPipeline p = tuberia(&cfg);
    VkFramebuffer fb = framebuffer(rp, c.v, VK_NULL_HANDLE);
 
@@ -686,6 +693,64 @@ p_evento(void)
    return mal != 0;
 }
 
+/* Instancias: firstInstance, atributo por instancia, gl_InstanceIndex y gl_VertexIndex con firstVertex.
+ * modo 0: vkCmdDraw; 1: vkCmdDrawIndexed (vertexOffset); 2: vkCmdDrawIndirect; 3: vkCmdDrawIndexedIndirect */
+static int
+p_instancias(const char *nombre, int modo)
+{
+   struct img c = imagen(FMT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, W, H,
+                         VK_IMAGE_ASPECT_COLOR_BIT);
+   struct buf out = buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   struct buf vb = buffer(256, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   struct buf ib = buffer(256, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+   struct buf ind = buffer(256, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+   const float colores[4][3] = { { 1, 1, 1 }, { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+   memcpy(vb.p, colores, sizeof(colores));
+   const uint16_t ind16[6] = { 0, 1, 2, 3, 4, 5 };
+   memcpy(ib.p, ind16, sizeof(ind16));
+   /* VkDrawIndirectCommand {6, 2, 6, 1} y VkDrawIndexedIndirectCommand {6, 2, 0, 6, 1} */
+   const uint32_t args[] = { 6, 2, 6, 1, 0, 0, 0, 0, 6, 2, 0, 6, 1 };
+   memcpy(ind.p, args, sizeof(args));
+
+   VkPipelineLayout pl;
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl));
+   VkRenderPass rp = render_pass(false);
+   struct pipe_cfg cfg = { inst_vert, tri_frag, sizeof(inst_vert), sizeof(tri_frag), false, true, false, 0, pl, rp };
+   VkPipeline p = tuberia(&cfg);
+   VkFramebuffer fb = framebuffer(rp, c.v, VK_NULL_HANDLE);
+
+   VkCommandBuffer cb = empezar();
+   empezar_pase(cb, rp, fb, 0xff000000);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
+   vkCmdBindIndexBuffer(cb, ib.b, 0, VK_INDEX_TYPE_UINT16);
+   switch (modo) {
+   case 0: vkCmdDraw(cb, 6, 2, 6, 1); break;
+   case 1: vkCmdDrawIndexed(cb, 6, 2, 0, 6, 1); break;
+   case 2: vkCmdDrawIndirect(cb, ind.b, 0, 1, 16); break;
+   case 3: vkCmdDrawIndexedIndirect(cb, ind.b, 32, 1, 20); break;
+   }
+   vkCmdEndRenderPass(cb);
+   leer(cb, c.i, &out);
+   terminar(cb);
+
+   /* columnas de 16 px: 0 negra, 1 roja (instancia 1), 2 verde (instancia 2), 3 negra */
+   const struct pixel ps[] = { { 8, 32, 0xff000000, 0 }, { 24, 32, 0xffff0000, 0 },
+                               { 40, 32, 0xff00ff00, 0 }, { 56, 32, 0xff000000, 0 } };
+   int r = comprobar(nombre, out.p, ps, 4);
+   vkDestroyPipeline(dev, p, NULL);
+   vkDestroyFramebuffer(dev, fb, NULL);
+   vkDestroyRenderPass(dev, rp, NULL);
+   vkDestroyPipelineLayout(dev, pl, NULL);
+   buffer_fin(&out);
+   buffer_fin(&vb);
+   buffer_fin(&ib);
+   buffer_fin(&ind);
+   imagen_fin(&c);
+   return r;
+}
+
 /* Sin gdb en el Mac: la pila al caerse, para traducirla con addr2line en el PC de desarrollo */
 static void
 al_caer_ctx(int sig, siginfo_t *si, void *ctx)
@@ -753,6 +818,10 @@ main(int argc, char **argv)
    if (SI("limpiar")) fallos += p_limpiar();
    if (SI("evento")) fallos += p_evento();
    if (SI("secundario")) fallos += p_geometria("secundario");
+   if (SI("instancias")) fallos += p_instancias("instancias", 0);
+   if (SI("inst_indices")) fallos += p_instancias("inst_indices", 1);
+   if (SI("indirecto")) fallos += p_instancias("indirecto", 2);
+   if (SI("indirecto_idx")) fallos += p_instancias("indirecto_idx", 3);
    if (SI("cara_cw")) fallos += p_geometria("cara_cw");
    if (SI("cara_ccw")) fallos += p_geometria("cara_ccw");
 

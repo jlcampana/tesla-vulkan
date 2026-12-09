@@ -60,6 +60,11 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   `dev->null_tsc` (sin TSC válido texelFetch devuelve 0); gl_FragCoord/gl_PointCoord → entradas con
   nir_lower_sysvals_to_varyings (el codegen no entiende load_frag_coord). Pruebas texel, blit, blit_espejo, limpiar,
   evento, secundario.
-  Falta: draws indirectos (DrawIndirect2KHR: NULL), firstInstance, storage images, cubos,
+  Draws: `tvk_emit_draw` común; VB_INSTANCE_BASE = firstInstance; first_vertex/base_instance/draw_id van en AUX+0x700
+  (CB_DATA en cada draw; el codegen nv50 no tiene registro para SV_BASEINSTANCE) y el shader los lee de c15. El divisor
+  de VERTEX_ARRAY_FETCH se escribe siempre (es persistente). **Indirectos**: el hardware no lee argumentos de memoria;
+  se graban como `tvk_cmd_indirect` y `tvk_run_cmd` (envío) manda hasta ahí, espera, lee los argumentos con la CPU y
+  genera los draws. Pruebas instancias, inst_indices, indirecto, indirecto_idx.
+  Falta: DrawIndirectCount, storage images, cubos,
   multimuestreo, distancias de recorte, tamaño de punto, caché de shaders.
 

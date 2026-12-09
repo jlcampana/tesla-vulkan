@@ -565,7 +565,8 @@ tvk_emit_vertex_input(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphi
       bool inst = vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
 
       tvk_cmd_1(cmd, S3D, NV50_3D_VERTEX_ARRAY_PER_INSTANCE(i), inst);
-      if (inst && vi->bindings[b].divisor != 1) {
+      /* el divisor se queda en el registro: hay que escribirlo siempre (como nv50 gallium) */
+      if (inst) {
          p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VERTEX_ARRAY_FETCH(i), 4);
          p[3] = vi->bindings[b].divisor;
       } else {
@@ -807,6 +808,67 @@ tvk_set_base(struct tvk_cmd_buffer *cmd, int32_t base)
    tvk_cmd_1(cmd, S3D, NV84_3D_VERTEX_ID_BASE, base);
 }
 
+/* Índices que el FIFO lee directamente del BO (cabecera larga sin incremento + entrada IB) */
+static void
+tvk_cmd_index_data(struct tvk_cmd_buffer *cmd, struct tvk_bo *bo, uint32_t mthd, uint64_t offset,
+                   uint32_t bytes)
+{
+   uint32_t *p = tvk_cmd_space(cmd, 2);
+   p[0] = 0x00030000 | (S3D << 13) | mthd;   /* cabecera larga sin incremento (solo nv50) */
+   p[1] = bytes / 4;
+   util_dynarray_append(&cmd->ibs, ((struct tvk_cmd_ib) {
+      .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
+      .bo = bo,
+      .offset = offset,
+      .bytes = bytes,
+   }));
+}
+
+/* Emite un draw con el estado ya puesto: base de instancia, parámetros para el shader y una
+ * VERTEX_BEGIN/END por instancia (nv50 no dibuja varias instancias de una vez) */
+void
+tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d)
+{
+   if (!d->count || !d->instances)
+      return;
+   tvk_cmd_1(cmd, S3D, NV50_3D_VB_INSTANCE_BASE, d->first_instance);
+   tvk_cmd_1(cmd, S3D, NV50_3D_CB_ADDR, (TVK_CB_AUX_DRAW_OFFSET << (8 - 2)) | TVK_CB_AUX);
+   uint32_t *p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), 3);
+   p[0] = d->indexed ? (uint32_t)d->vertex_offset : d->first;
+   p[1] = d->first_instance;
+   p[2] = d->draw_id;
+   tvk_set_base(cmd, d->indexed ? d->vertex_offset : 0);
+
+   uint32_t prim = d->prim;
+   const uint32_t isz = d->isz;
+   const uint64_t base = d->ib_offset & ~3ull;
+   const uint32_t start = d->first + ((d->ib_offset & 3) >> (isz >> 1));
+   for (uint32_t i = 0; i < d->instances; i++) {
+      tvk_cmd_1(cmd, S3D, NV50_3D_VERTEX_BEGIN_GL, prim);
+      if (!d->indexed) {
+         p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VERTEX_BUFFER_FIRST, 2);
+         p[0] = d->first;
+         p[1] = d->count;
+      } else if (isz == 4) {
+         tvk_cmd_index_data(cmd, d->ib_bo, NV50_3D_VB_ELEMENT_U32, base + start * 4, d->count * 4);
+      } else if (isz == 2) {
+         uint32_t pb_start = (start & ~1) * 2;
+         uint32_t pb_bytes = ((start + d->count + 1) & ~1) * 2 - pb_start;
+         tvk_cmd_1(cmd, S3D, NV50_3D_VB_ELEMENT_U16_SETUP, ((start & 1) << 31) | d->count);
+         tvk_cmd_index_data(cmd, d->ib_bo, NV50_3D_VB_ELEMENT_U16, base + pb_start, pb_bytes);
+         tvk_cmd_1(cmd, S3D, NV50_3D_VB_ELEMENT_U16_SETUP, 0);
+      } else {
+         uint32_t pb_start = start & ~3;
+         uint32_t pb_bytes = ((start + d->count + 3) & ~3) - pb_start;
+         tvk_cmd_1(cmd, S3D, NV50_3D_VB_ELEMENT_U8_SETUP, ((start & 3) << 30) | d->count);
+         tvk_cmd_index_data(cmd, d->ib_bo, NV50_3D_VB_ELEMENT_U8, base + pb_start, pb_bytes);
+         tvk_cmd_1(cmd, S3D, NV50_3D_VB_ELEMENT_U8_SETUP, 0);
+      }
+      tvk_cmd_1(cmd, S3D, NV50_3D_VERTEX_END_GL, 0);
+      prim |= NV50_3D_VERTEX_BEGIN_GL_INSTANCE_NEXT;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
             uint32_t firstVertex, uint32_t firstInstance)
@@ -814,34 +876,21 @@ tvk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instan
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    if (!vertexCount || !instanceCount || !tvk_flush_gfx(cmd))
       return;
-   if (firstInstance)
-      fprintf(stderr, "tesla: firstInstance %u no admitido (se ignora)\n", firstInstance);
-
-   uint32_t prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology);
-   tvk_set_base(cmd, 0);
-   for (uint32_t i = 0; i < instanceCount; i++) {
-      tvk_cmd_1(cmd, S3D, NV50_3D_VERTEX_BEGIN_GL, prim);
-      uint32_t *p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VERTEX_BUFFER_FIRST, 2);
-      p[0] = firstVertex;
-      p[1] = vertexCount;
-      tvk_cmd_1(cmd, S3D, NV50_3D_VERTEX_END_GL, 0);
-      prim |= NV50_3D_VERTEX_BEGIN_GL_INSTANCE_NEXT;
-   }
+   tvk_emit_draw(cmd, &(struct tvk_draw) {
+      .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+      .count = vertexCount, .instances = instanceCount,
+      .first = firstVertex, .first_instance = firstInstance,
+   });
 }
 
-/* Los índices los lee el FIFO directamente del buffer (como nouveau_pushbuf_data en nv50) */
 static void
-tvk_cmd_index_data(struct tvk_cmd_buffer *cmd, uint32_t mthd, uint64_t offset, uint32_t bytes)
+tvk_index_draw(struct tvk_cmd_buffer *cmd, struct tvk_draw *d)
 {
-   uint32_t *p = tvk_cmd_space(cmd, 2);
-   p[0] = 0x00030000 | (S3D << 13) | mthd;   /* cabecera larga sin incremento (solo nv50) */
-   p[1] = bytes / 4;
-   util_dynarray_append(&cmd->ibs, ((struct tvk_cmd_ib) {
-      .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
-      .bo = cmd->gfx.ib.bo,
-      .offset = offset,
-      .bytes = bytes,
-   }));
+   d->indexed = true;
+   d->ib_bo = cmd->gfx.ib.bo;
+   d->ib_offset = cmd->gfx.ib.offset;
+   d->isz = cmd->gfx.ib.size;
+   tvk_cmd_ref_bo(cmd, cmd->gfx.ib.bo, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -851,34 +900,49 @@ tvk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t 
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    if (!indexCount || !instanceCount || !cmd->gfx.ib.bo || !tvk_flush_gfx(cmd))
       return;
-   if (firstInstance)
-      fprintf(stderr, "tesla: firstInstance %u no admitido (se ignora)\n", firstInstance);
+   struct tvk_draw d = {
+      .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+      .count = indexCount, .instances = instanceCount, .first = firstIndex,
+      .vertex_offset = vertexOffset, .first_instance = firstInstance,
+   };
+   tvk_index_draw(cmd, &d);
+   tvk_emit_draw(cmd, &d);
+}
 
-   const uint32_t isz = cmd->gfx.ib.size;
-   const uint64_t base = cmd->gfx.ib.offset & ~3ull;
-   uint32_t start = firstIndex + ((cmd->gfx.ib.offset & 3) >> (isz >> 1));
-   uint32_t prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology);
+static void
+tvk_draw_indirect(struct tvk_cmd_buffer *cmd, VkBuffer _buffer, VkDeviceSize offset,
+                  uint32_t drawCount, uint32_t stride, bool indexed)
+{
+   VK_FROM_HANDLE(tvk_buffer, buf, _buffer);
+   if (!drawCount || !buf->mem || (indexed && !cmd->gfx.ib.bo) || !tvk_flush_gfx(cmd))
+      return;
+   struct tvk_cmd_indirect ind = {
+      .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
+      .ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
+      .draw = { .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology) },
+      .bo = &buf->mem->bo,
+      .offset = buf->offset + offset,
+      .count = drawCount,
+      .stride = stride,
+   };
+   if (indexed)
+      tvk_index_draw(cmd, &ind.draw);
+   tvk_cmd_ref_bo(cmd, ind.bo, false);
+   util_dynarray_append(&cmd->indirect, ind);
+}
 
-   tvk_cmd_ref_bo(cmd, cmd->gfx.ib.bo, false);
-   tvk_set_base(cmd, vertexOffset);
-   for (uint32_t i = 0; i < instanceCount; i++) {
-      tvk_cmd_1(cmd, S3D, NV50_3D_VERTEX_BEGIN_GL, prim);
-      if (isz == 4) {
-         tvk_cmd_index_data(cmd, NV50_3D_VB_ELEMENT_U32, base + start * 4, indexCount * 4);
-      } else if (isz == 2) {
-         uint32_t pb_start = (start & ~1) * 2;
-         uint32_t pb_bytes = ((start + indexCount + 1) & ~1) * 2 - pb_start;
-         tvk_cmd_1(cmd, S3D, NV50_3D_VB_ELEMENT_U16_SETUP, ((start & 1) << 31) | indexCount);
-         tvk_cmd_index_data(cmd, NV50_3D_VB_ELEMENT_U16, base + pb_start, pb_bytes);
-         tvk_cmd_1(cmd, S3D, NV50_3D_VB_ELEMENT_U16_SETUP, 0);
-      } else {
-         uint32_t pb_start = start & ~3;
-         uint32_t pb_bytes = ((start + indexCount + 3) & ~3) - pb_start;
-         tvk_cmd_1(cmd, S3D, NV50_3D_VB_ELEMENT_U8_SETUP, ((start & 3) << 30) | indexCount);
-         tvk_cmd_index_data(cmd, NV50_3D_VB_ELEMENT_U8, base + pb_start, pb_bytes);
-         tvk_cmd_1(cmd, S3D, NV50_3D_VB_ELEMENT_U8_SETUP, 0);
-      }
-      tvk_cmd_1(cmd, S3D, NV50_3D_VERTEX_END_GL, 0);
-      prim |= NV50_3D_VERTEX_BEGIN_GL_INSTANCE_NEXT;
-   }
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+                    uint32_t drawCount, uint32_t stride)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   tvk_draw_indirect(cmd, buffer, offset, drawCount, stride, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+                           uint32_t drawCount, uint32_t stride)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   tvk_draw_indirect(cmd, buffer, offset, drawCount, stride, true);
 }

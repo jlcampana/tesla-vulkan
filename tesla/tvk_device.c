@@ -157,6 +157,91 @@ tvk_debug_volcar(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
       tvk_bo_unmap(bo);
 }
 
+/* Manda las palabras [from, to) del command buffer con sus trozos IB desde *ib hasta ib_end */
+static int
+tvk_run_range(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struct tvk_cmd_buffer *refs,
+              uint32_t from, uint32_t to, uint32_t *ib, uint32_t ib_end)
+{
+   const struct tvk_cmd_ib *ibs = util_dynarray_begin(&cmd->ibs);
+   uint32_t n = ib_end - *ib;
+   struct tvk_cmd_ib *r = n ? malloc(n * sizeof(*r)) : NULL;
+   if (n && !r)
+      return -ENOMEM;
+   for (uint32_t i = 0; i < n; i++) {
+      r[i] = ibs[*ib + i];
+      r[i].at -= from;
+   }
+   int ret = tvk_device_run(dev, (const uint32_t *)cmd->cmds.data + from, (to - from) * 4, r, n,
+                            util_dynarray_begin(&refs->refs),
+                            util_dynarray_num_elements(&refs->refs, struct tvk_submit_bo));
+   free(r);
+   *ib = ib_end;
+   return ret;
+}
+
+/* Draw indirecto: la gráfica ya acabó lo anterior; se leen los argumentos y se mandan los draws */
+static int
+tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struct tvk_cmd_indirect *ind)
+{
+   int ret = tvk_device_wait_idle(dev);
+   if (ret)
+      return ret;
+   struct tvk_bo *bo = ind->bo;
+   bool mapped = bo->map != NULL;
+   if (!mapped && (ret = tvk_bo_map(dev->fd, bo)))
+      return ret;
+
+   struct tvk_cmd_buffer *tmp = calloc(1, sizeof(*tmp));
+   if (!tmp) {
+      ret = -ENOMEM;
+      goto out;
+   }
+   util_dynarray_init(&tmp->cmds, NULL);
+   util_dynarray_init(&tmp->ibs, NULL);
+   for (uint32_t k = 0; k < ind->count; k++) {
+      const uint32_t *a = (const uint32_t *)((const char *)bo->map + ind->offset + (uint64_t)k * ind->stride);
+      struct tvk_draw d = ind->draw;
+      d.count = a[0];
+      d.instances = a[1];
+      d.first = a[2];
+      if (d.indexed) {
+         d.vertex_offset = (int32_t)a[3];
+         d.first_instance = a[4];
+      } else {
+         d.first_instance = a[3];
+      }
+      d.draw_id = k;
+      tvk_emit_draw(tmp, &d);
+   }
+   uint32_t ib = 0;
+   ret = tvk_run_range(dev, tmp, cmd, 0, util_dynarray_num_elements(&tmp->cmds, uint32_t), &ib,
+                       util_dynarray_num_elements(&tmp->ibs, struct tvk_cmd_ib));
+   util_dynarray_fini(&tmp->cmds);
+   util_dynarray_fini(&tmp->ibs);
+   free(tmp);
+out:
+   if (!mapped)
+      tvk_bo_unmap(bo);
+   return ret;
+}
+
+/* Un command buffer entero, parado en cada draw indirecto */
+static int
+tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
+{
+   uint32_t from = 0, ib = 0;
+   int ret;
+   util_dynarray_foreach(&cmd->indirect, struct tvk_cmd_indirect, ind) {
+      if ((ret = tvk_run_range(dev, cmd, cmd, from, ind->at, &ib, ind->ib_at)))
+         return ret;
+      if ((ret = tvk_run_indirect(dev, cmd, ind)))
+         return ret;
+      from = ind->at;
+   }
+   return tvk_run_range(dev, cmd, cmd, from, util_dynarray_num_elements(&cmd->cmds, uint32_t), &ib,
+                        util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib));
+}
+
 static VkResult
 tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -172,12 +257,7 @@ tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
       struct tvk_cmd_buffer *cmd =
          container_of(submit->command_buffers[i], struct tvk_cmd_buffer, vk);
-      int ret = tvk_device_run(dev, cmd->cmds.data,
-                               util_dynarray_num_elements(&cmd->cmds, uint32_t) * 4,
-                               util_dynarray_begin(&cmd->ibs),
-                               util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
-                               util_dynarray_begin(&cmd->refs),
-                               util_dynarray_num_elements(&cmd->refs, struct tvk_submit_bo));
+      int ret = tvk_run_cmd(dev, cmd);
       if (ret)
          return vk_queue_set_lost(vk_queue, "GEM_PUSHBUF: %s", strerror(-ret));
    }

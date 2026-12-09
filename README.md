@@ -16,11 +16,12 @@ Vulkan 1.0 parcial. Funciona `vkcube` (Wayland), unos 90 fotogramas por segundo 
 - **Probado**: memoria (VRAM, GART, mapeable por la BAR, un tipo por cada «kind» de mosaico), buffers, copias y
   rellenos (M2MF), shaders de cálculo, imágenes 2D en mosaico, texturas y samplers (también separados e
   inmutables), texel buffers uniformes, render passes, command buffers secundarios, dibujado con y sin índices,
+  instancias (con `firstInstance`, `gl_InstanceIndex`, `gl_VertexIndex`), draws indirectos (resueltos por la CPU),
   profundidad, eliminación de caras, UBO, constantes de empuje, `BlitImage` (motor 2D, con escala, conversión
   de formato y espejo), `ClearColorImage`, eventos, presentación en Wayland (copia a buffer lineal + dma-buf).
 - **Escrito pero sin probar**: plantilla (stencil), mezcla, consultas de oclusión y de tiempo, presentación en X11,
   importar memoria dma-buf, `ClearDepthStencilImage`.
-- **Falta**: draws indirectos, `firstInstance`, imágenes de almacenamiento, texturas cúbicas y 3D, multimuestreo, distancias de
+- **Falta**: imágenes de almacenamiento, texturas cúbicas y 3D, multimuestreo, distancias de
   recorte, tamaño de punto, shaders de geometría, `DispatchIndirect`, caché de shaders, `robustBufferAccess`.
   El envío a la gráfica es síncrono (se espera a que termine cada envío).
 

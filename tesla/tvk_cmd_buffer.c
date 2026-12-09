@@ -94,6 +94,7 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->cmds);
    util_dynarray_clear(&cmd->refs);
    util_dynarray_clear(&cmd->ibs);
+   util_dynarray_clear(&cmd->indirect);
    cmd->upload = NULL;
    cmd->upload_used = 0;
    memset(&cmd->cs, 0, sizeof(cmd->cs));
@@ -117,6 +118,7 @@ tvk_cmd_destroy(struct vk_command_buffer *vk_cmd)
    util_dynarray_fini(&cmd->cmds);
    util_dynarray_fini(&cmd->refs);
    util_dynarray_fini(&cmd->ibs);
+   util_dynarray_fini(&cmd->indirect);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&cmd->vk.pool->alloc, cmd);
 }
@@ -146,6 +148,7 @@ tvk_cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    util_dynarray_init(&cmd->refs, NULL);
    util_dynarray_init(&cmd->owned, NULL);
    util_dynarray_init(&cmd->ibs, NULL);
+   util_dynarray_init(&cmd->indirect, NULL);
    cmd->vk.dynamic_graphics_state.vi = &cmd->dyn_vi;
    cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->dyn_sl;
 

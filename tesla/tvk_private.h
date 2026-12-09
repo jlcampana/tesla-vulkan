@@ -70,6 +70,7 @@
 #define TVK_CB_AUX_SAMPLE_OFFSET 0x380
 #define TVK_CB_AUX_MEMBAR_OFFSET 0x6c4
 #define TVK_CB_AUX_RUNOUT_OFFSET (0x10000 - 0x10)
+#define TVK_CB_AUX_DRAW_OFFSET   0x700   /* first_vertex, base_instance, draw_id del draw en curso */
 
 /* Tabla de texturas (TIC) y de samplers (TSC) en dev->txc: 2048 entradas de 32 bytes cada una */
 #define TVK_TIC_COUNT 2048
@@ -432,6 +433,7 @@ struct tvk_cmd_buffer {
    struct util_dynarray refs;    /* struct tvk_submit_bo: BOs que usan las órdenes */
    struct util_dynarray owned;   /* struct tvk_bo *: BOs propios (temporales y el de órdenes) */
    struct util_dynarray ibs;     /* struct tvk_cmd_ib: trozos que el FIFO lee de otro BO */
+   struct util_dynarray indirect; /* struct tvk_cmd_indirect: draws que se completan al enviar */
    struct tvk_bo *upload;
    uint32_t upload_used;
    struct vk_vertex_input_state dyn_vi;
@@ -524,6 +526,30 @@ struct tvk_cmd_ib {
    uint32_t offset;
    uint32_t bytes;
 };
+
+/* Un draw ya resuelto (el estado 3D está emitido) */
+struct tvk_draw {
+   uint32_t prim;            /* VERTEX_BEGIN_GL sin INSTANCE_NEXT */
+   bool indexed;
+   uint32_t count, instances, first, first_instance, draw_id;
+   int32_t vertex_offset;
+   struct tvk_bo *ib_bo;     /* índices: BO, desplazamiento y bytes por índice */
+   uint64_t ib_offset;
+   uint32_t isz;
+};
+
+/* Draw indirecto: el hardware no lee los argumentos de memoria, así que el envío se para en «at», espera a
+ * la gráfica, lee los argumentos con la CPU y genera los draws (el envío ya es síncrono) */
+struct tvk_cmd_indirect {
+   uint32_t at;              /* palabra de cmds donde va */
+   uint32_t ib_at;           /* trozos IB grabados antes */
+   struct tvk_draw draw;     /* plantilla: primitiva e índices */
+   struct tvk_bo *bo;        /* argumentos */
+   uint64_t offset;
+   uint32_t count, stride;
+};
+
+void tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d);
 
 int tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
                    const struct tvk_cmd_ib *ibs, uint32_t ib_count,
