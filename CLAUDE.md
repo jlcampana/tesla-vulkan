@@ -54,6 +54,12 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   textura, cara_cw/ccw). `TVK_DEBUG_VOLCAR=f.ppm` guarda un fotograma presentado (con la sesión bloqueada niri no
   enseña la ventana ni deja capturar, y da 1 aviso de fotograma por segundo). `LD_PRELOAD=~/vk/pila.so` imprime la
   pila al caerse. Imágenes y samplers separados (unidades TIC y TSC independientes, LINKED_TSC 0) e inmutables.
-  Falta: firstInstance, storage images, cubos,
+  Sesión 2: secundarios (vk_cmd_enqueue del runtime + `cmd_dispatch`; needs_cmd_queue en los secundarios), BlitImage
+  con el motor 2D (objeto 0x502d en el subcanal 4, como nv50_blit_eng2d), ClearColor/DepthStencilImage (RT0/zeta a
+  mano), eventos (palabra en GART), buffer views y texel buffers (TIC ONE_D_BUFFER); las unidades sin sampler llevan
+  `dev->null_tsc` (sin TSC válido texelFetch devuelve 0); gl_FragCoord/gl_PointCoord → entradas con
+  nir_lower_sysvals_to_varyings (el codegen no entiende load_frag_coord). Pruebas texel, blit, blit_espejo, limpiar,
+  evento, secundario.
+  Falta: draws indirectos (DrawIndirect2KHR: NULL), firstInstance, storage images, cubos,
   multimuestreo, distancias de recorte, tamaño de punto, caché de shaders.
 

@@ -14,6 +14,7 @@
 #include "util/u_math.h"
 #include "nv50/nv50_3d.xml.h"
 #include "nv50/nv50_compute.xml.h"
+#include "nv50/nv50_2d.xml.h"
 #include "nv_object.xml.h"
 #include <unistd.h>
 
@@ -21,6 +22,8 @@
 #include "util/u_math.h"
 #include "vk_sync.h"
 #include "vk_util.h"
+#include "vk_cmd_enqueue_entrypoints.h"
+#include "vk_common_entrypoints.h"
 #include "vulkan/wsi/wsi_common.h"
 
 /* ---- Cola ---- */
@@ -295,6 +298,8 @@ tvk_device_init_engines(struct tvk_device *dev)
    ret = tvk_channel_object_new(&dev->chan, TVK_HANDLE_3D, dev->class_3d);
    if (!ret)
       ret = tvk_channel_object_new(&dev->chan, TVK_HANDLE_CP, TVK_CLASS_CP);
+   if (!ret)
+      ret = tvk_channel_object_new(&dev->chan, TVK_HANDLE_2D, TVK_CLASS_2D);
    if (ret)
       return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "objetos 3D/cálculo: %s",
                        strerror(-ret));
@@ -312,6 +317,7 @@ tvk_device_init_engines(struct tvk_device *dev)
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "memoria del dispositivo");
    }
    memset(dev->txc.map, 0, 3 << 16);
+   dev->null_tsc = tvk_default_tsc(dev);
    simple_mtx_init(&dev->code_lock, mtx_plain);
    simple_mtx_init(&dev->txc_lock, mtx_plain);
 
@@ -325,6 +331,16 @@ tvk_device_init_engines(struct tvk_device *dev)
 
    const uint64_t pvp = dev->uniforms.offset + (2 << 16), pfp = dev->uniforms.offset + (3 << 16);
    const uint64_t tls = dev->tls.offset, stack = dev->stack.offset, txc = dev->txc.offset;
+
+   /* 2D: como nv50_screen_init_hwctx (para BlitImage) */
+   OUT1(TVK_SUBC_2D, NV01_SUBCHAN_OBJECT, TVK_HANDLE_2D);
+   OUT_MTHD(TVK_SUBC_2D, NV50_2D_DMA_NOTIFY, 4);
+   OUT(TVK_NOTIFIER); OUT(TVK_CTXDMA_VRAM); OUT(TVK_CTXDMA_VRAM); OUT(TVK_CTXDMA_VRAM);
+   OUT1(TVK_SUBC_2D, NV50_2D_OPERATION, NV50_2D_OPERATION_SRCCOPY);
+   OUT1(TVK_SUBC_2D, NV50_2D_CLIP_ENABLE, 0);
+   OUT1(TVK_SUBC_2D, NV50_2D_COLOR_KEY_ENABLE, 0);
+   OUT1(TVK_SUBC_2D, NV50_2D_SET_PIXELS_FROM_MEMORY_SAFE_OVERLAP, 1);
+   OUT1(TVK_SUBC_2D, NV50_2D_COND_MODE, NV50_2D_COND_MODE_ALWAYS);
 
    /* 3D: como nv50_screen_init_hwctx */
    OUT1(TVK_SUBC_3D, NV01_SUBCHAN_OBJECT, TVK_HANDLE_3D);
@@ -495,12 +511,21 @@ tvk_CreateDevice(VkPhysicalDevice physicalDevice,
       return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    struct vk_device_dispatch_table dispatch_table;
-   vk_device_dispatch_table_from_entrypoints(&dispatch_table, &tvk_device_entrypoints, true);
+   /* Command buffers secundarios: lo que se graba en ellos va a la cola genérica del runtime
+    * (vk_cmd_enqueue) y CmdExecuteCommands lo reproduce en el primario con cmd_dispatch */
+   vk_device_dispatch_table_from_entrypoints(&dispatch_table,
+                                             &vk_cmd_enqueue_unless_primary_device_entrypoints, true);
+   vk_device_dispatch_table_from_entrypoints(&dispatch_table, &tvk_device_entrypoints, false);
    vk_device_dispatch_table_from_entrypoints(&dispatch_table, &wsi_device_entrypoints, false);
+
+   vk_device_dispatch_table_from_entrypoints(&dev->cmd_dispatch, &tvk_device_entrypoints, true);
+   vk_device_dispatch_table_from_entrypoints(&dev->cmd_dispatch, &wsi_device_entrypoints, false);
+   vk_device_dispatch_table_from_entrypoints(&dev->cmd_dispatch, &vk_common_device_entrypoints, false);
 
    result = vk_device_init(&dev->vk, &pdev->vk, &dispatch_table, pCreateInfo, pAllocator);
    if (result != VK_SUCCESS)
       goto fail_alloc;
+   dev->vk.command_dispatch_table = &dev->cmd_dispatch;
 
    dev->fd = open(pdev->render_path, O_RDWR | O_CLOEXEC);
    if (dev->fd < 0) {

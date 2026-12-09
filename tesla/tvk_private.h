@@ -32,6 +32,7 @@
 #include "util/bitset.h"
 #include "util/log.h"
 #include "vk_sampler.h"
+#include "vk_buffer_view.h"
 #include "vulkan/wsi/wsi_common.h"
 
 #define TVK_VENDOR_ID 0x10de
@@ -47,6 +48,8 @@
 #define TVK_CLASS_M2MF  0x5039
 #define TVK_HANDLE_3D   0xbeef5097
 #define TVK_HANDLE_CP   0xbeef50c0
+#define TVK_HANDLE_2D   0xbeef502d
+#define TVK_CLASS_2D    0x502d
 #define TVK_CLASS_CP    0x50c0       /* el driver OpenGL usa NV50_COMPUTE en MCP89; NVA3_COMPUTE solo en a3/a5/a8 */
 
 /* Segmentos de código (como nv50): VP, FP y GP de 512 KiB cada uno; el cálculo usa el de FP */
@@ -158,6 +161,7 @@ struct tvk_queue {
 
 struct tvk_device {
    struct vk_device vk;
+   struct vk_device_dispatch_table cmd_dispatch;   /* para reproducir los secundarios */
    int fd;
    struct tvk_channel chan;
    struct tvk_queue queue;
@@ -184,6 +188,7 @@ struct tvk_device {
    uint32_t code_used[3];    /* reparto simple de cada segmento VP/FP/GP (sin liberar todavía) */
    simple_mtx_t txc_lock;
    BITSET_DECLARE(tic_used, TVK_TIC_COUNT);
+   uint16_t null_tsc;   /* sampler por defecto (más cercano, recortar al borde) para unidades sin sampler */
    BITSET_DECLARE(tsc_used, TVK_TIC_COUNT);
 };
 
@@ -387,6 +392,19 @@ tvk_view_image(const struct tvk_image_view *view)
 {
    return container_of(view->vk.image, struct tvk_image, vk);
 }
+
+/* Entradas de las tablas de texturas (TIC) y samplers (TSC); 0 = ninguna */
+uint16_t tvk_txc_alloc(struct tvk_device *dev, bool tsc, const uint32_t words[8]);
+void tvk_txc_free(struct tvk_device *dev, bool tsc, uint16_t id);
+bool tvk_format_eng2d(const struct tvk_format *f);
+uint16_t tvk_default_tsc(struct tvk_device *dev);
+
+struct tvk_buffer_view {
+   struct vk_buffer_view vk;
+   uint16_t tic;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_buffer_view, vk.base, VkBufferView, VK_OBJECT_TYPE_BUFFER_VIEW)
 
 static inline uint64_t
 tvk_image_addr(const struct tvk_image *img, uint32_t level, uint32_t layer)

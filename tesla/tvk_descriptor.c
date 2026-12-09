@@ -281,6 +281,20 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
             }
          }
          break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         for (uint32_t i = 0; i < wr->descriptorCount; i++) {
+            struct tvk_descriptor *d = tvk_set_desc(set, wr->dstBinding, wr->dstArrayElement + i);
+            VK_FROM_HANDLE(tvk_buffer_view, view, wr->pTexelBufferView[i]);
+            if (!d)
+               continue;
+            *d = (struct tvk_descriptor) { 0 };
+            if (!view || !view->tic)
+               continue;
+            struct tvk_buffer *buf = container_of(view->vk.buffer, struct tvk_buffer, vk);
+            d->bo = buf->mem ? &buf->mem->bo : NULL;
+            d->tic = view->tic;
+         }
+         break;
       default:
          /* almacenamiento, adjuntos de entrada…: todavía no */
          break;

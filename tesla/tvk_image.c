@@ -232,7 +232,7 @@ tvk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageM
 /* ---- Tablas de texturas y samplers ---- */
 
 /* Reserva una entrada (la 0 no se usa: es «ninguna») y escribe sus 8 palabras por la BAR */
-static uint16_t
+uint16_t
 tvk_txc_alloc(struct tvk_device *dev, bool tsc, const uint32_t words[8])
 {
    BITSET_WORD *used = tsc ? dev->tsc_used : dev->tic_used;
@@ -254,7 +254,7 @@ tvk_txc_alloc(struct tvk_device *dev, bool tsc, const uint32_t words[8])
    return id;
 }
 
-static void
+void
 tvk_txc_free(struct tvk_device *dev, bool tsc, uint16_t id)
 {
    if (!id)
@@ -380,6 +380,19 @@ tvk_fui(float f)
 {
    union { float f; uint32_t u; } x = { .f = f };
    return x.u;
+}
+
+/* Para las unidades de textura sin sampler (texel buffers, texelFetch): el hardware quiere uno válido */
+uint16_t
+tvk_default_tsc(struct tvk_device *dev)
+{
+   const uint32_t w = tvk_wrap(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+   uint32_t tsc[8] = {
+      0x00026000 | (w << 0) | (w << 3) | (w << 6),
+      G80_TSC_1_MAG_FILTER_NEAREST | G80_TSC_1_MIN_FILTER_NEAREST | G80_TSC_1_MIP_FILTER_NEAREST,
+      0, 0, 0, 0, 0, 0,
+   };
+   return tvk_txc_alloc(dev, true, tsc);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

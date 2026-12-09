@@ -61,6 +61,12 @@ tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
    NIR_PASS(_, nir, nir_lower_system_values);
 
+   /* gl_FragCoord y gl_PointCoord: el compilador nv50 los quiere como entradas (POSITION, PCOORD) */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      const nir_lower_sysvals_to_varyings_options sv = { .frag_coord = true, .point_coord = true };
+      NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sv);
+   }
+
    /* Un shader de vértices puede leer lo que ya escribió (vkcube lee gl_Position): el compilador
     * no sabe leer salidas, así que van a temporales y se escriben al final */
    if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_GEOMETRY) {
@@ -112,7 +118,8 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
          bool ubo = bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
                     bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
          bool has_tex = bd->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                        bd->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                        bd->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                        bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
          bool has_smp = bd->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
                         bd->type == VK_DESCRIPTOR_TYPE_SAMPLER;
          if (has_tex) {

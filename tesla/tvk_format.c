@@ -107,6 +107,14 @@ tvk_format_features(const struct tvk_format *f, bool linear)
       feat |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
    if ((f->flags & TVK_FMT_ZS) && linear)
       feat = 0;
+   /* BlitImage con el motor 2D: en mosaico, formatos que entiende (los de profundidad, copia en bruto) */
+   if (!linear && (f->flags & TVK_FMT_TEX)) {
+      if (f->flags & TVK_FMT_ZS)
+         feat |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
+      else if (tvk_format_eng2d(f))
+         feat |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
+                 ((f->flags & TVK_FMT_RT) ? VK_FORMAT_FEATURE_2_BLIT_DST_BIT : 0);
+   }
    return feat;
 }
 
@@ -119,6 +127,8 @@ tvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
    VkFormatFeatureFlags2 opt = tvk_format_features(f, false);
    VkFormatFeatureFlags2 buf = (f && (f->flags & TVK_FMT_VTX)) ?
                                VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT : 0;
+   if (f && (f->flags & TVK_FMT_TEX) && !(f->flags & TVK_FMT_ZS))
+      buf |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
 
    pFormatProperties->formatProperties = (VkFormatProperties) {
       .linearTilingFeatures = (VkFormatFeatureFlags)lin,

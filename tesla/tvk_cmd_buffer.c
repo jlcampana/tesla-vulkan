@@ -130,7 +130,14 @@ tvk_cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    if (!cmd)
       return vk_error(pool->base.device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   VkResult result = vk_command_buffer_init(pool, &cmd->vk, &tvk_cmd_buffer_ops, level);
+   /* los secundarios graban en la cola genérica del runtime (ver tvk_CreateDevice) */
+   VkResult result = vk_command_buffer_init_with_params(&cmd->vk,
+      &(struct vk_command_buffer_init_params) {
+         .pool = pool,
+         .ops = &tvk_cmd_buffer_ops,
+         .level = level,
+         .needs_cmd_queue = level == VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+      });
    if (result != VK_SUCCESS) {
       vk_free(&pool->alloc, cmd);
       return result;
