@@ -1,0 +1,14 @@
+#version 450
+// Memoria compartida y barrera: cada grupo invierte su trozo de 64
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Entrada { uint a[]; };
+layout(set = 0, binding = 1) writeonly buffer Salida { uint b[]; };
+shared uint t[64];
+void main()
+{
+   uint l = gl_LocalInvocationID.x;
+   uint base = gl_WorkGroupID.x * 64u;
+   t[l] = a[base + l];
+   barrier();
+   b[base + l] = t[63u - l];
+}

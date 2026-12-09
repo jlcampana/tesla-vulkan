@@ -1,0 +1,237 @@
+/*
+ * Descriptores. Tesla no tiene tablas de descriptores que lean los shaders: los buffers se programan en
+ * ranuras del hardware (g[] y c[]) al lanzar el trabajo, así que un conjunto de descriptores es solo
+ * memoria de la CPU con dirección, tamaño y BO de cada buffer.
+ * SPDX-License-Identifier: MIT
+ */
+#include "tvk_private.h"
+
+#include <string.h>
+
+#include "util/mesa-blake3.h"
+#include "vk_alloc.h"
+#include "vk_descriptors.h"
+
+static bool
+tvk_descriptor_is_dynamic(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+          type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+                              const VkAllocationCallbacks *pAllocator,
+                              VkDescriptorSetLayout *pSetLayout)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+
+   uint32_t binding_count = 0;
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
+      binding_count = MAX2(binding_count, pCreateInfo->pBindings[i].binding + 1);
+
+   struct tvk_descriptor_set_layout *layout =
+      vk_descriptor_set_layout_zalloc(&dev->vk, sizeof(*layout) +
+                                      binding_count * sizeof(layout->binding[0]), pCreateInfo);
+   if (!layout)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   layout->binding_count = binding_count;
+
+   struct vk_sorted_bindings *sorted = NULL;
+   VkResult result = vk_create_sorted_bindings(&dev->vk, pCreateInfo, pAllocator, &sorted);
+   if (result != VK_SUCCESS) {
+      vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+      return result;
+   }
+
+   struct mesa_blake3 h;
+   _mesa_blake3_init(&h);
+   _mesa_blake3_update(&h, &binding_count, sizeof(binding_count));
+
+   uint32_t desc = 0, dyn = 0;
+   for (uint32_t i = 0; i < sorted->count; i++) {
+      const VkDescriptorSetLayoutBinding *b = &sorted->bindings[i];
+      struct tvk_descriptor_set_binding *bd = &layout->binding[b->binding];
+      bd->type = b->descriptorType;
+      bd->count = b->descriptorCount;
+      bd->desc_index = desc;
+      desc += b->descriptorCount;
+      if (tvk_descriptor_is_dynamic(b->descriptorType)) {
+         bd->dynamic_index = dyn;
+         dyn += b->descriptorCount;
+      }
+      _mesa_blake3_update(&h, &b->binding, sizeof(b->binding));
+      _mesa_blake3_update(&h, bd, sizeof(*bd));
+   }
+   layout->desc_count = desc;
+   layout->vk.dynamic_descriptor_count = dyn;
+   _mesa_blake3_final(&h, layout->vk.blake3);
+
+   vk_destroy_sorted_bindings(&dev->vk, pAllocator, sorted);
+
+   *pSetLayout = tvk_descriptor_set_layout_to_handle(layout);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetDescriptorSetLayoutSupport(VkDevice device,
+                                  const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+                                  VkDescriptorSetLayoutSupport *pSupport)
+{
+   bool ok = true;
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      if (pCreateInfo->pBindings[i].binding >= 64)
+         ok = false;
+   }
+   pSupport->supported = ok;
+}
+
+/* ---- Pools y conjuntos ---- */
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_CreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo *pCreateInfo,
+                         const VkAllocationCallbacks *pAllocator, VkDescriptorPool *pPool)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   struct tvk_descriptor_pool *pool =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*pool), VK_OBJECT_TYPE_DESCRIPTOR_POOL);
+   if (!pool)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   list_inithead(&pool->sets);
+   *pPool = tvk_descriptor_pool_to_handle(pool);
+   return VK_SUCCESS;
+}
+
+static void
+tvk_descriptor_set_free(struct tvk_device *dev, struct tvk_descriptor_set *set)
+{
+   list_del(&set->link);
+   vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
+   vk_object_free(&dev->vk, NULL, set);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
+                        VkDescriptorPoolResetFlags flags)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VK_FROM_HANDLE(tvk_descriptor_pool, pool, descriptorPool);
+   list_for_each_entry_safe(struct tvk_descriptor_set, set, &pool->sets, link)
+      tvk_descriptor_set_free(dev, set);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_DestroyDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
+                          const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VK_FROM_HANDLE(tvk_descriptor_pool, pool, descriptorPool);
+   if (!pool)
+      return;
+   tvk_ResetDescriptorPool(device, descriptorPool, 0);
+   vk_object_free(&dev->vk, pAllocator, pool);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *pAllocateInfo,
+                           VkDescriptorSet *pDescriptorSets)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VK_FROM_HANDLE(tvk_descriptor_pool, pool, pAllocateInfo->descriptorPool);
+
+   for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
+      VK_FROM_HANDLE(tvk_descriptor_set_layout, layout, pAllocateInfo->pSetLayouts[i]);
+      struct tvk_descriptor_set *set =
+         vk_object_zalloc(&dev->vk, NULL, sizeof(*set) + layout->desc_count * sizeof(set->desc[0]),
+                          VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      if (!set) {
+         for (uint32_t j = 0; j < i; j++) {
+            VK_FROM_HANDLE(tvk_descriptor_set, s, pDescriptorSets[j]);
+            tvk_descriptor_set_free(dev, s);
+            pDescriptorSets[j] = VK_NULL_HANDLE;
+         }
+         return vk_error(dev, VK_ERROR_OUT_OF_POOL_MEMORY);
+      }
+      vk_descriptor_set_layout_ref(&layout->vk);
+      set->layout = layout;
+      list_addtail(&set->link, &pool->sets);
+      pDescriptorSets[i] = tvk_descriptor_set_to_handle(set);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool, uint32_t count,
+                       const VkDescriptorSet *pDescriptorSets)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   for (uint32_t i = 0; i < count; i++) {
+      VK_FROM_HANDLE(tvk_descriptor_set, set, pDescriptorSets[i]);
+      if (set)
+         tvk_descriptor_set_free(dev, set);
+   }
+   return VK_SUCCESS;
+}
+
+/* Posición del descriptor (enlace, elemento) en el conjunto; los elementos sobrantes pasan al enlace
+ * siguiente, como dice la especificación */
+static struct tvk_descriptor *
+tvk_set_desc(struct tvk_descriptor_set *set, uint32_t binding, uint32_t elem)
+{
+   const struct tvk_descriptor_set_layout *l = set->layout;
+   while (binding < l->binding_count && elem >= l->binding[binding].count) {
+      elem -= l->binding[binding].count;
+      binding++;
+   }
+   if (binding >= l->binding_count)
+      return NULL;
+   return &set->desc[l->binding[binding].desc_index + elem];
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
+                         const VkWriteDescriptorSet *pWrites, uint32_t copyCount,
+                         const VkCopyDescriptorSet *pCopies)
+{
+   for (uint32_t w = 0; w < writeCount; w++) {
+      const VkWriteDescriptorSet *wr = &pWrites[w];
+      VK_FROM_HANDLE(tvk_descriptor_set, set, wr->dstSet);
+      switch (wr->descriptorType) {
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         for (uint32_t i = 0; i < wr->descriptorCount; i++) {
+            struct tvk_descriptor *d = tvk_set_desc(set, wr->dstBinding, wr->dstArrayElement + i);
+            const VkDescriptorBufferInfo *bi = &wr->pBufferInfo[i];
+            VK_FROM_HANDLE(tvk_buffer, buf, bi->buffer);
+            if (!d)
+               continue;
+            if (!buf || !buf->mem) {
+               *d = (struct tvk_descriptor) { 0 };
+               continue;
+            }
+            d->addr = buf->addr + bi->offset;
+            d->range = vk_buffer_range(&buf->vk, bi->offset, bi->range);
+            d->bo = &buf->mem->bo;
+         }
+         break;
+      default:
+         /* imágenes, muestreadores…: llegarán con las texturas */
+         break;
+      }
+   }
+
+   for (uint32_t c = 0; c < copyCount; c++) {
+      const VkCopyDescriptorSet *cp = &pCopies[c];
+      VK_FROM_HANDLE(tvk_descriptor_set, src, cp->srcSet);
+      VK_FROM_HANDLE(tvk_descriptor_set, dst, cp->dstSet);
+      for (uint32_t i = 0; i < cp->descriptorCount; i++) {
+         struct tvk_descriptor *s = tvk_set_desc(src, cp->srcBinding, cp->srcArrayElement + i);
+         struct tvk_descriptor *d = tvk_set_desc(dst, cp->dstBinding, cp->dstArrayElement + i);
+         if (s && d)
+            *d = *s;
+      }
+   }
+}

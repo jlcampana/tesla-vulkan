@@ -1,0 +1,13 @@
+#version 450
+// SSBO de entrada y salida, UBO y constantes de empuje; grid de 2 dimensiones
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Entrada { uint a[]; };
+layout(set = 0, binding = 1) writeonly buffer Salida { uint b[]; };
+layout(set = 0, binding = 2) uniform Params { uint mul; uint add; };
+layout(push_constant) uniform PC { uint xor_; uint n; uint ancho; };
+void main()
+{
+   uint i = gl_GlobalInvocationID.y * ancho + gl_GlobalInvocationID.x;
+   if (i < n)
+      b[i] = (a[i] * mul + add) ^ xor_;
+}

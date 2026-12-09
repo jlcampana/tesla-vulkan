@@ -6,6 +6,7 @@
  */
 #include "tvk_private.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,6 +14,9 @@
 #include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_command_pool.h"
+
+#include "nv50/nv50_compute.xml.h"
+#include "nv_object.xml.h"
 
 #define TVK_UPLOAD_CHUNK (64 * 1024)
 
@@ -26,6 +30,23 @@ uint32_t *
 tvk_cmd_space(struct tvk_cmd_buffer *cmd, uint32_t words)
 {
    return util_dynarray_grow(&cmd->cmds, uint32_t, words);
+}
+
+/* Cabecera de método + sitio para sus datos (válido hasta la siguiente llamada) */
+static uint32_t *
+tvk_cmd_mthd(struct tvk_cmd_buffer *cmd, uint32_t subc, uint32_t mthd, uint32_t count)
+{
+   uint32_t *p = tvk_cmd_space(cmd, count + 1);
+   p[0] = tvk_pkhdr(subc, mthd, count);
+   return p + 1;
+}
+
+static uint32_t *
+tvk_cmd_mthd_ni(struct tvk_cmd_buffer *cmd, uint32_t subc, uint32_t mthd, uint32_t count)
+{
+   uint32_t *p = tvk_cmd_space(cmd, count + 1);
+   p[0] = tvk_pkhdr_ni(subc, mthd, count);
+   return p + 1;
 }
 
 void
@@ -91,8 +112,7 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->refs);
    cmd->upload = NULL;
    cmd->upload_used = 0;
-   cmd->push = NULL;
-   cmd->push_bytes = 0;
+   memset(&cmd->cs, 0, sizeof(cmd->cs));
 }
 
 static void
@@ -157,18 +177,13 @@ tvk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
 
-   uint32_t bytes = util_dynarray_num_elements(&cmd->cmds, uint32_t) * 4;
-   if (bytes > 0 && cmd->vk.record_result == VK_SUCCESS) {
-      struct tvk_device *dev = tvk_cmd_device(cmd);
-      uint32_t domain = (dev->chan.pushbuf_domains & NOUVEAU_GEM_DOMAIN_GART) ?
-                        NOUVEAU_GEM_DOMAIN_GART : NOUVEAU_GEM_DOMAIN_VRAM;
-      cmd->push = tvk_cmd_new_bo(cmd, align(bytes, 4096), domain, true);
-      if (!cmd->push) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      } else {
-         memcpy(cmd->push->map, cmd->cmds.data, bytes);
-         cmd->push_bytes = bytes;
-      }
+   if (getenv("TVK_DEBUG_PUSH")) {
+      const uint32_t *w = cmd->cmds.data;
+      uint32_t n = util_dynarray_num_elements(&cmd->cmds, uint32_t);
+      fprintf(stderr, "tesla: command buffer de %u palabras\n", n);
+      for (uint32_t i = 0; i < n; i++)
+         fprintf(stderr, "%s%08x", (i % 8) ? " " : (i ? "\n  " : "  "), w[i]);
+      fprintf(stderr, "\n");
    }
    return vk_command_buffer_end(&cmd->vk);
 }
@@ -264,4 +279,158 @@ tvk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSiz
    for (uint64_t done = 0; done < size; done += chunk)
       tvk_cmd_m2mf_copy(cmd, dst->addr + dstOffset + done, bo->offset + off,
                         MIN2(chunk, size - done));
+}
+
+/* ---- Cálculo ---- */
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer,
+                           const VkBindDescriptorSetsInfo *pInfo)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   uint32_t dyn = 0;
+   for (uint32_t i = 0; i < pInfo->descriptorSetCount; i++) {
+      uint32_t idx = pInfo->firstSet + i;
+      VK_FROM_HANDLE(tvk_descriptor_set, set, pInfo->pDescriptorSets[i]);
+      if (idx >= TVK_MAX_SETS)
+         break;
+      cmd->cs.sets[idx] = set;
+      if (!set)
+         continue;
+      uint32_t n = set->layout->vk.dynamic_descriptor_count;
+      for (uint32_t k = 0; k < n && dyn + k < pInfo->dynamicOffsetCount; k++) {
+         if (k < TVK_MAX_DYNAMIC)
+            cmd->cs.dynamic[idx][k] = pInfo->pDynamicOffsets[dyn + k];
+      }
+      dyn += n;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *pInfo)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   if (pInfo->offset + pInfo->size <= TVK_MAX_PUSH)
+      memcpy(cmd->cs.push + pInfo->offset, pInfo->pValues, pInfo->size);
+}
+
+static const struct tvk_descriptor *
+tvk_cmd_slot_desc(struct tvk_cmd_buffer *cmd, const struct tvk_slot *slot, uint64_t *addr)
+{
+   const struct tvk_descriptor_set *set = cmd->cs.sets[slot->set];
+   if (!set || slot->desc_index >= set->layout->desc_count)
+      return NULL;
+   const struct tvk_descriptor *d = &set->desc[slot->desc_index];
+   if (!d->bo)
+      return NULL;
+   *addr = d->addr;
+   if (slot->dynamic && slot->dynamic_index < TVK_MAX_DYNAMIC)
+      *addr += cmd->cs.dynamic[slot->set][slot->dynamic_index];
+   return d;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t baseY, uint32_t baseZ,
+                    uint32_t gx, uint32_t gy, uint32_t gz)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   struct tvk_shader *sh = cmd->cs.shader;
+   uint32_t *p;
+
+   if (!sh || !gx || !gy || !gz)
+      return;
+   if (baseX || baseY || baseZ) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   /* SSBO → g[i] (+ tamaño en AUX para el compilador) */
+   for (uint32_t i = 0; i < sh->ssbo_count; i++) {
+      uint64_t addr = 0;
+      const struct tvk_descriptor *d = tvk_cmd_slot_desc(cmd, &sh->ssbo[i], &addr);
+      uint32_t range = d ? d->range : 0;
+      if (d)
+         tvk_cmd_ref_bo(cmd, d->bo, true);
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GLOBAL(i), 5);
+      p[0] = addr >> 32;
+      p[1] = addr;
+      p[2] = 0;
+      p[3] = range ? align(range, 256) - 1 : 0;
+      p[4] = NV50_COMPUTE_GLOBAL_MODE_LINEAR;
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_ADDR, 1);
+      p[0] = (TVK_CB_AUX_BUF_INFO(i) << (8 - 2)) | TVK_CB_AUX;
+      p = tvk_cmd_mthd_ni(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_DATA(0), 1);
+      p[0] = range;
+   }
+
+   /* UBO → buffer de constantes 96+j → c(1+j) */
+   for (uint32_t j = 0; j < sh->ubo_count; j++) {
+      uint64_t addr = 0;
+      const struct tvk_descriptor *d = tvk_cmd_slot_desc(cmd, &sh->ubo[j], &addr);
+      if (!d) {
+         p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_SET_PROGRAM_CB, 1);
+         p[0] = (1 + j) << 8;
+         continue;
+      }
+      tvk_cmd_ref_bo(cmd, d->bo, false);
+      uint32_t size = MIN2(align(d->range, 0x100), 0x10000);
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_DEF_ADDRESS_HIGH, 3);
+      p[0] = addr >> 32;
+      p[1] = addr;
+      p[2] = ((TVK_CB_UBO0 + j) << 16) | (size & 0xffff);
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_SET_PROGRAM_CB, 1);
+      p[0] = ((TVK_CB_UBO0 + j) << 12) | ((1 + j) << 8) | 1;
+   }
+
+   /* constantes de empuje → c0; AUX → c15 */
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_ADDR, 1);
+   p[0] = (0 << 8) | TVK_CB_PCP;
+   p = tvk_cmd_mthd_ni(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_DATA(0), TVK_MAX_PUSH / 4);
+   memcpy(p, cmd->cs.push, TVK_MAX_PUSH);
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_SET_PROGRAM_CB, 1);
+   p[0] = (TVK_CB_PCP << 12) | (0 << 8) | 1;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_SET_PROGRAM_CB, 1);
+   p[0] = (TVK_CB_AUX << 12) | (15 << 8) | 1;
+
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_CODE_CB_FLUSH, 1);
+   p[0] = 0;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_CP_START_ID, 1);
+   p[0] = sh->code_base;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_SHARED_SIZE, 1);
+   p[0] = align(MAX2(sh->smem_size, TVK_SHARED_BASE), 0x40);
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_CP_REG_ALLOC_TEMP, 1);
+   p[0] = sh->max_gpr;
+
+   uint32_t threads = sh->block[0] * sh->block[1] * sh->block[2];
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_BLOCKDIM_XY, 2);
+   p[0] = (sh->block[1] << 16) | sh->block[0];
+   p[1] = sh->block[2];
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_BLOCK_ALLOC, 1);
+   p[0] = (1 << 16) | threads;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_BLOCKDIM_LATCH, 1);
+   p[0] = 1;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GRIDDIM, 1);
+   p[0] = (gy << 16) | gx;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GRIDID, 1);
+   p[0] = 1;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_USER_PARAM_COUNT, 1);
+   p[0] = 1 << 8;
+
+   /* el hardware solo tiene grid de 2 dimensiones: una tanda por cada z */
+   for (uint32_t z = 0; z < gz; z++) {
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_USER_PARAM(0), 1);
+      p[0] = gz | (z << 16);
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_LAUNCH, 1);
+      p[0] = 0;
+   }
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_GRAPH_SERIALIZE, 1);
+   p[0] = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset)
+{
+   /* Tesla no puede leer el tamaño del grid de memoria: haría falta esperar a la CPU */
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 }

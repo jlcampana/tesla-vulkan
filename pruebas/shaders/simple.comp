@@ -1,0 +1,9 @@
+#version 450
+// Lo más sencillo: cada hilo escribe su número en el buffer
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 1) buffer Salida { uint b[]; };
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   b[i] = i;
+}
