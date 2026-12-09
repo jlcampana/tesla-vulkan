@@ -178,6 +178,14 @@ tvk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuff
          tvk_m2mf_rect(cmd, &dst, &src, img->fmt->bpp,
                        region->imageExtent.width, region->imageExtent.height);
       }
+      if (buf->mem->exported && img->fmt->bpp == 4) {
+         uint32_t row = region->bufferRowLength ? region->bufferRowLength : region->imageExtent.width;
+         cmd->volcar.mem = buf->mem;
+         cmd->volcar.offset = buf->addr - buf->mem->bo.offset + region->bufferOffset;
+         cmd->volcar.w = region->imageExtent.width;
+         cmd->volcar.h = region->imageExtent.height;
+         cmd->volcar.pitch = row * 4;
+      }
    }
 }
 

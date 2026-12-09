@@ -375,9 +375,10 @@ tvk_emit_raster(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphics_sta
 
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_CULL_FACE_ENABLE, 3);
    p[0] = (rs->cull_mode & VK_CULL_MODE_FRONT_AND_BACK) != 0;
-   /* Vulkan mide el giro con la Y hacia abajo: su «antihorario» es el horario de OpenGL */
-   p[1] = rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE ? NV50_3D_FRONT_FACE_CW
-                                                           : NV50_3D_FRONT_FACE_CCW;
+   /* El hardware mide el giro en coordenadas de ventana tal como salen de nuestro viewport (Y hacia
+    * abajo, como Vulkan): el sentido es el mismo (comprobado con vkcube y pruebas/triangulo cara_*) */
+   p[1] = rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE ? NV50_3D_FRONT_FACE_CCW
+                                                           : NV50_3D_FRONT_FACE_CW;
    switch (rs->cull_mode & VK_CULL_MODE_FRONT_AND_BACK) {
    case VK_CULL_MODE_FRONT_BIT: p[2] = NV50_3D_CULL_FACE_FRONT; break;
    case VK_CULL_MODE_FRONT_AND_BACK: p[2] = NV50_3D_CULL_FACE_FRONT_AND_BACK; break;

@@ -60,6 +60,16 @@ tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
    NIR_PASS(_, nir, nir_lower_system_values);
+
+   /* Un shader de vértices puede leer lo que ya escribió (vkcube lee gl_Position): el compilador
+    * no sabe leer salidas, así que van a temporales y se escriben al final */
+   if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_GEOMETRY) {
+      NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir),
+               nir_var_shader_out);
+      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+      NIR_PASS(_, nir, nir_lower_var_copies);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   }
 }
 
 /* Lo que influye en la compilación además del SPIR-V: de momento nada (solo cálculo) */

@@ -68,6 +68,7 @@ tvk_files = files(
   'tvk_image.c',
   'tvk_instance.c',
   'tvk_physical_device.c',
+  'tvk_query.c',
   'tvk_private.h',
 )
 

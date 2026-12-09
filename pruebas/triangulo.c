@@ -140,6 +140,7 @@ struct pipe_cfg {
    size_t vs_tam, fs_tam;
    bool vertices;   /* pos vec2 + color vec3 en un buffer */
    bool z;
+   int cara;        /* 0 sin eliminar caras; 1 elimina traseras con frontal horaria; 2 antihoraria */
    VkPipelineLayout pl;
    VkRenderPass rp;
 };
@@ -175,8 +176,10 @@ tuberia(const struct pipe_cfg *c)
            .pScissors = &(VkRect2D){ { 0, 0 }, { W, H } } },
         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-           .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
-           .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1 },
+           .polygonMode = VK_POLYGON_MODE_FILL,
+           .cullMode = c->cara ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE,
+           .frontFace = c->cara == 1 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE,
+           .lineWidth = 1 },
         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
@@ -338,6 +341,8 @@ static int
 p_geometria(const char *nombre)
 {
    const bool z = !strcmp(nombre, "profundidad"), idx = !strcmp(nombre, "indices");
+   /* El triángulo 0 va (0,0) → (64,0) → (0,64) en la ventana (Y abajo): en Vulkan es horario */
+   const int cara = !strcmp(nombre, "cara_cw") ? 1 : !strcmp(nombre, "cara_ccw") ? 2 : 0;
    struct img c = imagen(FMT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, W, H,
                          VK_IMAGE_ASPECT_COLOR_BIT);
    struct img d = { 0 };
@@ -366,7 +371,7 @@ p_geometria(const char *nombre)
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1,
         .pPushConstantRanges = &(VkPushConstantRange){ VK_SHADER_STAGE_VERTEX_BIT, 0, 4 } }, NULL, &pl));
    VkRenderPass rp = render_pass(z);
-   struct pipe_cfg cfg = { tri_vert, tri_frag, sizeof(tri_vert), sizeof(tri_frag), true, z, pl, rp };
+   struct pipe_cfg cfg = { tri_vert, tri_frag, sizeof(tri_vert), sizeof(tri_frag), true, z, cara, pl, rp };
    VkPipeline p = tuberia(&cfg);
    VkFramebuffer fb = framebuffer(rp, c.v, z ? d.v : VK_NULL_HANDLE);
 
@@ -404,6 +409,10 @@ p_geometria(const char *nombre)
       const struct pixel ps[] = { { 32, 32, 0xff0000ff, 0 }, { 20, 20, 0xff0000ff, 0 }, { 43, 43, 0xff0000ff, 0 },
                                   { 4, 4, 0xff000000, 0 }, { 60, 32, 0xff000000, 0 } };
       r = comprobar(nombre, out.p, ps, 5);
+   } else if (cara == 2) {
+      /* horario con frontal antihoraria = trasera: no se dibuja */
+      const struct pixel ps[] = { { 2, 2, 0xff000000, 0 }, { 20, 20, 0xff000000, 0 } };
+      r = comprobar(nombre, out.p, ps, 2);
    } else {
       /* (0,0) casi rojo; (62,1) casi verde; (1,62) casi azul; (60,60) fondo negro */
       const struct pixel ps[] = { { 0, 0, 0xffff0000, 12 }, { 62, 0, 0xff00ff00, 12 },
@@ -487,7 +496,7 @@ p_textura(void)
    }, 0, NULL);
 
    VkRenderPass rp = render_pass(false);
-   struct pipe_cfg cfg = { tex_vert, tex_frag, sizeof(tex_vert), sizeof(tex_frag), false, false, pl, rp };
+   struct pipe_cfg cfg = { tex_vert, tex_frag, sizeof(tex_vert), sizeof(tex_frag), false, false, 0, pl, rp };
    VkPipeline p = tuberia(&cfg);
    VkFramebuffer fb = framebuffer(rp, c.v, VK_NULL_HANDLE);
 
@@ -583,6 +592,8 @@ main(int argc, char **argv)
    if (SI("profundidad")) fallos += p_geometria("profundidad");
    if (SI("indices")) fallos += p_geometria("indices");
    if (SI("textura")) fallos += p_textura();
+   if (SI("cara_cw")) fallos += p_geometria("cara_cw");
+   if (SI("cara_ccw")) fallos += p_geometria("cara_ccw");
 
    vkDestroyCommandPool(dev, pool, NULL);
    vkDestroyDevice(dev, NULL);

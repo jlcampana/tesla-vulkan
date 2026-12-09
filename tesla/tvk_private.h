@@ -32,6 +32,7 @@
 #include "util/bitset.h"
 #include "util/log.h"
 #include "vk_sampler.h"
+#include "vulkan/wsi/wsi_common.h"
 
 #define TVK_VENDOR_ID 0x10de
 #define TVK_MAX_MEMORY_HEAPS 2
@@ -139,7 +140,14 @@ struct tvk_physical_device {
 
    struct vk_sync_type syncobj_type;
    const struct vk_sync_type *sync_types[2];
+
+   struct wsi_device wsi_device;
 };
+
+#if defined(VK_USE_PLATFORM_WAYLAND_KHR) || defined(VK_USE_PLATFORM_XCB_KHR) || \
+    defined(VK_USE_PLATFORM_XLIB_KHR)
+#define TVK_USE_WSI_PLATFORM
+#endif
 
 VK_DEFINE_HANDLE_CASTS(tvk_physical_device, vk.base, VkPhysicalDevice,
                        VK_OBJECT_TYPE_PHYSICAL_DEVICE)
@@ -203,6 +211,7 @@ struct tvk_device_memory {
    struct vk_device_memory vk;
    struct tvk_bo bo;
    uint8_t kind;
+   bool exported;   /* pasada como dma-buf (presentación) */
 };
 
 /* Tipos de memoria lineales (buffers e imágenes lineales) o los de un tipo de mosaico */
@@ -405,6 +414,13 @@ struct tvk_cmd_buffer {
    uint32_t upload_used;
    struct vk_vertex_input_state dyn_vi;
    struct vk_sample_locations_state dyn_sl;
+
+   /* TVK_DEBUG_VOLCAR: última copia a memoria exportada (la de la presentación) */
+   struct {
+      struct tvk_device_memory *mem;
+      uint64_t offset;
+      uint32_t w, h, pitch;
+   } volcar;
 
    struct {
       struct tvk_shader *shader;

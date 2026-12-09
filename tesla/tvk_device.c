@@ -5,6 +5,7 @@
 #include "tvk_private.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,6 +114,46 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
    return ret;
 }
 
+/* TVK_DEBUG_VOLCAR=fichero.ppm: cada 30 fotogramas presentados guarda el último (BGRA → PPM).
+ * Sirve para ver qué se presenta sin mirar la pantalla. */
+static void
+tvk_debug_volcar(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
+{
+   static const char *path;
+   static bool init;
+   static unsigned frame;
+   if (!init) {
+      path = getenv("TVK_DEBUG_VOLCAR");
+      init = true;
+   }
+   if (!path || !cmd->volcar.mem || (++frame % 30) != 0)
+      return;
+
+   struct tvk_bo *bo = &cmd->volcar.mem->bo;
+   bool mapped = bo->map != NULL;
+   if (!mapped && tvk_bo_map(dev->fd, bo))
+      return;
+   FILE *f = fopen(path, "wb");
+   if (f) {
+      fprintf(f, "P6\n%u %u\n255\n", cmd->volcar.w, cmd->volcar.h);
+      uint8_t *row = malloc(cmd->volcar.w * 3);
+      for (uint32_t y = 0; row && y < cmd->volcar.h; y++) {
+         const uint8_t *s = (const uint8_t *)bo->map + cmd->volcar.offset + (uint64_t)y * cmd->volcar.pitch;
+         for (uint32_t x = 0; x < cmd->volcar.w; x++) {
+            row[x * 3 + 0] = s[x * 4 + 2];
+            row[x * 3 + 1] = s[x * 4 + 1];
+            row[x * 3 + 2] = s[x * 4 + 0];
+         }
+         fwrite(row, 1, cmd->volcar.w * 3, f);
+      }
+      free(row);
+      fclose(f);
+      fprintf(stderr, "tesla: fotograma %u en %s\n", frame, path);
+   }
+   if (!mapped)
+      tvk_bo_unmap(bo);
+}
+
 static VkResult
 tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -140,6 +181,9 @@ tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    int ret = tvk_device_wait_idle(dev);
    if (ret)
       return vk_queue_set_lost(vk_queue, "esperando a la gráfica: %s", strerror(-ret));
+
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++)
+      tvk_debug_volcar(dev, container_of(submit->command_buffers[i], struct tvk_cmd_buffer, vk));
 
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       result = vk_sync_signal(&dev->vk, submit->signals[i].sync,
@@ -562,6 +606,21 @@ tvk_AllocateMemory(VkDevice device,
    uint32_t domain = mt->domain;
    mem->kind = mt->kind;
 
+   /* Memoria de otro (dma-buf): el BO ya trae su tipo de almacenamiento */
+   const VkImportMemoryFdInfoKHR *imp =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   if (imp && imp->handleType) {
+      int ret = tvk_bo_import(dev->fd, imp->fd, &mem->bo);
+      if (ret) {
+         vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "importar dma-buf: %s", strerror(-ret));
+      }
+      mem->kind = (mem->bo.tile_flags >> 8) & 0xff;
+      close(imp->fd);   /* la especificación: al importar bien, el fd pasa a ser nuestro */
+      *pMem = tvk_device_memory_to_handle(mem);
+      return VK_SUCCESS;
+   }
+
    /* Páginas grandes de 64 KiB en la VM de Tesla: alinear así evita mezclar tamaños de página */
    uint64_t size = align64(pAllocateInfo->allocationSize, 4096);
    int ret = tvk_bo_new(dev->fd, size, 0x10000, domain, 0, (uint32_t)mt->kind << 8, &mem->bo);
@@ -574,6 +633,57 @@ tvk_AllocateMemory(VkDevice device,
 
    *pMem = tvk_device_memory_to_handle(mem);
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_GetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, int *pFd)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VK_FROM_HANDLE(tvk_device_memory, mem, pGetFdInfo->memory);
+   int ret = tvk_bo_export(dev->fd, &mem->bo, pFd);
+   mem->exported = true;
+   if (ret)
+      return vk_errorf(dev, VK_ERROR_TOO_MANY_OBJECTS, "exportar dma-buf: %s", strerror(-ret));
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_GetMemoryFdPropertiesKHR(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, int fd,
+                             VkMemoryFdPropertiesKHR *pMemoryFdProperties)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   struct tvk_physical_device *pdev = tvk_device_physical(dev);
+   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
+       handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   struct tvk_bo bo;
+   int ret = tvk_bo_import(dev->fd, fd, &bo);
+   if (ret)
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   /* No cerrar el handle: GEM da el mismo a cada importación del mismo BO y puede estar en uso */
+   pMemoryFdProperties->memoryTypeBits = tvk_memory_type_bits(pdev, (bo.tile_flags >> 8) & 0xff);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice,
+                                              const VkPhysicalDeviceExternalBufferInfo *pInfo,
+                                              VkExternalBufferProperties *pProps)
+{
+   VkExternalMemoryHandleTypeFlags fd_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+                                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   if (!pInfo->flags && (pInfo->handleType & fd_types)) {
+      pProps->externalMemoryProperties = (VkExternalMemoryProperties) {
+         .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                                   VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+         .exportFromImportedHandleTypes = fd_types,
+         .compatibleHandleTypes = fd_types,
+      };
+   } else {
+      pProps->externalMemoryProperties = (VkExternalMemoryProperties) {
+         .compatibleHandleTypes = pInfo->handleType,
+      };
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

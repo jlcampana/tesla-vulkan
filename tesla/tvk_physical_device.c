@@ -46,6 +46,13 @@ tvk_chipset_name(uint32_t chipset)
    }
 }
 
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+tvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+{
+   VK_FROM_HANDLE(tvk_physical_device, pdev, physicalDevice);
+   return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, pName);
+}
+
 static void
 tvk_get_device_extensions(struct vk_device_extension_table *ext)
 {
@@ -54,6 +61,12 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_get_memory_requirements2 = true,
       .KHR_bind_memory2 = true,
       .KHR_maintenance1 = true,
+      .KHR_external_memory = true,
+      .KHR_external_memory_fd = true,
+      .EXT_external_memory_dma_buf = true,
+#ifdef TVK_USE_WSI_PLATFORM
+      .KHR_swapchain = true,
+#endif
    };
 }
 
@@ -348,6 +361,23 @@ tvk_create_drm_physical_device(struct vk_instance *vk_instance,
    pdev->sync_types[n] = NULL;
    pdev->vk.supported_sync_types = pdev->sync_types;
 
+   /* Presentación: siempre con copia a un buffer lineal (el compositor no sabe leer nuestro mosaico,
+    * no hay modificadores DRM en Tesla) que se pasa como dma-buf */
+   result = wsi_device_init(&pdev->wsi_device, tvk_physical_device_to_handle(pdev), tvk_wsi_proc_addr,
+                            &instance->vk.alloc, -1, NULL,
+                            &(struct wsi_device_options) { .sw_device = false });
+   if (result != VK_SUCCESS) {
+      vk_physical_device_finish(&pdev->vk);
+      vk_free(&instance->vk.alloc, pdev);
+      close(fd);
+      return result;
+   }
+   pdev->wsi_device.supports_scanout = false;
+   pdev->wsi_device.supports_modifiers = false;
+   /* BGRA8 primero: con RGBA16F (lo que elige vkcube si va antes) se mueve el doble de memoria */
+   pdev->wsi_device.force_bgra8_unorm_first = true;
+   pdev->vk.wsi_device = &pdev->wsi_device;
+
    close(fd);
    *out = &pdev->vk;
    return VK_SUCCESS;
@@ -357,6 +387,8 @@ void
 tvk_physical_device_destroy(struct vk_physical_device *vk_pdev)
 {
    struct tvk_physical_device *pdev = container_of(vk_pdev, struct tvk_physical_device, vk);
+   pdev->vk.wsi_device = NULL;
+   wsi_device_finish(&pdev->wsi_device, &pdev->vk.instance->alloc);
    vk_physical_device_finish(&pdev->vk);
    vk_free(&pdev->vk.instance->alloc, pdev);
 }
@@ -408,10 +440,3 @@ tvk_GetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice physicalDevic
    *pPropertyCount = 0;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-tvk_GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice,
-                                              const VkPhysicalDeviceExternalBufferInfo *pInfo,
-                                              VkExternalBufferProperties *pProps)
-{
-   pProps->externalMemoryProperties = (VkExternalMemoryProperties) { 0 };
-}

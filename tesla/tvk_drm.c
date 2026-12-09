@@ -5,6 +5,7 @@
 #include "tvk_drm.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -54,6 +55,7 @@ tvk_bo_new(int fd, uint64_t size, uint32_t align, uint32_t domain,
       return -errno;
 
    bo_from_info(bo, &req.info);
+   bo->tile_flags = req.info.tile_flags;
    return 0;
 }
 
@@ -69,6 +71,35 @@ tvk_bo_map(int fd, struct tvk_bo *bo)
       return -errno;
 
    bo->map = map;
+   return 0;
+}
+
+/* dma-buf: para la presentación (el compositor importa el BO) y la memoria importada */
+int
+tvk_bo_export(int fd, struct tvk_bo *bo, int *dmabuf)
+{
+   if (drmPrimeHandleToFD(fd, bo->handle, DRM_CLOEXEC | DRM_RDWR, dmabuf))
+      return -errno;
+   return 0;
+}
+
+int
+tvk_bo_import(int fd, int dmabuf, struct tvk_bo *bo)
+{
+   uint32_t handle;
+   memset(bo, 0, sizeof(*bo));
+   if (drmPrimeFDToHandle(fd, dmabuf, &handle))
+      return -errno;
+
+   struct drm_nouveau_gem_info info = { .handle = handle };
+   if (drmCommandWriteRead(fd, DRM_NOUVEAU_GEM_INFO, &info, sizeof(info))) {
+      int ret = -errno;
+      struct drm_gem_close c = { .handle = handle };
+      drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &c);
+      return ret;
+   }
+   bo_from_info(bo, &info);
+   bo->tile_flags = info.tile_flags;
    return 0;
 }
 
