@@ -72,6 +72,9 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   DispatchIndirect igual que los draws (`tvk_cmd_indirect.dispatch`; estado en `tvk_flush_compute`, lanzamiento en
   `tvk_emit_dispatch`); calculo.c `indirecto` con los argumentos escritos por la GPU. Pruebas mezcla, plantilla
   (D24S8) y consultas (oclusión = 1024 muestras exactas, marcas de tiempo crecientes).
+  Comprimidos BC1–BC5 (`fmt->blk` = 4; bpp por bloque, kind 0x70): disposición, copias y subresource layout en
+  bloques (`tvk_fmt_blocks`); solo en mosaico. BC6H/BC7 son de Fermi (nv50_formats: uso `t` = 0 en nv50), así que
+  `textureCompressionBC` sigue apagado. Prueba bc1.
   Falta: DrawIndirectCount, storage images,
   multimuestreo, distancias de recorte, tamaño de punto, caché de shaders.
 

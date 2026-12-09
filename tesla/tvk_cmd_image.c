@@ -105,6 +105,9 @@ tvk_image_rect(const struct tvk_image *img, uint32_t level, uint32_t layer,
 {
    const struct tvk_image_level *lvl = &img->level[level];
    uint64_t base = tvk_image_addr(img, level, layer);
+   /* comprimidos: todo en bloques */
+   x = tvk_fmt_blocks(img->fmt, x);
+   y = tvk_fmt_blocks(img->fmt, y);
 
    *r = (struct tvk_rect) { .pitch = lvl->pitch };
    if (img->linear) {
@@ -113,8 +116,8 @@ tvk_image_rect(const struct tvk_image *img, uint32_t level, uint32_t layer,
       r->base = base;
       r->tiled = true;
       r->tile_mode = lvl->tile_mode;
-      r->width = u_minify(img->vk.extent.width, level);
-      r->height = u_minify(img->vk.extent.height, level);
+      r->width = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.width, level));
+      r->height = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.height, level));
       r->x = x;
       r->y = y;
    }
@@ -126,6 +129,8 @@ tvk_buffer_rect(const struct tvk_buffer *buf, const VkBufferImageCopy2 *region,
 {
    uint32_t row = region->bufferRowLength ? region->bufferRowLength : region->imageExtent.width;
    uint32_t rows = region->bufferImageHeight ? region->bufferImageHeight : region->imageExtent.height;
+   row = tvk_fmt_blocks(img->fmt, row);
+   rows = tvk_fmt_blocks(img->fmt, rows);
    uint32_t pitch = row * img->fmt->bpp;
    *r = (struct tvk_rect) {
       .base = buf->addr + region->bufferOffset + (uint64_t)pitch * rows * layer,
@@ -165,7 +170,8 @@ tvk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIma
          tvk_image_rect(img, sub->mipLevel, first + l,
                         region->imageOffset.x, region->imageOffset.y, &dst);
          tvk_m2mf_rect(cmd, &dst, &src, img->fmt->bpp,
-                       region->imageExtent.width, region->imageExtent.height);
+                       tvk_fmt_blocks(img->fmt, region->imageExtent.width),
+                       tvk_fmt_blocks(img->fmt, region->imageExtent.height));
       }
    }
 }
@@ -189,7 +195,8 @@ tvk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuff
                         region->imageOffset.x, region->imageOffset.y, &src);
          tvk_buffer_rect(buf, region, img, l, &dst);
          tvk_m2mf_rect(cmd, &dst, &src, img->fmt->bpp,
-                       region->imageExtent.width, region->imageExtent.height);
+                       tvk_fmt_blocks(img->fmt, region->imageExtent.width),
+                       tvk_fmt_blocks(img->fmt, region->imageExtent.height));
       }
       if (buf->mem->exported && img->fmt->bpp == 4) {
          uint32_t row = region->bufferRowLength ? region->bufferRowLength : region->imageExtent.width;
@@ -227,7 +234,9 @@ tvk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
                         region->srcOffset.x, region->srcOffset.y, &s);
          tvk_image_rect(dst, region->dstSubresource.mipLevel, dfirst + l,
                         region->dstOffset.x, region->dstOffset.y, &d);
-         tvk_m2mf_rect(cmd, &d, &s, src->fmt->bpp, region->extent.width, region->extent.height);
+         /* la extensión va en píxeles del origen (un bloque comprimido = un píxel del otro formato) */
+         tvk_m2mf_rect(cmd, &d, &s, src->fmt->bpp, tvk_fmt_blocks(src->fmt, region->extent.width),
+                       tvk_fmt_blocks(src->fmt, region->extent.height));
       }
    }
 }

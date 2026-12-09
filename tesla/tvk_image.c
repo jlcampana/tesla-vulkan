@@ -35,8 +35,9 @@ static void
 tvk_image_layout(struct tvk_image *img)
 {
    const uint32_t bpp = img->fmt->bpp;
-   uint32_t w = img->vk.extent.width;
-   uint32_t h = img->vk.extent.height;
+   /* en bloques (comprimidos): la gráfica cuenta las filas de bloques al elegir el mosaico */
+   uint32_t w = tvk_fmt_blocks(img->fmt, img->vk.extent.width);
+   uint32_t h = tvk_fmt_blocks(img->fmt, img->vk.extent.height);
 
    if (img->linear) {
       img->level[0].offset = 0;
@@ -61,8 +62,8 @@ tvk_image_layout(struct tvk_image *img)
          lvl->tile_mode = 0x20;
       lvl->pitch = align(w * bpp, TVK_TILE_W(lvl->tile_mode));
       total += (uint64_t)lvl->pitch * align(h, TVK_TILE_H(lvl->tile_mode)) * d;
-      w = u_minify(w, 1);
-      h = u_minify(h, 1);
+      w = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.width, l + 1));
+      h = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.height, l + 1));
       d = u_minify(d, 1);
    }
    if (img->vk.array_layers > 1) {
@@ -184,7 +185,7 @@ tvk_image_subresource_layout(const struct tvk_image *img, const VkImageSubresour
 {
    const VkImageSubresource *s = &sub->imageSubresource;
    const struct tvk_image_level *lvl = &img->level[s->mipLevel];
-   uint32_t h = u_minify(img->vk.extent.height, s->mipLevel);
+   uint32_t h = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.height, s->mipLevel));
 
    layout->subresourceLayout = (VkSubresourceLayout) {
       .offset = img->layer_stride * s->arrayLayer + lvl->offset,   /* 3D: arrayLayer es 0 */

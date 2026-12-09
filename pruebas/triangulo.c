@@ -834,17 +834,22 @@ p_instancias(const char *nombre, int modo)
    return r;
 }
 
-/* Tipos de textura: 0 cubo, 1 3D, 2 array 2D, 3 1D. Cada cuadrante (32×32) lee una cara/rebanada/capa/texel */
+/* Tipos de textura: 0 cubo, 1 3D, 2 array 2D, 3 1D, 4 BC1 8×8 (2×2 bloques lisos).
+ * Cada cuadrante (32×32) lee una cara/rebanada/capa/texel/bloque */
 static int
 p_tipos(const char *nombre, int modo)
 {
    /* ARGB (como se lee el destino BGRA) */
    const uint32_t pal[6] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff, 0xffffff00, 0xffff00ff };
-   static const VkImageType tipos[4] = { VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_1D };
-   static const VkImageViewType vistas[4] = { VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_3D,
-                                              VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_1D };
+   static const VkImageType tipos[5] = { VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_1D,
+                                         VK_IMAGE_TYPE_2D };
+   static const VkImageViewType vistas[5] = { VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_3D,
+                                              VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_1D,
+                                              VK_IMAGE_VIEW_TYPE_2D };
+   const VkFormat tf = modo == 4 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
    const uint32_t capas = modo == 0 ? 6 : modo == 2 ? 4 : 1;
-   const VkExtent3D ext = modo == 3 ? (VkExtent3D){ 4, 1, 1 } : (VkExtent3D){ 4, 4, modo == 1 ? 4 : 1 };
+   const VkExtent3D ext = modo == 3 ? (VkExtent3D){ 4, 1, 1 } : modo == 4 ? (VkExtent3D){ 8, 8, 1 } :
+                          (VkExtent3D){ 4, 4, modo == 1 ? 4 : 1 };
 
    struct img c = imagen(FMT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, W, H,
                          VK_IMAGE_ASPECT_COLOR_BIT);
@@ -858,15 +863,25 @@ p_tipos(const char *nombre, int modo)
       uint32_t v = pal[modo == 3 ? k % 6 : (k / 16) % 6];
       tp[k] = (v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16);
    }
+   if (modo == 4) {
+      /* bloques BC1: color0 (565), color1 = 0, índices 0 → todo color0. Rojo, verde / azul, blanco */
+      const uint16_t c565[4] = { 0xf800, 0x07e0, 0x001f, 0xffff };
+      for (int k = 0; k < 4; k++) {
+         tp[2 * k] = c565[k];
+         tp[2 * k + 1] = 0;
+      }
+   }
    float *u = ub.p;
    const float pos[6][4] = { { -1, -1, 0.5, 1 }, { 1, -1, 0.5, 1 }, { -1, 1, 0.5, 1 },
                              { 1, -1, 0.5, 1 }, { 1, 1, 0.5, 1 }, { -1, 1, 0.5, 1 } };
    memcpy(u, pos, sizeof(pos));
+   const float uv[6][4] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+   memcpy(u + 24, uv, sizeof(uv));
 
    struct img t;
    MIRA(vkCreateImage(dev, &(VkImageCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .flags = modo == 0 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
-        .imageType = tipos[modo], .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = ext, .mipLevels = 1,
+        .imageType = tipos[modo], .format = tf, .extent = ext, .mipLevels = 1,
         .arrayLayers = capas, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT }, NULL, &t.i));
    VkMemoryRequirements req;
@@ -877,7 +892,7 @@ p_tipos(const char *nombre, int modo)
         NULL, &t.m));
    MIRA(vkBindImageMemory(dev, t.i, t.m, 0));
    MIRA(vkCreateImageView(dev, &(VkImageViewCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = t.i, .viewType = vistas[modo], .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .image = t.i, .viewType = vistas[modo], .format = tf,
         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, capas } }, NULL, &t.v));
 
    VkSampler smp;
@@ -917,8 +932,9 @@ p_tipos(const char *nombre, int modo)
         .pImageInfo = &(VkDescriptorImageInfo){ smp, t.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } },
    }, 0, NULL);
 
-   static const uint32_t *fs[4] = { cubo_frag, tex3d_frag, arr_frag, tex1d_frag };
-   static const size_t fs_tam[4] = { sizeof(cubo_frag), sizeof(tex3d_frag), sizeof(arr_frag), sizeof(tex1d_frag) };
+   static const uint32_t *fs[5] = { cubo_frag, tex3d_frag, arr_frag, tex1d_frag, tex_frag };
+   static const size_t fs_tam[5] = { sizeof(cubo_frag), sizeof(tex3d_frag), sizeof(arr_frag), sizeof(tex1d_frag),
+                                     sizeof(tex_frag) };
    VkRenderPass rp = render_pass(false);
    struct pipe_cfg cfg = { tex_vert, fs[modo], sizeof(tex_vert), fs_tam[modo], false, false, false, 0, pl, rp };
    VkPipeline p = tuberia(&cfg);
@@ -1037,6 +1053,7 @@ main(int argc, char **argv)
    if (SI("tex3d")) fallos += p_tipos("tex3d", 1);
    if (SI("array")) fallos += p_tipos("array", 2);
    if (SI("tex1d")) fallos += p_tipos("tex1d", 3);
+   if (SI("bc1")) fallos += p_tipos("bc1", 4);
    if (SI("cara_cw")) fallos += p_geometria("cara_cw");
    if (SI("cara_ccw")) fallos += p_geometria("cara_ccw");
 

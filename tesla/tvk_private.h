@@ -105,15 +105,23 @@ struct tvk_mem_type {
 
 struct tvk_format {
    VkFormat vk;
-   uint8_t bpp;       /* bytes por píxel */
+   uint8_t bpp;       /* bytes por píxel (por bloque si es comprimido) */
    uint8_t kind;      /* tipo de memoria en mosaico */
    uint32_t rt;       /* formato de superficie (color) o de zeta */
    uint32_t tic;      /* palabra 0 de la TIC (tamaños, tipos y fuentes) */
    uint32_t vtx;      /* formato de atributo de vértice */
    uint16_t flags;
+   uint8_t blk;       /* comprimidos: lado del bloque (4); 0 = sin comprimir */
 };
 
 const struct tvk_format *tvk_format(VkFormat format);
+
+/* Ancho o alto en bloques (en píxeles si el formato no está comprimido) */
+static inline uint32_t
+tvk_fmt_blocks(const struct tvk_format *f, uint32_t px)
+{
+   return f->blk ? (px + f->blk - 1) / f->blk : px;
+}
 
 #define TVK_TILED_KIND_COUNT 5
 extern const uint8_t tvk_tiled_kinds[TVK_TILED_KIND_COUNT];
@@ -415,7 +423,7 @@ tvk_image_layer_size(const struct tvk_image *img, uint32_t level)
    if (img->vk.image_type != VK_IMAGE_TYPE_3D)
       return img->layer_stride;
    const struct tvk_image_level *lvl = &img->level[level];
-   uint32_t h = u_minify(img->vk.extent.height, level);
+   uint32_t h = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.height, level));
    return (uint64_t)lvl->pitch * (img->linear ? h : align(h, TVK_TILE_H(lvl->tile_mode)));
 }
 

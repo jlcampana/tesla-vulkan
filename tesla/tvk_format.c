@@ -56,6 +56,23 @@ static const struct tvk_format tvk_formats[] = {
    { VK_FORMAT_R32G32_UINT, 8, 0, 0, 0, VTX(32_32, UINT), VX },
    { VK_FORMAT_R32G32B32A32_UINT, 16, 0, 0, 0, VTX(32_32_32_32, UINT), VX },
 
+   /* comprimidos (BC1–BC5; BC6H/BC7 solo los tiene Fermi): bloques de 4×4, en memoria 0x70 como nv50 */
+#define BC(vk, bytes, sz, t, r, g, b, a, fl) \
+   { VK_FORMAT_##vk, bytes, 0x70, 0, TIC(G80_TIC_0_COMPONENTS_SIZES_##sz, t, t, t, t, r, g, b, a), 0, TX | (fl), 4 }
+   BC(BC1_RGB_UNORM_BLOCK, 8, DXT1, UNORM, R, G, B, ONE_FLOAT, 0),
+   BC(BC1_RGB_SRGB_BLOCK, 8, DXT1, UNORM, R, G, B, ONE_FLOAT, TVK_FMT_SRGB),
+   BC(BC1_RGBA_UNORM_BLOCK, 8, DXT1, UNORM, R, G, B, A, 0),
+   BC(BC1_RGBA_SRGB_BLOCK, 8, DXT1, UNORM, R, G, B, A, TVK_FMT_SRGB),
+   BC(BC2_UNORM_BLOCK, 16, DXT23, UNORM, R, G, B, A, 0),
+   BC(BC2_SRGB_BLOCK, 16, DXT23, UNORM, R, G, B, A, TVK_FMT_SRGB),
+   BC(BC3_UNORM_BLOCK, 16, DXT45, UNORM, R, G, B, A, 0),
+   BC(BC3_SRGB_BLOCK, 16, DXT45, UNORM, R, G, B, A, TVK_FMT_SRGB),
+   BC(BC4_UNORM_BLOCK, 8, DXN1, UNORM, R, ZERO, ZERO, ONE_FLOAT, 0),
+   BC(BC4_SNORM_BLOCK, 8, DXN1, SNORM, R, ZERO, ZERO, ONE_FLOAT, 0),
+   BC(BC5_UNORM_BLOCK, 16, DXN2, UNORM, R, G, ZERO, ONE_FLOAT, 0),
+   BC(BC5_SNORM_BLOCK, 16, DXN2, SNORM, R, G, ZERO, ONE_FLOAT, 0),
+#undef BC
+
    /* profundidad: cada una con su tipo de memoria */
    { VK_FORMAT_D16_UNORM, 2, 0x6c, G80_ZETA_FORMAT_Z16_UNORM,
      TIC(G200_TIC_0_COMPONENTS_SIZES_Z16, UNORM, UINT, UINT, UINT, R, R, R, ONE_FLOAT), 0,
@@ -105,7 +122,7 @@ tvk_format_features(const struct tvk_format *f, bool linear)
    /* profundidad solo en mosaico; color lineal sí se puede dibujar (sin profundidad) */
    if ((f->flags & TVK_FMT_ZS) && !linear)
       feat |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
-   if ((f->flags & TVK_FMT_ZS) && linear)
+   if (((f->flags & TVK_FMT_ZS) || f->blk) && linear)
       feat = 0;
    /* BlitImage con el motor 2D: en mosaico, formatos que entiende (los de profundidad, copia en bruto) */
    if (!linear && (f->flags & TVK_FMT_TEX)) {
