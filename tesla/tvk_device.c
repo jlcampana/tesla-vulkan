@@ -60,10 +60,11 @@ tvk_device_wait_idle(struct tvk_device *dev)
 /* Copia las órdenes al anillo y las manda (con los BOs del dispositivo); no espera */
 int
 tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
+               const struct tvk_cmd_ib *ibs, uint32_t ib_count,
                const struct tvk_submit_bo *bos, uint32_t bo_count)
 {
    int ret;
-   if (!bytes)
+   if (!bytes && !ib_count)
       return 0;
    if (dev->ring_used + bytes > dev->ring.size) {
       if ((ret = tvk_device_wait_idle(dev)))
@@ -76,9 +77,24 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
    uint32_t off = dev->ring_used;
    memcpy((char *)dev->ring.map + off, words, bytes);
 
+   /* trozos: anillo, IB, anillo, IB… */
+   struct tvk_push_entry *push = malloc((2 * ib_count + 1) * sizeof(*push));
    struct tvk_submit_bo *all = malloc((bo_count + TVK_DEVICE_BO_COUNT) * sizeof(*all));
-   if (!all)
+   if (!push || !all) {
+      free(push);
+      free(all);
       return -ENOMEM;
+   }
+   uint32_t np = 0, at = 0;
+   for (uint32_t i = 0; i < ib_count; i++) {
+      if (ibs[i].at > at)
+         push[np++] = (struct tvk_push_entry) { &dev->ring, off + at * 4, (ibs[i].at - at) * 4 };
+      push[np++] = (struct tvk_push_entry) { ibs[i].bo, ibs[i].offset, ibs[i].bytes };
+      at = ibs[i].at;
+   }
+   if (bytes > at * 4)
+      push[np++] = (struct tvk_push_entry) { &dev->ring, off + at * 4, bytes - at * 4 };
+
    if (bo_count)
       memcpy(all, bos, bo_count * sizeof(*all));
    /* los del dispositivo que ya existan (durante la inicialización aún faltan) */
@@ -89,7 +105,8 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
       if (devbos[i].bo->handle)
          all[n++] = devbos[i];
    }
-   ret = tvk_channel_submit(&dev->chan, &dev->ring, off, bytes, all, n);
+   ret = tvk_channel_submit(&dev->chan, push, np, all, n);
+   free(push);
    free(all);
    if (!ret)
       dev->ring_used = align(off + bytes, 64);
@@ -113,6 +130,8 @@ tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          container_of(submit->command_buffers[i], struct tvk_cmd_buffer, vk);
       int ret = tvk_device_run(dev, cmd->cmds.data,
                                util_dynarray_num_elements(&cmd->cmds, uint32_t) * 4,
+                               util_dynarray_begin(&cmd->ibs),
+                               util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
                                util_dynarray_begin(&cmd->refs),
                                util_dynarray_num_elements(&cmd->refs, struct tvk_submit_bo));
       if (ret)
@@ -151,7 +170,7 @@ tvk_channel_init_state(struct tvk_device *dev)
    p[n++] = tvk_pkhdr(TVK_SUBC_M2MF, 0x021c, 1);   /* LINEAR_OUT */
    p[n++] = 1;
 
-   ret = tvk_device_run(dev, p, n * 4, NULL, 0);
+   ret = tvk_device_run(dev, p, n * 4, NULL, 0, NULL, 0);
    if (!ret)
       ret = tvk_device_wait_idle(dev);
    if (ret)
@@ -243,13 +262,14 @@ tvk_device_init_engines(struct tvk_device *dev)
    if (tvk_dev_bo(dev, (3u << TVK_CODE_SEG_LOG2) + 0x1000, true, &dev->code) ||
        tvk_dev_bo(dev, stack_size, false, &dev->stack) ||
        tvk_dev_bo(dev, tls_size, false, &dev->tls) ||
-       tvk_dev_bo(dev, 2 << 16, false, &dev->uniforms) ||
+       tvk_dev_bo(dev, 4 << 16, false, &dev->uniforms) ||
        tvk_dev_bo(dev, 3 << 16, true, &dev->txc)) {
       tvk_device_free_bos(dev);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "memoria del dispositivo");
    }
    memset(dev->txc.map, 0, 3 << 16);
    simple_mtx_init(&dev->code_lock, mtx_plain);
+   simple_mtx_init(&dev->txc_lock, mtx_plain);
 
    uint32_t *p = calloc(4096, sizeof(uint32_t)), c = 0;
    if (!p) {
@@ -259,17 +279,100 @@ tvk_device_init_engines(struct tvk_device *dev)
    const uint64_t code = dev->code.offset;
    const uint64_t pcp = dev->uniforms.offset, aux = dev->uniforms.offset + (1 << 16);
 
-   /* 3D: lo mínimo para que el cálculo encuentre su código (va en el segmento FP del objeto 3D) */
+   const uint64_t pvp = dev->uniforms.offset + (2 << 16), pfp = dev->uniforms.offset + (3 << 16);
+   const uint64_t tls = dev->tls.offset, stack = dev->stack.offset, txc = dev->txc.offset;
+
+   /* 3D: como nv50_screen_init_hwctx */
    OUT1(TVK_SUBC_3D, NV01_SUBCHAN_OBJECT, TVK_HANDLE_3D);
    OUT1(TVK_SUBC_3D, NV50_3D_COND_MODE, NV50_3D_COND_MODE_ALWAYS);
+   OUT1(TVK_SUBC_3D, NV50_3D_DMA_NOTIFY, TVK_NOTIFIER);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_DMA_ZETA, 11);
+   for (unsigned i = 0; i < 11; i++)
+      OUT(TVK_CTXDMA_VRAM);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_DMA_COLOR(0), NV50_3D_DMA_COLOR__LEN);
+   for (unsigned i = 0; i < NV50_3D_DMA_COLOR__LEN; i++)
+      OUT(TVK_CTXDMA_VRAM);
    OUT1(TVK_SUBC_3D, NV50_3D_REG_MODE, NV50_3D_REG_MODE_STRIPED);
    OUT1(TVK_SUBC_3D, NV50_3D_UNK1400_LANES, 0xf);
+   OUT1(TVK_SUBC_3D, NV50_3D_WATCHDOG_TIMER, 0x18);
+   /* sin compresión: los tipos de memoria que usamos no la piden */
+   OUT1(TVK_SUBC_3D, NV50_3D_ZETA_COMP_ENABLE, 0);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_RT_COMP_ENABLE(0), 8);
+   for (unsigned i = 0; i < 8; i++)
+      OUT(0);
+   OUT1(TVK_SUBC_3D, NV50_3D_RT_CONTROL, 1);
+   OUT1(TVK_SUBC_3D, NV50_3D_CSAA_ENABLE, 0);
+   OUT1(TVK_SUBC_3D, NV50_3D_MULTISAMPLE_ENABLE, 0);
+   OUT1(TVK_SUBC_3D, NV50_3D_MULTISAMPLE_MODE, NV50_3D_MULTISAMPLE_MODE_MS1);
+   OUT1(TVK_SUBC_3D, NV50_3D_MULTISAMPLE_CTRL, 0);
+   OUT1(TVK_SUBC_3D, NV50_3D_PRIM_RESTART_WITH_DRAW_ARRAYS, 1);
+   OUT1(TVK_SUBC_3D, NV50_3D_BLEND_SEPARATE_ALPHA, 1);
+   OUT1(TVK_SUBC_3D, NVA0_3D_TEX_MISC, 0);
+   OUT1(TVK_SUBC_3D, NV50_3D_SCREEN_Y_CONTROL, 0);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_WINDOW_OFFSET_X, 2);
+   OUT(0); OUT(0);
+   OUT1(TVK_SUBC_3D, NV50_3D_ZCULL_REGION, 0x3f);
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_VP_ADDRESS_HIGH, 2);
    OUT(code >> 32); OUT(code);
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_FP_ADDRESS_HIGH, 2);
    OUT((code + (1u << TVK_CODE_SEG_LOG2)) >> 32); OUT(code + (1u << TVK_CODE_SEG_LOG2));
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_GP_ADDRESS_HIGH, 2);
    OUT((code + (2u << TVK_CODE_SEG_LOG2)) >> 32); OUT(code + (2u << TVK_CODE_SEG_LOG2));
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_LOCAL_ADDRESS_HIGH, 3);
+   OUT(tls >> 32); OUT(tls); OUT(util_logbase2(dev->tls_bytes / 8));
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_STACK_ADDRESS_HIGH, 3);
+   OUT(stack >> 32); OUT(stack); OUT(4);
+   /* buffers de constantes: empuje de vértices y fragmentos, y AUX (compartidos con el cálculo) */
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_CB_DEF_ADDRESS_HIGH, 3);
+   OUT(pvp >> 32); OUT(pvp); OUT((TVK_CB_PVP << 16) | 0x0000);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_CB_DEF_ADDRESS_HIGH, 3);
+   OUT(pfp >> 32); OUT(pfp); OUT((TVK_CB_PFP << 16) | 0x0000);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_CB_DEF_ADDRESS_HIGH, 3);
+   OUT(aux >> 32); OUT(aux); OUT((TVK_CB_AUX << 16) | 0x0000);
+   p[c++] = tvk_pkhdr_ni(TVK_SUBC_3D, NV50_3D_SET_PROGRAM_CB, 3);
+   OUT((TVK_CB_AUX << 12) | 0xf01);
+   OUT((TVK_CB_AUX << 12) | 0xf21);
+   OUT((TVK_CB_AUX << 12) | 0xf31);
+   /* lecturas de vértices fuera del buffer → 0 */
+   OUT1(TVK_SUBC_3D, NV50_3D_CB_ADDR, (TVK_CB_AUX_RUNOUT_OFFSET << (8 - 2)) | TVK_CB_AUX);
+   p[c++] = tvk_pkhdr_ni(TVK_SUBC_3D, NV50_3D_CB_DATA(0), 4);
+   OUT(0); OUT(0); OUT(0); OUT(0);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_VERTEX_RUNOUT_ADDRESS_HIGH, 2);
+   OUT((aux + TVK_CB_AUX_RUNOUT_OFFSET) >> 32); OUT(aux + TVK_CB_AUX_RUNOUT_OFFSET);
+   for (unsigned i = 0; i < 3; i++)
+      OUT1(TVK_SUBC_3D, NV50_3D_TEX_LIMITS(i), 0x54);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_TIC_ADDRESS_HIGH, 3);
+   OUT(txc >> 32); OUT(txc); OUT(TVK_TIC_COUNT - 1);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_TSC_ADDRESS_HIGH, 3);
+   OUT((txc + TVK_TSC_OFFSET) >> 32); OUT(txc + TVK_TSC_OFFSET); OUT(TVK_TIC_COUNT - 1);
+   OUT1(TVK_SUBC_3D, NV50_3D_LINKED_TSC, 0);
+   OUT1(TVK_SUBC_3D, NV50_3D_CLIP_RECTS_EN, 0);
+   OUT1(TVK_SUBC_3D, NV50_3D_CLIP_RECTS_MODE, NV50_3D_CLIP_RECTS_MODE_INSIDE_ANY);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_CLIP_RECT_HORIZ(0), 16);
+   for (unsigned i = 0; i < 16; i++)
+      OUT(0);
+   OUT1(TVK_SUBC_3D, NV50_3D_CLIPID_ENABLE, 0);
+   OUT1(TVK_SUBC_3D, NV50_3D_VIEWPORT_TRANSFORM_EN, 1);
+   for (unsigned i = 0; i < 16; i++) {
+      OUT_MTHD(TVK_SUBC_3D, NV50_3D_DEPTH_RANGE_NEAR(i), 2);
+      OUT(0x00000000); OUT(0x3f800000);   /* 0.0, 1.0 */
+      OUT_MTHD(TVK_SUBC_3D, NV50_3D_VIEWPORT_HORIZ(i), 2);
+      OUT(8192 << 16); OUT(8192 << 16);
+   }
+   OUT1(TVK_SUBC_3D, NV50_3D_VIEW_VOLUME_CLIP_CTRL, 0x1080);
+   OUT1(TVK_SUBC_3D, NV50_3D_CLEAR_FLAGS, NV50_3D_CLEAR_FLAGS_CLEAR_RECT_VIEWPORT);
+   for (unsigned i = 0; i < 16; i++) {
+      OUT_MTHD(TVK_SUBC_3D, NV50_3D_SCISSOR_ENABLE(i), 3);
+      OUT(1); OUT(8192 << 16); OUT(8192 << 16);
+   }
+   OUT1(TVK_SUBC_3D, NV50_3D_RASTERIZE_ENABLE, 1);
+   OUT1(TVK_SUBC_3D, NV50_3D_POINT_RASTER_RULES, NV50_3D_POINT_RASTER_RULES_OGL);
+   OUT1(TVK_SUBC_3D, NV50_3D_FRAG_COLOR_CLAMP_EN, 0);   /* Vulkan no limita el color */
+   OUT1(TVK_SUBC_3D, NV50_3D_EDGEFLAG, 1);
+   OUT1(TVK_SUBC_3D, NV50_3D_VB_ELEMENT_BASE, 0);
+   OUT1(TVK_SUBC_3D, NV84_3D_VERTEX_ID_BASE, 0);
+   OUT1(TVK_SUBC_3D, NV50_3D_UNK0FDC, 1);
+   OUT1(TVK_SUBC_3D, NV50_3D_UNK19C0, 1);
    OUT1(TVK_SUBC_3D, NV50_3D_CODE_CB_FLUSH, 0);
 
    /* Cálculo */
@@ -319,7 +422,7 @@ tvk_device_init_engines(struct tvk_device *dev)
    OUT(aux + TVK_CB_AUX_MEMBAR_OFFSET);
 
    assert(c <= 4096);
-   ret = tvk_device_run(dev, p, c * 4, NULL, 0);
+   ret = tvk_device_run(dev, p, c * 4, NULL, 0, NULL, 0);
    if (!ret)
       ret = tvk_device_wait_idle(dev);
    free(p);
@@ -418,6 +521,7 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    tvk_device_free_bos(dev);
    tvk_device_free_rings(dev);
    simple_mtx_destroy(&dev->code_lock);
+   simple_mtx_destroy(&dev->txc_lock);
    tvk_channel_free(&dev->chan);
    close(dev->fd);
    vk_device_finish(&dev->vk);
@@ -425,6 +529,17 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 }
 
 /* ---- Memoria ---- */
+
+uint32_t
+tvk_memory_type_bits(struct tvk_physical_device *pdev, uint8_t kind)
+{
+   uint32_t bits = 0;
+   for (uint32_t i = 0; i < pdev->type_count; i++) {
+      if (pdev->mem[i].kind == kind)
+         bits |= 1u << i;
+   }
+   return bits;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL
 tvk_AllocateMemory(VkDevice device,
@@ -443,20 +558,13 @@ tvk_AllocateMemory(VkDevice device,
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   uint32_t domain;
-   switch (pdev->type_kind[pAllocateInfo->memoryTypeIndex]) {
-   case TVK_MEM_VRAM:
-   case TVK_MEM_VRAM_MAP:
-      domain = NOUVEAU_GEM_DOMAIN_VRAM;
-      break;
-   default:
-      domain = NOUVEAU_GEM_DOMAIN_GART;
-      break;
-   }
+   const struct tvk_mem_type *mt = &pdev->mem[pAllocateInfo->memoryTypeIndex];
+   uint32_t domain = mt->domain;
+   mem->kind = mt->kind;
 
    /* Páginas grandes de 64 KiB en la VM de Tesla: alinear así evita mezclar tamaños de página */
    uint64_t size = align64(pAllocateInfo->allocationSize, 4096);
-   int ret = tvk_bo_new(dev->fd, size, 0x10000, domain, 0, 0, &mem->bo);
+   int ret = tvk_bo_new(dev->fd, size, 0x10000, domain, 0, (uint32_t)mt->kind << 8, &mem->bo);
    if (ret) {
       vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
       return vk_errorf(dev, domain == NOUVEAU_GEM_DOMAIN_VRAM ?
@@ -573,7 +681,7 @@ tvk_GetDeviceBufferMemoryRequirements(VkDevice device,
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
       .size = align64(pInfo->pCreateInfo->size, align),
       .alignment = align,
-      .memoryTypeBits = BITFIELD_MASK(pdev->type_count),
+      .memoryTypeBits = tvk_memory_type_bits(pdev, 0),
    };
 
    vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {

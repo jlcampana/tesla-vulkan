@@ -217,8 +217,25 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
             d->bo = &buf->mem->bo;
          }
          break;
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+         for (uint32_t i = 0; i < wr->descriptorCount; i++) {
+            struct tvk_descriptor *d = tvk_set_desc(set, wr->dstBinding, wr->dstArrayElement + i);
+            const VkDescriptorImageInfo *ii = &wr->pImageInfo[i];
+            VK_FROM_HANDLE(tvk_image_view, view, ii->imageView);
+            VK_FROM_HANDLE(tvk_sampler, smp, ii->sampler);
+            if (!d)
+               continue;
+            *d = (struct tvk_descriptor) { 0 };
+            if (!view || !smp || !view->tic)
+               continue;
+            struct tvk_image *img = tvk_view_image(view);
+            d->bo = img->mem ? &img->mem->bo : NULL;
+            d->tic = view->tic;
+            d->tsc = smp->tsc;
+         }
+         break;
       default:
-         /* imágenes, muestreadores…: llegarán con las texturas */
+         /* imágenes sueltas, samplers sueltos, almacenamiento…: todavía no */
          break;
       }
    }

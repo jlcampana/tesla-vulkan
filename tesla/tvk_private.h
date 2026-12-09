@@ -13,6 +13,8 @@
 #include "tvk_entrypoints.h"
 
 #include "vk_buffer.h"
+#include "vk_image.h"
+#include "vk_graphics_state.h"
 #include "vk_command_buffer.h"
 #include "util/u_dynarray.h"
 #include "vk_device.h"
@@ -27,10 +29,13 @@
 #include "vk_shader.h"
 #include "util/list.h"
 #include "util/simple_mtx.h"
+#include "util/bitset.h"
+#include "util/log.h"
+#include "vk_sampler.h"
 
 #define TVK_VENDOR_ID 0x10de
 #define TVK_MAX_MEMORY_HEAPS 2
-#define TVK_MAX_MEMORY_TYPES 3
+#define TVK_MAX_MEMORY_TYPES 8
 
 /* Subcanales y objetos de motor (los mismos números que el driver OpenGL nv50) */
 #define TVK_SUBC_3D   3
@@ -45,16 +50,30 @@
 
 /* Segmentos de código (como nv50): VP, FP y GP de 512 KiB cada uno; el cálculo usa el de FP */
 #define TVK_CODE_SEG_LOG2 19
+#define TVK_CODE_SEG_VP   0
 #define TVK_CODE_SEG_FP   1
 
 /* Buffers de constantes del hardware (127 como máximo) y ranuras cX[] de los programas */
 #define TVK_CB_PCP   126   /* constantes de empuje del cálculo → c0 */
 #define TVK_CB_AUX   127   /* auxiliar del compilador → c15 */
 #define TVK_CB_UBO0  96    /* UBO i del cálculo → buffer 96+i → c(1+i) */
+#define TVK_CB_PVP   123   /* constantes de empuje de los vértices → c0 */
+#define TVK_CB_PFP   125   /* constantes de empuje de los fragmentos → c0 */
+#define TVK_CB_VS_UBO0 64  /* UBO j de los vértices → buffer 64+j → c(1+j) */
+#define TVK_CB_FS_UBO0 80  /* UBO j de los fragmentos → buffer 80+j → c(1+j) */
+#define TVK_CB_AUX_TEX_MS_OFFSET 0x080
+#define TVK_CB_AUX_MS_OFFSET     0x280
+#define TVK_CB_AUX_SAMPLE_OFFSET 0x380
 #define TVK_CB_AUX_MEMBAR_OFFSET 0x6c4
+#define TVK_CB_AUX_RUNOUT_OFFSET (0x10000 - 0x10)
+
+/* Tabla de texturas (TIC) y de samplers (TSC) en dev->txc: 2048 entradas de 32 bytes cada una */
+#define TVK_TIC_COUNT 2048
+#define TVK_TSC_OFFSET 0x10000
 #define TVK_CB_AUX_BUF_INFO(i) (0x3c4 + (i) * 12 * 4)
 #define TVK_MAX_SSBOS 15   /* g[0..14]; g[15] es toda la memoria (lo usa el compilador para las barreras) */
 #define TVK_MAX_UBOS  14   /* c1..c14 */
+#define TVK_MAX_TEXTURES 16  /* unidades de textura por etapa (TEX_LIMITS 0x54: 16 TIC, 16 TSC) */
 #define TVK_MAX_SETS  4
 #define TVK_MAX_PUSH  128
 #define TVK_MAX_DYNAMIC 16
@@ -64,11 +83,34 @@
 #define TVK_TLS_TEMPS   16          /* registros temporales vec4 por hilo en memoria local (scratch) */
 
 /* Cómo se reserva cada tipo de memoria que se ofrece */
-enum tvk_mem_kind {
-   TVK_MEM_VRAM,        /* los 256 MB que el firmware reserva para la gráfica; sin mapear en la CPU */
-   TVK_MEM_VRAM_MAP,    /* VRAM mapeable en la CPU (por la BAR, sin caché) */
-   TVK_MEM_GART,        /* RAM del sistema vista por la gráfica */
+struct tvk_mem_type {
+   uint32_t domain;   /* NOUVEAU_GEM_DOMAIN_VRAM o _GART */
+   uint8_t kind;      /* tipo de almacenamiento del hardware: 0 = lineal */
 };
+
+/* ---- Formatos ---- */
+#define TVK_FMT_RT      (1 << 0)   /* render target de color */
+#define TVK_FMT_BLEND   (1 << 1)
+#define TVK_FMT_TEX     (1 << 2)
+#define TVK_FMT_VTX     (1 << 3)
+#define TVK_FMT_ZS      (1 << 4)
+#define TVK_FMT_STENCIL (1 << 5)
+#define TVK_FMT_SRGB    (1 << 6)
+
+struct tvk_format {
+   VkFormat vk;
+   uint8_t bpp;       /* bytes por píxel */
+   uint8_t kind;      /* tipo de memoria en mosaico */
+   uint32_t rt;       /* formato de superficie (color) o de zeta */
+   uint32_t tic;      /* palabra 0 de la TIC (tamaños, tipos y fuentes) */
+   uint32_t vtx;      /* formato de atributo de vértice */
+   uint16_t flags;
+};
+
+const struct tvk_format *tvk_format(VkFormat format);
+
+#define TVK_TILED_KIND_COUNT 5
+extern const uint8_t tvk_tiled_kinds[TVK_TILED_KIND_COUNT];
 
 struct tvk_instance {
    struct vk_instance vk;
@@ -93,7 +135,7 @@ struct tvk_physical_device {
    VkMemoryHeap heaps[TVK_MAX_MEMORY_HEAPS];
    uint32_t type_count;
    VkMemoryType types[TVK_MAX_MEMORY_TYPES];
-   enum tvk_mem_kind type_kind[TVK_MAX_MEMORY_TYPES];
+   struct tvk_mem_type mem[TVK_MAX_MEMORY_TYPES];
 
    struct vk_sync_type syncobj_type;
    const struct vk_sync_type *sync_types[2];
@@ -131,7 +173,10 @@ struct tvk_device {
    struct util_dynarray old_rings;   /* struct tvk_bo: anillos que se quedaron pequeños */
 
    simple_mtx_t code_lock;
-   uint32_t code_fp_used;    /* reparto simple del segmento FP (sin liberar todavía) */
+   uint32_t code_used[3];    /* reparto simple de cada segmento VP/FP/GP (sin liberar todavía) */
+   simple_mtx_t txc_lock;
+   BITSET_DECLARE(tic_used, TVK_TIC_COUNT);
+   BITSET_DECLARE(tsc_used, TVK_TIC_COUNT);
 };
 
 VK_DEFINE_HANDLE_CASTS(tvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -157,7 +202,11 @@ tvk_device_physical(struct tvk_device *dev)
 struct tvk_device_memory {
    struct vk_device_memory vk;
    struct tvk_bo bo;
+   uint8_t kind;
 };
+
+/* Tipos de memoria lineales (buffers e imágenes lineales) o los de un tipo de mosaico */
+uint32_t tvk_memory_type_bits(struct tvk_physical_device *pdev, uint8_t kind);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_device_memory, vk.base, VkDeviceMemory,
                                VK_OBJECT_TYPE_DEVICE_MEMORY)
@@ -178,6 +227,7 @@ struct tvk_descriptor {
    uint64_t addr;
    uint32_t range;
    struct tvk_bo *bo;
+   uint16_t tic, tsc;   /* imágenes con sampler: entradas de las tablas (0 = ninguna) */
 };
 
 struct tvk_descriptor_set_binding {
@@ -231,11 +281,36 @@ struct tvk_slot {
    uint32_t desc_index;
 };
 
+/* Entrada o salida de un shader gráfico (como nv50_varying) */
+struct tvk_varying {
+   uint8_t id;      /* índice para el compilador */
+   uint8_t hw;      /* posición en el hardware */
+   uint8_t mask;
+   uint8_t linear;
+   uint8_t sn, si;  /* semántica TGSI */
+};
+
+/* Lo que necesitan el enlace VP→FP y el estado 3D (como nv50_program) */
+struct tvk_gfx_prog {
+   uint8_t max_out;          /* VP_REG_ALLOC_RESULT o FP_RESULT_COUNT */
+   uint8_t in_nr, out_nr;
+   struct tvk_varying in[16];
+   struct tvk_varying out[16];
+   uint32_t attrs[3];        /* VP_ATTR_EN_0/1 y VP_GP_BUILTIN_ATTR_EN */
+   uint8_t psiz;
+   uint8_t bfc[2];
+   uint8_t clpd[2];
+   uint8_t clip_enable;
+   uint32_t fp_flags[2];     /* FP_CONTROL, FP_CTRL_UNK196C */
+   uint32_t interp;          /* FP_INTERPOLANT_CTRL */
+   uint32_t colors;          /* SEMANTIC_COLOR */
+};
+
 struct tvk_shader {
    struct vk_shader vk;
    uint32_t *code;
    uint32_t code_size;
-   uint32_t code_base;     /* dentro del segmento FP */
+   uint32_t code_base;     /* dentro de su segmento (VP, FP; el cálculo va en el FP) */
    uint32_t max_gpr;
    uint32_t smem_size;
    uint32_t tls_space;
@@ -244,26 +319,122 @@ struct tvk_shader {
    uint8_t ssbo_count, ubo_count;
    struct tvk_slot ssbo[TVK_MAX_SSBOS];
    struct tvk_slot ubo[TVK_MAX_UBOS];
+   uint8_t tex_count;
+   struct tvk_slot tex[TVK_MAX_TEXTURES];
+   struct tvk_gfx_prog gfx;
 };
 
 extern const struct vk_device_shader_ops tvk_device_shader_ops;
 
+/* ---- Imágenes ---- */
+
+#define TVK_MAX_MIP 14
+
+/* Tamaño de un bloque de mosaico (tile_mode de nv50): 64 bytes de ancho, 4<<y filas, 1<<z capas */
+#define TVK_TILE_W(m) 64u
+#define TVK_TILE_H(m) (4u << (((m) >> 4) & 0xf))
+#define TVK_TILE_D(m) (1u << (((m) >> 8) & 0xf))
+
+struct tvk_image_level {
+   uint64_t offset;      /* dentro de una capa */
+   uint32_t pitch;       /* bytes por fila */
+   uint32_t tile_mode;
+};
+
+struct tvk_image {
+   struct vk_image vk;
+   const struct tvk_format *fmt;
+   bool linear;
+   uint8_t kind;         /* tipo de memoria que necesita (0 = lineal) */
+   struct tvk_image_level level[TVK_MAX_MIP];
+   uint64_t layer_stride;
+   uint64_t size;
+   struct tvk_device_memory *mem;
+   uint64_t addr;        /* dirección en la GPU de la capa 0, nivel 0 */
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+
+struct tvk_image_view {
+   struct vk_image_view vk;
+   uint16_t tic;   /* entrada de la tabla de texturas (0 si no se muestrea) */
+};
+
+struct tvk_sampler {
+   struct vk_sampler vk;
+   uint16_t tsc;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_sampler, vk.base, VkSampler, VK_OBJECT_TYPE_SAMPLER)
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_image_view, vk.base, VkImageView, VK_OBJECT_TYPE_IMAGE_VIEW)
+
+static inline struct tvk_image *
+tvk_view_image(const struct tvk_image_view *view)
+{
+   return container_of(view->vk.image, struct tvk_image, vk);
+}
+
+static inline uint64_t
+tvk_image_addr(const struct tvk_image *img, uint32_t level, uint32_t layer)
+{
+   return img->addr + img->layer_stride * layer + img->level[level].offset;
+}
+
 /* ---- Command buffers ---- */
+
+/* Descriptores y constantes de empuje de un punto de enlace (cálculo o gráficos) */
+struct tvk_desc_state {
+   struct tvk_descriptor_set *sets[TVK_MAX_SETS];
+   uint32_t dynamic[TVK_MAX_SETS][TVK_MAX_DYNAMIC];
+   uint8_t push[TVK_MAX_PUSH];
+};
+
+#define TVK_DIRTY_SHADERS (1 << 0)
+
+#define TVK_MAX_RTS 8
+#define TVK_MAX_VBS 16
 
 struct tvk_cmd_buffer {
    struct vk_command_buffer vk;
    struct util_dynarray cmds;    /* uint32_t: órdenes grabadas */
    struct util_dynarray refs;    /* struct tvk_submit_bo: BOs que usan las órdenes */
    struct util_dynarray owned;   /* struct tvk_bo *: BOs propios (temporales y el de órdenes) */
+   struct util_dynarray ibs;     /* struct tvk_cmd_ib: trozos que el FIFO lee de otro BO */
    struct tvk_bo *upload;
    uint32_t upload_used;
+   struct vk_vertex_input_state dyn_vi;
+   struct vk_sample_locations_state dyn_sl;
 
    struct {
       struct tvk_shader *shader;
-      struct tvk_descriptor_set *sets[TVK_MAX_SETS];
-      uint32_t dynamic[TVK_MAX_SETS][TVK_MAX_DYNAMIC];
-      uint8_t push[TVK_MAX_PUSH];
+      struct tvk_desc_state d;
    } cs;
+
+   struct {
+      struct tvk_shader *vs, *fs;
+      uint32_t dirty;
+      struct tvk_desc_state d;
+      struct {
+         uint64_t addr, size;
+         struct tvk_bo *bo;
+      } vb[TVK_MAX_VBS];
+      struct {
+         uint64_t addr;    /* dirección en la GPU (para nada: se lee por el FIFO) */
+         struct tvk_bo *bo;
+         uint64_t offset;  /* dentro del BO */
+         uint32_t size;    /* bytes por índice */
+      } ib;
+      struct {
+         bool active;
+         uint32_t color_count;
+         struct tvk_image_view *color[TVK_MAX_RTS];
+         struct tvk_image_view *zs;
+         VkRect2D area;
+         uint32_t layers;
+         uint32_t width, height;
+      } rp;
+   } gfx;
 };
 
 VK_DEFINE_HANDLE_CASTS(tvk_cmd_buffer, vk.base, VkCommandBuffer, VK_OBJECT_TYPE_COMMAND_BUFFER)
@@ -271,6 +442,33 @@ VK_DEFINE_HANDLE_CASTS(tvk_cmd_buffer, vk.base, VkCommandBuffer, VK_OBJECT_TYPE_
 extern const struct vk_command_buffer_ops tvk_cmd_buffer_ops;
 
 uint32_t *tvk_cmd_space(struct tvk_cmd_buffer *cmd, uint32_t words);
+
+/* Cabecera de método + sitio para sus datos (válido hasta la siguiente llamada) */
+static inline uint32_t *
+tvk_cmd_mthd(struct tvk_cmd_buffer *cmd, uint32_t subc, uint32_t mthd, uint32_t count)
+{
+   uint32_t *p = tvk_cmd_space(cmd, count + 1);
+   p[0] = tvk_pkhdr(subc, mthd, count);
+   return p + 1;
+}
+
+static inline uint32_t *
+tvk_cmd_mthd_ni(struct tvk_cmd_buffer *cmd, uint32_t subc, uint32_t mthd, uint32_t count)
+{
+   uint32_t *p = tvk_cmd_space(cmd, count + 1);
+   p[0] = tvk_pkhdr_ni(subc, mthd, count);
+   return p + 1;
+}
+
+static inline void
+tvk_cmd_1(struct tvk_cmd_buffer *cmd, uint32_t subc, uint32_t mthd, uint32_t v)
+{
+   tvk_cmd_mthd(cmd, subc, mthd, 1)[0] = v;
+}
+
+void tvk_cmd_serialize(struct tvk_cmd_buffer *cmd);
+const struct tvk_descriptor *tvk_cmd_slot_desc(const struct tvk_desc_state *ds,
+                                               const struct tvk_slot *slot, uint64_t *addr);
 void tvk_cmd_ref_bo(struct tvk_cmd_buffer *cmd, struct tvk_bo *bo, bool write);
 VkResult tvk_cmd_upload(struct tvk_cmd_buffer *cmd, uint32_t size, uint32_t align,
                         struct tvk_bo **bo_out, uint32_t *offset_out, void **map_out);
@@ -281,7 +479,16 @@ VkResult tvk_create_drm_physical_device(struct vk_instance *vk_instance,
                                         struct vk_physical_device **out);
 void tvk_physical_device_destroy(struct vk_physical_device *vk_pdev);
 
+/* Órdenes que el FIFO lee directamente de un BO, insertadas antes de la palabra «at» */
+struct tvk_cmd_ib {
+   uint32_t at;
+   struct tvk_bo *bo;
+   uint32_t offset;
+   uint32_t bytes;
+};
+
 int tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
+                   const struct tvk_cmd_ib *ibs, uint32_t ib_count,
                    const struct tvk_submit_bo *bos, uint32_t bo_count);
 int tvk_device_wait_idle(struct tvk_device *dev);
 

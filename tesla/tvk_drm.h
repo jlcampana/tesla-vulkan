@@ -49,13 +49,19 @@ void tvk_channel_free(struct tvk_channel *chan);
 /* Crea un objeto de motor (clase oclass) con el «handle» que luego se pone en el subcanal */
 int tvk_channel_object_new(struct tvk_channel *chan, uint32_t handle, uint32_t oclass);
 
-/* Un envío: el buffer de órdenes es cmd[0..cmd_bytes) y todos los BO que usan las órdenes van en bos */
+/* Un envío: trozos de órdenes (cada uno de un BO: el anillo o, p. ej., un buffer de índices que se
+ * lee tal cual) y todos los BO que usan las órdenes */
 struct tvk_submit_bo {
    struct tvk_bo *bo;
    bool write;
 };
-int tvk_channel_submit(struct tvk_channel *chan, struct tvk_bo *cmd, uint32_t cmd_offset,
-                       uint32_t cmd_bytes, const struct tvk_submit_bo *bos, uint32_t bo_count);
+struct tvk_push_entry {
+   struct tvk_bo *bo;
+   uint32_t offset;
+   uint32_t bytes;
+};
+int tvk_channel_submit(struct tvk_channel *chan, const struct tvk_push_entry *push, uint32_t push_count,
+                       const struct tvk_submit_bo *bos, uint32_t bo_count);
 
 /* Cabeceras de paquete del FIFO (subcanal, método, número de palabras) */
 static inline uint32_t

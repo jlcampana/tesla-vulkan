@@ -32,23 +32,6 @@ tvk_cmd_space(struct tvk_cmd_buffer *cmd, uint32_t words)
    return util_dynarray_grow(&cmd->cmds, uint32_t, words);
 }
 
-/* Cabecera de método + sitio para sus datos (válido hasta la siguiente llamada) */
-static uint32_t *
-tvk_cmd_mthd(struct tvk_cmd_buffer *cmd, uint32_t subc, uint32_t mthd, uint32_t count)
-{
-   uint32_t *p = tvk_cmd_space(cmd, count + 1);
-   p[0] = tvk_pkhdr(subc, mthd, count);
-   return p + 1;
-}
-
-static uint32_t *
-tvk_cmd_mthd_ni(struct tvk_cmd_buffer *cmd, uint32_t subc, uint32_t mthd, uint32_t count)
-{
-   uint32_t *p = tvk_cmd_space(cmd, count + 1);
-   p[0] = tvk_pkhdr_ni(subc, mthd, count);
-   return p + 1;
-}
-
 void
 tvk_cmd_ref_bo(struct tvk_cmd_buffer *cmd, struct tvk_bo *bo, bool write)
 {
@@ -110,9 +93,11 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->owned);
    util_dynarray_clear(&cmd->cmds);
    util_dynarray_clear(&cmd->refs);
+   util_dynarray_clear(&cmd->ibs);
    cmd->upload = NULL;
    cmd->upload_used = 0;
    memset(&cmd->cs, 0, sizeof(cmd->cs));
+   memset(&cmd->gfx, 0, sizeof(cmd->gfx));
 }
 
 static void
@@ -131,6 +116,7 @@ tvk_cmd_destroy(struct vk_command_buffer *vk_cmd)
    util_dynarray_fini(&cmd->owned);
    util_dynarray_fini(&cmd->cmds);
    util_dynarray_fini(&cmd->refs);
+   util_dynarray_fini(&cmd->ibs);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&cmd->vk.pool->alloc, cmd);
 }
@@ -152,6 +138,9 @@ tvk_cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    util_dynarray_init(&cmd->cmds, NULL);
    util_dynarray_init(&cmd->refs, NULL);
    util_dynarray_init(&cmd->owned, NULL);
+   util_dynarray_init(&cmd->ibs, NULL);
+   cmd->vk.dynamic_graphics_state.vi = &cmd->dyn_vi;
+   cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->dyn_sl;
 
    *out = &cmd->vk;
    return VK_SUCCESS;
@@ -188,10 +177,13 @@ tvk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    return vk_command_buffer_end(&cmd->vk);
 }
 
-/* Todas las órdenes van por un único canal y en orden: las barreras no tienen que hacer nada (aún) */
+/* Todas las órdenes van por un único canal y en orden; lo que hace falta es que el motor 3D termine
+ * de escribir (y vacíe sus cachés) antes de que otro motor o las texturas lean */
 VKAPI_ATTR void VKAPI_CALL
 tvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *pDependencyInfo)
 {
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   tvk_cmd_serialize(cmd);
 }
 
 /* ---- Copias con M2MF ---- */
@@ -288,21 +280,31 @@ tvk_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer,
                            const VkBindDescriptorSetsInfo *pInfo)
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
-   uint32_t dyn = 0;
-   for (uint32_t i = 0; i < pInfo->descriptorSetCount; i++) {
-      uint32_t idx = pInfo->firstSet + i;
-      VK_FROM_HANDLE(tvk_descriptor_set, set, pInfo->pDescriptorSets[i]);
-      if (idx >= TVK_MAX_SETS)
-         break;
-      cmd->cs.sets[idx] = set;
-      if (!set)
-         continue;
-      uint32_t n = set->layout->vk.dynamic_descriptor_count;
-      for (uint32_t k = 0; k < n && dyn + k < pInfo->dynamicOffsetCount; k++) {
-         if (k < TVK_MAX_DYNAMIC)
-            cmd->cs.dynamic[idx][k] = pInfo->pDynamicOffsets[dyn + k];
+   struct tvk_desc_state *states[2];
+   uint32_t ns = 0;
+   if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+      states[ns++] = &cmd->cs.d;
+   if (pInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      states[ns++] = &cmd->gfx.d;
+
+   for (uint32_t s = 0; s < ns; s++) {
+      struct tvk_desc_state *d = states[s];
+      uint32_t dyn = 0;
+      for (uint32_t i = 0; i < pInfo->descriptorSetCount; i++) {
+         uint32_t idx = pInfo->firstSet + i;
+         VK_FROM_HANDLE(tvk_descriptor_set, set, pInfo->pDescriptorSets[i]);
+         if (idx >= TVK_MAX_SETS)
+            break;
+         d->sets[idx] = set;
+         if (!set)
+            continue;
+         uint32_t n = set->layout->vk.dynamic_descriptor_count;
+         for (uint32_t k = 0; k < n && dyn + k < pInfo->dynamicOffsetCount; k++) {
+            if (k < TVK_MAX_DYNAMIC)
+               d->dynamic[idx][k] = pInfo->pDynamicOffsets[dyn + k];
+         }
+         dyn += n;
       }
-      dyn += n;
    }
 }
 
@@ -310,14 +312,16 @@ VKAPI_ATTR void VKAPI_CALL
 tvk_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *pInfo)
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
-   if (pInfo->offset + pInfo->size <= TVK_MAX_PUSH)
-      memcpy(cmd->cs.push + pInfo->offset, pInfo->pValues, pInfo->size);
+   if (pInfo->offset + pInfo->size <= TVK_MAX_PUSH) {
+      memcpy(cmd->cs.d.push + pInfo->offset, pInfo->pValues, pInfo->size);
+      memcpy(cmd->gfx.d.push + pInfo->offset, pInfo->pValues, pInfo->size);
+   }
 }
 
-static const struct tvk_descriptor *
-tvk_cmd_slot_desc(struct tvk_cmd_buffer *cmd, const struct tvk_slot *slot, uint64_t *addr)
+const struct tvk_descriptor *
+tvk_cmd_slot_desc(const struct tvk_desc_state *ds, const struct tvk_slot *slot, uint64_t *addr)
 {
-   const struct tvk_descriptor_set *set = cmd->cs.sets[slot->set];
+   const struct tvk_descriptor_set *set = ds->sets[slot->set];
    if (!set || slot->desc_index >= set->layout->desc_count)
       return NULL;
    const struct tvk_descriptor *d = &set->desc[slot->desc_index];
@@ -325,7 +329,7 @@ tvk_cmd_slot_desc(struct tvk_cmd_buffer *cmd, const struct tvk_slot *slot, uint6
       return NULL;
    *addr = d->addr;
    if (slot->dynamic && slot->dynamic_index < TVK_MAX_DYNAMIC)
-      *addr += cmd->cs.dynamic[slot->set][slot->dynamic_index];
+      *addr += ds->dynamic[slot->set][slot->dynamic_index];
    return d;
 }
 
@@ -347,7 +351,7 @@ tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t base
    /* SSBO → g[i] (+ tamaño en AUX para el compilador) */
    for (uint32_t i = 0; i < sh->ssbo_count; i++) {
       uint64_t addr = 0;
-      const struct tvk_descriptor *d = tvk_cmd_slot_desc(cmd, &sh->ssbo[i], &addr);
+      const struct tvk_descriptor *d = tvk_cmd_slot_desc(&cmd->cs.d, &sh->ssbo[i], &addr);
       uint32_t range = d ? d->range : 0;
       if (d)
          tvk_cmd_ref_bo(cmd, d->bo, true);
@@ -366,7 +370,7 @@ tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t base
    /* UBO → buffer de constantes 96+j → c(1+j) */
    for (uint32_t j = 0; j < sh->ubo_count; j++) {
       uint64_t addr = 0;
-      const struct tvk_descriptor *d = tvk_cmd_slot_desc(cmd, &sh->ubo[j], &addr);
+      const struct tvk_descriptor *d = tvk_cmd_slot_desc(&cmd->cs.d, &sh->ubo[j], &addr);
       if (!d) {
          p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_SET_PROGRAM_CB, 1);
          p[0] = (1 + j) << 8;
@@ -386,7 +390,7 @@ tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t base
    p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_ADDR, 1);
    p[0] = (0 << 8) | TVK_CB_PCP;
    p = tvk_cmd_mthd_ni(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_DATA(0), TVK_MAX_PUSH / 4);
-   memcpy(p, cmd->cs.push, TVK_MAX_PUSH);
+   memcpy(p, cmd->cs.d.push, TVK_MAX_PUSH);
    p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_SET_PROGRAM_CB, 1);
    p[0] = (TVK_CB_PCP << 12) | (0 << 8) | 1;
    p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_SET_PROGRAM_CB, 1);

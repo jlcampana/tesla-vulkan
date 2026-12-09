@@ -57,11 +57,15 @@ libtvk_codegen = static_library(
 
 tvk_files = files(
   'tvk_cmd_buffer.c',
+  'tvk_cmd_draw.c',
+  'tvk_cmd_image.c',
   'tvk_descriptor.c',
   'tvk_device.c',
   'tvk_shader.c',
   'tvk_drm.c',
   'tvk_drm.h',
+  'tvk_format.c',
+  'tvk_image.c',
   'tvk_instance.c',
   'tvk_physical_device.c',
   'tvk_private.h',

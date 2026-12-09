@@ -1,0 +1,191 @@
+/*
+ * Formatos: los que admite el driver y cómo los entiende el hardware (valores de nv50_formats.c del
+ * driver OpenGL). De momento un conjunto pequeño: lo que usan vkcube y las aplicaciones sencillas.
+ * SPDX-License-Identifier: MIT
+ */
+#include "tvk_private.h"
+
+#include "nv50/g80_defs.xml.h"
+#include "nv50/g80_texture.xml.h"
+#include "nv50/nv50_3d.xml.h"
+
+#define TIC(sz, t0, t1, t2, t3, r, g, b, a)                                 \
+   (sz | (G80_TIC_TYPE_##t0 << G80_TIC_0_R_DATA_TYPE__SHIFT) |               \
+    (G80_TIC_TYPE_##t1 << G80_TIC_0_G_DATA_TYPE__SHIFT) |                    \
+    (G80_TIC_TYPE_##t2 << G80_TIC_0_B_DATA_TYPE__SHIFT) |                    \
+    (G80_TIC_TYPE_##t3 << G80_TIC_0_A_DATA_TYPE__SHIFT) |                    \
+    (G80_TIC_SOURCE_##r << G80_TIC_0_X_SOURCE__SHIFT) |                      \
+    (G80_TIC_SOURCE_##g << G80_TIC_0_Y_SOURCE__SHIFT) |                      \
+    (G80_TIC_SOURCE_##b << G80_TIC_0_Z_SOURCE__SHIFT) |                      \
+    (G80_TIC_SOURCE_##a << G80_TIC_0_W_SOURCE__SHIFT))
+
+#define C(sz, t, r, g, b, a) TIC(G80_TIC_0_COMPONENTS_SIZES_##sz, t, t, t, t, r, g, b, a)
+#define VTX(sz, t) (NV50_3D_VERTEX_ARRAY_ATTRIB_FORMAT_##sz | NV50_3D_VERTEX_ARRAY_ATTRIB_TYPE_##t)
+
+#define RT    TVK_FMT_RT
+#define BL    (TVK_FMT_RT | TVK_FMT_BLEND)
+#define TX    TVK_FMT_TEX
+#define VX    TVK_FMT_VTX
+
+static const struct tvk_format tvk_formats[] = {
+   /* color: los de 32 bits por píxel van en memoria de tipo 0x70 (como nv50) */
+   { VK_FORMAT_B8G8R8A8_UNORM, 4, 0x70, G80_SURFACE_FORMAT_BGRA8_UNORM,
+     C(A8B8G8R8, UNORM, B, G, R, A), VTX(8_8_8_8, UNORM) | (1u << 31), BL | TX | VX },
+   { VK_FORMAT_B8G8R8A8_SRGB, 4, 0x70, G80_SURFACE_FORMAT_BGRA8_SRGB,
+     C(A8B8G8R8, UNORM, B, G, R, A), 0, BL | TX | TVK_FMT_SRGB },
+   { VK_FORMAT_R8G8B8A8_UNORM, 4, 0x70, G80_SURFACE_FORMAT_RGBA8_UNORM,
+     C(A8B8G8R8, UNORM, R, G, B, A), VTX(8_8_8_8, UNORM), BL | TX | VX },
+   { VK_FORMAT_R8G8B8A8_SRGB, 4, 0x70, G80_SURFACE_FORMAT_RGBA8_SRGB,
+     C(A8B8G8R8, UNORM, R, G, B, A), 0, BL | TX | TVK_FMT_SRGB },
+   { VK_FORMAT_R8G8B8A8_SNORM, 4, 0x70, 0, 0, VTX(8_8_8_8, SNORM), VX },
+   { VK_FORMAT_R8G8_UNORM, 2, 0x70, G80_SURFACE_FORMAT_RG8_UNORM,
+     C(G8R8, UNORM, R, G, ZERO, ONE_FLOAT), VTX(8_8, UNORM), BL | TX | VX },
+   { VK_FORMAT_R8_UNORM, 1, 0x70, G80_SURFACE_FORMAT_R8_UNORM,
+     C(R8, UNORM, R, ZERO, ZERO, ONE_FLOAT), VTX(8, UNORM), BL | TX | VX },
+   { VK_FORMAT_R16G16_SFLOAT, 4, 0x70, 0, 0, VTX(16_16, FLOAT), VX },
+   { VK_FORMAT_R16G16B16A16_SFLOAT, 8, 0x70, G80_SURFACE_FORMAT_RGBA16_FLOAT,
+     C(R16_G16_B16_A16, FLOAT, R, G, B, A), VTX(16_16_16_16, FLOAT), BL | TX | VX },
+   { VK_FORMAT_R32_SFLOAT, 4, 0x70, G80_SURFACE_FORMAT_R32_FLOAT,
+     C(R32, FLOAT, R, ZERO, ZERO, ONE_FLOAT), VTX(32, FLOAT), BL | TX | VX },
+   { VK_FORMAT_R32G32_SFLOAT, 8, 0x70, G80_SURFACE_FORMAT_RG32_FLOAT,
+     C(R32_G32, FLOAT, R, G, ZERO, ONE_FLOAT), VTX(32_32, FLOAT), BL | TX | VX },
+   { VK_FORMAT_R32G32B32_SFLOAT, 12, 0, 0, 0, VTX(32_32_32, FLOAT), VX },
+   { VK_FORMAT_R32G32B32A32_SFLOAT, 16, 0x74, G80_SURFACE_FORMAT_RGBA32_FLOAT,
+     C(R32_G32_B32_A32, FLOAT, R, G, B, A), VTX(32_32_32_32, FLOAT), RT | TX | VX },
+   { VK_FORMAT_R32_UINT, 4, 0, 0, 0, VTX(32, UINT), VX },
+   { VK_FORMAT_R32G32_UINT, 8, 0, 0, 0, VTX(32_32, UINT), VX },
+   { VK_FORMAT_R32G32B32A32_UINT, 16, 0, 0, 0, VTX(32_32_32_32, UINT), VX },
+
+   /* profundidad: cada una con su tipo de memoria */
+   { VK_FORMAT_D16_UNORM, 2, 0x6c, G80_ZETA_FORMAT_Z16_UNORM,
+     TIC(G200_TIC_0_COMPONENTS_SIZES_Z16, UNORM, UINT, UINT, UINT, R, R, R, ONE_FLOAT), 0,
+     TVK_FMT_ZS | TX },
+   { VK_FORMAT_D32_SFLOAT, 4, 0x40, G80_ZETA_FORMAT_Z32_FLOAT,
+     TIC(G80_TIC_0_COMPONENTS_SIZES_ZF32, FLOAT, UINT, UINT, UINT, R, R, R, ONE_FLOAT), 0,
+     TVK_FMT_ZS | TX },
+   { VK_FORMAT_D24_UNORM_S8_UINT, 4, 0x18, G80_ZETA_FORMAT_S8_Z24_UNORM,
+     TIC(G80_TIC_0_COMPONENTS_SIZES_Z24S8, UINT, UNORM, UINT, UINT, G, G, G, ONE_FLOAT), 0,
+     TVK_FMT_ZS | TVK_FMT_STENCIL | TX },
+   { VK_FORMAT_X8_D24_UNORM_PACK32, 4, 0x18, G80_ZETA_FORMAT_S8_Z24_UNORM,
+     TIC(G80_TIC_0_COMPONENTS_SIZES_Z24S8, UINT, UNORM, UINT, UINT, G, G, G, ONE_FLOAT), 0,
+     TVK_FMT_ZS | TX },
+};
+
+const struct tvk_format *
+tvk_format(VkFormat format)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(tvk_formats); i++) {
+      if (tvk_formats[i].vk == format)
+         return &tvk_formats[i];
+   }
+   return NULL;
+}
+
+/* Tipos de memoria con mosaico (además de los lineales) */
+const uint8_t tvk_tiled_kinds[TVK_TILED_KIND_COUNT] = { 0x70, 0x74, 0x6c, 0x18, 0x40 };
+
+static VkFormatFeatureFlags2
+tvk_format_features(const struct tvk_format *f, bool linear)
+{
+   VkFormatFeatureFlags2 feat = 0;
+   if (!f)
+      return 0;
+   if (f->flags & TVK_FMT_TEX) {
+      feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+              VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+      if (!(f->flags & TVK_FMT_ZS))
+         feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+   }
+   if (!linear || !(f->flags & TVK_FMT_ZS)) {
+      if (f->flags & TVK_FMT_RT)
+         feat |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
+      if (f->flags & TVK_FMT_BLEND)
+         feat |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
+   }
+   /* profundidad solo en mosaico; color lineal sí se puede dibujar (sin profundidad) */
+   if ((f->flags & TVK_FMT_ZS) && !linear)
+      feat |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+   if ((f->flags & TVK_FMT_ZS) && linear)
+      feat = 0;
+   return feat;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format,
+                                       VkFormatProperties2 *pFormatProperties)
+{
+   const struct tvk_format *f = tvk_format(format);
+   VkFormatFeatureFlags2 lin = tvk_format_features(f, true);
+   VkFormatFeatureFlags2 opt = tvk_format_features(f, false);
+   VkFormatFeatureFlags2 buf = (f && (f->flags & TVK_FMT_VTX)) ?
+                               VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT : 0;
+
+   pFormatProperties->formatProperties = (VkFormatProperties) {
+      .linearTilingFeatures = (VkFormatFeatureFlags)lin,
+      .optimalTilingFeatures = (VkFormatFeatureFlags)opt,
+      .bufferFeatures = (VkFormatFeatureFlags)buf,
+   };
+   vk_foreach_struct(stype, ext, pFormatProperties->pNext) {
+      switch (stype) {
+      case VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3: {
+         VkFormatProperties3 *p3 = (void *)ext;
+         p3->linearTilingFeatures = lin;
+         p3->optimalTilingFeatures = opt;
+         p3->bufferFeatures = buf;
+         break;
+      }
+      default:
+         vk_debug_ignored_stype(stype);
+         break;
+      }
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
+                                            const VkPhysicalDeviceImageFormatInfo2 *pInfo,
+                                            VkImageFormatProperties2 *pProps)
+{
+   const struct tvk_format *f = tvk_format(pInfo->format);
+   bool linear = pInfo->tiling == VK_IMAGE_TILING_LINEAR;
+   VkFormatFeatureFlags2 feat = tvk_format_features(f, linear);
+
+   pProps->imageFormatProperties = (VkImageFormatProperties) { 0 };
+   if (!feat || pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   /* cada uso pedido tiene que estar cubierto */
+   VkImageUsageFlags u = pInfo->usage;
+   if ((u & VK_IMAGE_USAGE_SAMPLED_BIT) && !(feat & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if ((u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(feat & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if ((u & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+       !(feat & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if (u & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if (pInfo->type != VK_IMAGE_TYPE_2D || (pInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   pProps->imageFormatProperties = (VkImageFormatProperties) {
+      .maxExtent = { 8192, 8192, 1 },
+      .maxMipLevels = linear ? 1 : 14,
+      .maxArrayLayers = linear ? 1 : 512,
+      .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .maxResourceSize = UINT32_MAX,
+   };
+   vk_foreach_struct(stype, ext, pProps->pNext) {
+      switch (stype) {
+      case VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES: {
+         VkExternalImageFormatProperties *e = (void *)ext;
+         e->externalMemoryProperties = (VkExternalMemoryProperties) { 0 };
+         break;
+      }
+      default:
+         vk_debug_ignored_stype(stype);
+         break;
+      }
+   }
+   return VK_SUCCESS;
+}

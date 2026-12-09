@@ -1,6 +1,6 @@
 /*
  * Shaders: SPIR-V → NIR (runtime de Mesa) → código máquina de Tesla con el compilador codegen de nouveau
- * (nv50_ir, el mismo que usa el driver OpenGL nv50). De momento solo cálculo.
+ * (nv50_ir, el mismo que usa el driver OpenGL nv50). Cálculo, vértices y fragmentos.
  *
  * Recursos en Tesla (no hay direcciones de 64 bits en los shaders):
  *  - SSBO → ranuras de memoria global g[0..14] (GLOBAL(i) del objeto de cálculo)
@@ -17,10 +17,13 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "codegen/nv50_ir_driver.h"
+#include "nv50/nv50_3d.xml.h"
+#include "pipe/p_shader_tokens.h"
 #include "util/mesa-blake3.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_nir.h"
+#include "vk_graphics_state.h"
 
 static const struct nir_shader_compiler_options *
 tvk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
@@ -76,6 +79,8 @@ tvk_hash_state(struct vk_physical_device *vk_pdev, const struct vk_graphics_pipe
 struct tvk_slot_map {
    /* base de ranura por (conjunto, enlace); -1 si no es un buffer */
    int16_t base[TVK_MAX_SETS][64];
+   /* unidad de textura por (conjunto, enlace); -1 si no es una imagen con sampler */
+   int16_t tex[TVK_MAX_SETS][64];
 };
 
 static void
@@ -95,6 +100,16 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
                      bd->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
          bool ubo = bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
                     bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+         if (bd->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+            map->tex[s][b] = sh->tex_count;
+            for (uint32_t i = 0; i < bd->count && sh->tex_count < TVK_MAX_TEXTURES; i++) {
+               sh->tex[sh->tex_count++] = (struct tvk_slot) {
+                  .set = s,
+                  .desc_index = bd->desc_index + i,
+               };
+            }
+            continue;
+         }
          if (!ssbo && !ubo)
             continue;
          uint8_t *count = ssbo ? &sh->ssbo_count : &sh->ubo_count;
@@ -146,6 +161,40 @@ tvk_lower_descriptors_instr(nir_builder *b, nir_intrinsic_instr *intr, void *dat
    default:
       return false;
    }
+}
+
+/* Texturas: la deref de la variable → unidad de textura (TIC) y de sampler (TSC), las mismas */
+static bool
+tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   const struct tvk_slot_map *map = data;
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+
+   int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (idx < 0)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(tex->src[idx].src);
+   uint32_t elem = 0;
+   if (deref->deref_type == nir_deref_type_array) {
+      if (nir_src_is_const(deref->arr.index))
+         elem = nir_src_as_uint(deref->arr.index);
+      deref = nir_deref_instr_parent(deref);
+   }
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   uint32_t set = var->data.descriptor_set, binding = var->data.binding;
+   int unit = (set < TVK_MAX_SETS && binding < 64) ? map->tex[set][binding] : -1;
+   if (unit < 0)
+      unit = 0;
+
+   tex->texture_index = unit + elem;
+   tex->sampler_index = unit + elem;
+   nir_tex_instr_remove_src(tex, idx);
+   idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (idx >= 0)
+      nir_tex_instr_remove_src(tex, idx);
+   return true;
 }
 
 /* nv50 solo sabe leer el grupo y el hilo local: el ID global se calcula */
@@ -221,6 +270,8 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map)
 {
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_descriptors_instr,
             nir_metadata_control_flow, (void *)map);
+   NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_tex_instr,
+            nir_metadata_control_flow, (void *)map);
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
@@ -250,6 +301,194 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map)
 
    /* el compilador nv50 cuenta las ranuras g[] con num_ssbos */
    nir->info.num_ssbos = TVK_MAX_SSBOS;
+
+   /* E/S: el compilador usa driver_location como índice. En los vértices, el atributo i del
+    * hardware = location i de Vulkan; el resto, por orden de location. */
+   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      unsigned n = 0;
+      nir_foreach_shader_in_variable(var, nir) {
+         var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
+         n = MAX2(n, var->data.driver_location +
+                     glsl_count_attribute_slots(var->type, true));
+      }
+      nir->num_inputs = n;
+   } else if (nir->info.stage != MESA_SHADER_COMPUTE) {
+      nir_assign_io_var_locations(nir, nir_var_shader_in);
+   }
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      nir_assign_io_var_locations(nir, nir_var_shader_out);
+}
+
+/* ---- Ranuras de varyings (nv50_program.c) ---- */
+
+static inline unsigned
+tvk_bitcount4(uint32_t v)
+{
+   return util_bitcount(v & 0xf);
+}
+
+static int
+tvk_vertprog_assign_slots(struct nv50_ir_prog_info_out *info)
+{
+   struct tvk_gfx_prog *prog = info->driverPriv;
+   unsigned i, n = 0, c;
+
+   for (i = 0; i < info->numInputs && i < 16; ++i) {
+      prog->in[i] = (struct tvk_varying) {
+         .id = i, .sn = info->in[i].sn, .si = info->in[i].si, .hw = n, .mask = info->in[i].mask,
+      };
+      prog->attrs[(4 * i) / 32] |= (uint32_t)info->in[i].mask << ((4 * i) % 32);
+      for (c = 0; c < 4; ++c)
+         if (info->in[i].mask & (1 << c))
+            info->in[i].slot[c] = n++;
+      if (info->in[i].sn == TGSI_SEMANTIC_PRIMID)
+         prog->attrs[2] |= NV50_3D_VP_GP_BUILTIN_ATTR_EN_PRIMITIVE_ID;
+   }
+   prog->in_nr = info->numInputs;
+
+   for (i = 0; i < info->numSysVals; ++i) {
+      switch (info->sv[i].sn) {
+      case SYSTEM_VALUE_INSTANCE_ID:
+         prog->attrs[2] |= NV50_3D_VP_GP_BUILTIN_ATTR_EN_INSTANCE_ID;
+         break;
+      case SYSTEM_VALUE_VERTEX_ID:
+         prog->attrs[2] |= NV50_3D_VP_GP_BUILTIN_ATTR_EN_VERTEX_ID;
+         prog->attrs[2] |= NV50_3D_VP_GP_BUILTIN_ATTR_EN_VERTEX_ID_DRAW_ARRAYS_ADD_START;
+         break;
+      case SYSTEM_VALUE_PRIMITIVE_ID:
+         prog->attrs[2] |= NV50_3D_VP_GP_BUILTIN_ATTR_EN_PRIMITIVE_ID;
+         break;
+      default:
+         break;
+      }
+   }
+   /* sin entradas el hardware no dibuja: se finge la primera */
+   if (!prog->attrs[0] && !prog->attrs[1] && !prog->attrs[2])
+      prog->attrs[0] |= 0xf;
+
+   if (info->io.vertexId < info->numSysVals)
+      info->sv[info->io.vertexId].slot[0] = n++;
+   if (info->io.instanceId < info->numSysVals)
+      info->sv[info->io.instanceId].slot[0] = n++;
+
+   n = 0;
+   for (i = 0; i < info->numOutputs && i < 16; ++i) {
+      switch (info->out[i].sn) {
+      case TGSI_SEMANTIC_PSIZE:
+         prog->psiz = i;
+         break;
+      case TGSI_SEMANTIC_CLIPDIST:
+         prog->clpd[info->out[i].si] = n;
+         break;
+      case TGSI_SEMANTIC_BCOLOR:
+         prog->bfc[info->out[i].si] = i;
+         break;
+      default:
+         break;
+      }
+      prog->out[i] = (struct tvk_varying) {
+         .id = i, .sn = info->out[i].sn, .si = info->out[i].si, .hw = n, .mask = info->out[i].mask,
+      };
+      for (c = 0; c < 4; ++c)
+         if (info->out[i].mask & (1 << c))
+            info->out[i].slot[c] = n++;
+   }
+   prog->out_nr = info->numOutputs;
+   prog->max_out = MAX2(n, 1);
+   if (prog->psiz < info->numOutputs)
+      prog->psiz = prog->out[prog->psiz].hw;
+   return 0;
+}
+
+static int
+tvk_fragprog_assign_slots(struct nv50_ir_prog_info_out *info)
+{
+   struct tvk_gfx_prog *prog = info->driverPriv;
+   unsigned i, n, m, c, nvary, nflat, nintp = 0;
+
+   /* entradas no planas primero; la posición no va en el RESULT_MAP */
+   for (m = 0, i = 0; i < info->numInputs; ++i) {
+      if (info->in[i].sn != TGSI_SEMANTIC_POSITION)
+         m += info->in[i].flat ? 0 : 1;
+   }
+   for (n = 0, i = 0; i < info->numInputs; ++i) {
+      if (info->in[i].sn == TGSI_SEMANTIC_POSITION) {
+         prog->interp |= info->in[i].mask << 24;
+         for (c = 0; c < 4; ++c)
+            if (info->in[i].mask & (1 << c))
+               info->in[i].slot[c] = nintp++;
+      } else {
+         unsigned j = info->in[i].flat ? m++ : n++;
+         if (j >= 16)
+            continue;
+         if (info->in[i].sn == TGSI_SEMANTIC_COLOR)
+            prog->bfc[info->in[i].si] = j;
+         else if (info->in[i].sn == TGSI_SEMANTIC_PRIMID)
+            prog->attrs[2] |= NV50_3D_VP_GP_BUILTIN_ATTR_EN_PRIMITIVE_ID;
+         prog->in[j] = (struct tvk_varying) {
+            .id = i, .mask = info->in[i].mask, .sn = info->in[i].sn, .si = info->in[i].si,
+            .linear = info->in[i].linear,
+         };
+         prog->in_nr++;
+      }
+   }
+   if (!(prog->interp & (8 << 24))) {
+      ++nintp;
+      prog->interp |= 8 << 24;
+   }
+   for (i = 0; i < prog->in_nr; ++i) {
+      int j = prog->in[i].id;
+      prog->in[i].hw = nintp;
+      for (c = 0; c < 4; ++c)
+         if (prog->in[i].mask & (1 << c))
+            info->in[j].slot[c] = nintp++;
+   }
+   nflat = (n < m) ? (nintp - prog->in[n].hw) : 0;
+   nintp -= tvk_bitcount4(prog->interp >> 24);
+   nvary = nintp - nflat;
+   prog->interp |= nvary << NV50_3D_FP_INTERPOLANT_CTRL_COUNT_NONFLAT__SHIFT;
+   prog->interp |= nintp << NV50_3D_FP_INTERPOLANT_CTRL_COUNT__SHIFT;
+
+   prog->colors = 4 << NV50_3D_SEMANTIC_COLOR_FFC0_ID__SHIFT;
+   for (i = 0; i < 2; ++i)
+      if (prog->bfc[i] < 0xff)
+         prog->colors += tvk_bitcount4(prog->in[prog->bfc[i]].mask) << 16;
+
+   if (info->prop.fp.numColourResults > 1)
+      prog->fp_flags[0] |= NV50_3D_FP_CONTROL_MULTIPLE_RESULTS;
+   for (i = 0; i < info->numOutputs && i < 16; ++i) {
+      prog->out[i] = (struct tvk_varying) {
+         .id = i, .sn = info->out[i].sn, .si = info->out[i].si, .mask = info->out[i].mask,
+      };
+      if (i == info->io.fragDepth || i == info->io.sampleMask)
+         continue;
+      prog->out[i].hw = info->out[i].si * 4;
+      for (c = 0; c < 4; ++c)
+         info->out[i].slot[c] = prog->out[i].hw + c;
+      prog->max_out = MAX2(prog->max_out, prog->out[i].hw + 4);
+   }
+   if (info->io.sampleMask < 80)
+      info->out[info->io.sampleMask].slot[0] = prog->max_out++;
+   if (info->io.fragDepth < 80)
+      info->out[info->io.fragDepth].slot[2] = prog->max_out++;
+   if (!prog->max_out)
+      prog->max_out = 4;
+   return 0;
+}
+
+static int
+tvk_assign_slots(struct nv50_ir_prog_info_out *info)
+{
+   switch (info->type) {
+   case MESA_SHADER_VERTEX:
+      return tvk_vertprog_assign_slots(info);
+   case MESA_SHADER_FRAGMENT:
+      return tvk_fragprog_assign_slots(info);
+   case MESA_SHADER_COMPUTE:
+      return 0;
+   default:
+      return -1;
+   }
 }
 
 /* ---- Objeto vk_shader ---- */
@@ -283,25 +522,38 @@ tvk_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint32_t bin
    return vk_error(vk_dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 }
 
-/* Sube el código al segmento FP (por la BAR) */
-static VkResult
-tvk_upload_code(struct tvk_device *dev, struct tvk_shader *sh)
+static unsigned
+tvk_code_segment(mesa_shader_stage stage)
 {
+   return stage == MESA_SHADER_VERTEX ? TVK_CODE_SEG_VP : TVK_CODE_SEG_FP;
+}
+
+/* Reserva sitio en el segmento de su etapa (el cálculo va en el de FP) */
+static VkResult
+tvk_alloc_code(struct tvk_device *dev, struct tvk_shader *sh)
+{
+   unsigned seg = tvk_code_segment(sh->vk.stage);
    uint32_t size = align(sh->code_size, 0x40);
 
    simple_mtx_lock(&dev->code_lock);
-   if (dev->code_fp_used + size > (1u << TVK_CODE_SEG_LOG2)) {
+   if (dev->code_used[seg] + size > (1u << TVK_CODE_SEG_LOG2)) {
       simple_mtx_unlock(&dev->code_lock);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "sin sitio para el código de shaders");
    }
-   sh->code_base = dev->code_fp_used;
-   dev->code_fp_used += size;
+   sh->code_base = dev->code_used[seg];
+   dev->code_used[seg] += size;
    simple_mtx_unlock(&dev->code_lock);
+   return VK_SUCCESS;
+}
 
-   char *dst = (char *)dev->code.map + (TVK_CODE_SEG_FP << TVK_CODE_SEG_LOG2) + sh->code_base;
+/* Copia el código (ya recolocado) por la BAR */
+static void
+tvk_write_code(struct tvk_device *dev, struct tvk_shader *sh)
+{
+   unsigned seg = tvk_code_segment(sh->vk.stage);
+   char *dst = (char *)dev->code.map + ((size_t)seg << TVK_CODE_SEG_LOG2) + sh->code_base;
    memcpy(dst, sh->code, sh->code_size);
    __sync_synchronize();
-   return VK_SUCCESS;
 }
 
 static VkResult
@@ -310,13 +562,15 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
 {
    struct tvk_physical_device *pdev = tvk_device_physical(dev);
    nir_shader *nir = info->nir;
+   mesa_shader_stage stage = nir->info.stage;
 
-   if (nir->info.stage != MESA_SHADER_COMPUTE) {
+   if (stage != MESA_SHADER_COMPUTE && stage != MESA_SHADER_VERTEX &&
+       stage != MESA_SHADER_FRAGMENT) {
       ralloc_free(nir);
-      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT, "de momento solo shaders de cálculo");
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT, "etapa de shader no admitida");
    }
 
-   struct tvk_shader *sh = vk_shader_zalloc(&dev->vk, &tvk_shader_ops, nir->info.stage,
+   struct tvk_shader *sh = vk_shader_zalloc(&dev->vk, &tvk_shader_ops, stage,
                                             pAllocator, sizeof(*sh));
    if (!sh) {
       ralloc_free(nir);
@@ -327,16 +581,24 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts);
    tvk_lower_nir(nir, &map);
 
-   sh->block[0] = nir->info.workgroup_size[0];
-   sh->block[1] = nir->info.workgroup_size[1];
-   sh->block[2] = nir->info.workgroup_size[2];
+   if (stage == MESA_SHADER_COMPUTE) {
+      sh->block[0] = nir->info.workgroup_size[0];
+      sh->block[1] = nir->info.workgroup_size[1];
+      sh->block[2] = nir->info.workgroup_size[2];
+   }
+
+   /* valores «sin usar» como nv50_program_translate */
+   const uint8_t undef = stage == MESA_SHADER_VERTEX ? 0x40 : 0x80;
+   sh->gfx.bfc[0] = sh->gfx.bfc[1] = 0xff;
+   sh->gfx.clpd[0] = sh->gfx.clpd[1] = undef;
+   sh->gfx.psiz = undef;
 
    struct nv50_ir_prog_info pi = {0};
    struct nv50_ir_prog_info_out po = {0};
-   pi.type = nir->info.stage;
+   pi.type = stage;
    pi.target = pdev->chipset;
    pi.bin.nir = nir;
-   pi.bin.smemSize = nir->info.shared_size + TVK_SHARED_BASE;
+   pi.bin.smemSize = stage == MESA_SHADER_COMPUTE ? nir->info.shared_size + TVK_SHARED_BASE : 0;
    pi.optLevel = 3;
    pi.dbgFlags = (getenv("TVK_DEBUG_SHADER") ? NV50_IR_DEBUG_BASIC : 0);
    pi.io.auxCBSlot = 15;
@@ -344,8 +606,15 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    pi.io.membarOffset = TVK_CB_AUX_MEMBAR_OFFSET;
    pi.io.gmemMembar = 15;
    pi.io.msInfoCBSlot = 15;
-   pi.io.genUserClip = -1;
-   pi.prop.cp.inputOffset = 0x14;
+   pi.io.msInfoBase = TVK_CB_AUX_MS_OFFSET;
+   pi.io.sampleInfoBase = TVK_CB_AUX_SAMPLE_OFFSET;
+   pi.io.suInfoBase = TVK_CB_AUX_TEX_MS_OFFSET;
+   pi.io.ucpBase = 0;
+   pi.io.genUserClip = 0;
+   pi.assignSlots = tvk_assign_slots;
+   if (stage == MESA_SHADER_COMPUTE)
+      pi.prop.cp.inputOffset = 0x14;
+   po.driverPriv = &sh->gfx;
 
    if (getenv("TVK_DEBUG_SHADER"))
       nir_print_shader(nir, stderr);
@@ -365,20 +634,29 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    sh->num_barriers = po.numBarriers;
    sh->vk.scratch_size = po.bin.tlsSpace;
 
-   if (sh->tls_space > dev->tls_bytes) {
-      free(po.bin.relocData);
-      tvk_shader_destroy(&dev->vk, &sh->vk, pAllocator);
-      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "el shader necesita %u bytes de memoria local por hilo", sh->tls_space);
+   sh->gfx.clip_enable = (1 << po.io.clipDistances) - 1;
+   if (stage == MESA_SHADER_FRAGMENT) {
+      if (po.prop.fp.writesDepth) {
+         sh->gfx.fp_flags[0] |= NV50_3D_FP_CONTROL_EXPORTS_Z;
+         sh->gfx.fp_flags[1] = 0x11;
+      }
+      if (po.prop.fp.usesDiscard)
+         sh->gfx.fp_flags[0] |= NV50_3D_FP_CONTROL_USES_KIL;
    }
 
-   VkResult result = tvk_upload_code(dev, sh);
-   if (result == VK_SUCCESS && po.bin.relocData) {
-      /* saltos absolutos: se recolocan a la posición final y se vuelve a copiar */
-      nv50_ir_relocate_code(po.bin.relocData, sh->code, sh->code_base, 0, 0);
-      char *dst = (char *)dev->code.map + (TVK_CODE_SEG_FP << TVK_CODE_SEG_LOG2) + sh->code_base;
-      memcpy(dst, sh->code, sh->code_size);
-      __sync_synchronize();
+   VkResult result = VK_SUCCESS;
+   if (sh->tls_space > dev->tls_bytes)
+      result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                         "el shader necesita %u bytes de memoria local por hilo", sh->tls_space);
+   if (result == VK_SUCCESS)
+      result = tvk_alloc_code(dev, sh);
+   if (result == VK_SUCCESS) {
+      /* saltos absolutos: se recolocan a la posición final; interpolación sin cambios */
+      if (po.bin.relocData)
+         nv50_ir_relocate_code(po.bin.relocData, sh->code, sh->code_base, 0, 0);
+      if (po.bin.fixupData)
+         nv50_ir_apply_fixups(po.bin.fixupData, sh->code, false, false, 0xff, false);
+      tvk_write_code(dev, sh);
    }
    free(po.bin.relocData);
    free(po.bin.fixupData);
@@ -388,9 +666,10 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    }
 
    if (getenv("TVK_DEBUG_SHADER"))
-      fprintf(stderr, "tesla: shader de cálculo %u bytes en 0x%x, %u GPR, %u B compartida, "
-              "%u B local, ssbo %u, ubo %u\n", sh->code_size, sh->code_base, sh->max_gpr,
-              sh->smem_size, sh->tls_space, sh->ssbo_count, sh->ubo_count);
+      fprintf(stderr, "tesla: shader %s %u bytes en 0x%x, %u GPR, %u salidas, %u B compartida, "
+              "%u B local, ssbo %u, ubo %u, tex %u\n", mesa_shader_stage_name(stage),
+              sh->code_size, sh->code_base, sh->max_gpr, sh->gfx.max_out, sh->smem_size,
+              sh->tls_space, sh->ssbo_count, sh->ubo_count, sh->tex_count);
 
    *out = &sh->vk;
    return VK_SUCCESS;
@@ -432,8 +711,22 @@ tvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
 {
    struct tvk_cmd_buffer *cmd = container_of(vk_cmd, struct tvk_cmd_buffer, vk);
    for (uint32_t i = 0; i < stage_count; i++) {
-      if (stages[i] == MESA_SHADER_COMPUTE)
-         cmd->cs.shader = shaders[i] ? container_of(shaders[i], struct tvk_shader, vk) : NULL;
+      struct tvk_shader *sh = shaders[i] ? container_of(shaders[i], struct tvk_shader, vk) : NULL;
+      switch (stages[i]) {
+      case MESA_SHADER_COMPUTE:
+         cmd->cs.shader = sh;
+         break;
+      case MESA_SHADER_VERTEX:
+         cmd->gfx.vs = sh;
+         cmd->gfx.dirty |= TVK_DIRTY_SHADERS;
+         break;
+      case MESA_SHADER_FRAGMENT:
+         cmd->gfx.fs = sh;
+         cmd->gfx.dirty |= TVK_DIRTY_SHADERS;
+         break;
+      default:
+         break;
+      }
    }
 }
 
@@ -445,4 +738,5 @@ const struct vk_device_shader_ops tvk_device_shader_ops = {
    .compile = tvk_compile_shaders,
    .deserialize = tvk_deserialize,
    .cmd_bind_shaders = tvk_cmd_bind_shaders,
+   .cmd_set_dynamic_graphics_state = vk_cmd_set_dynamic_graphics_state,
 };

@@ -1,0 +1,446 @@
+/*
+ * Imágenes y vistas. Disposición en memoria igual que el driver OpenGL nv50 (nv50_miptree.c):
+ * - en mosaico: cada nivel con su tile_mode (alto del bloque según la altura), pitch alineado a 64 bytes;
+ *   las capas de un array separadas por layer_stride (alineado a un bloque del nivel 0);
+ * - lineal: un solo nivel y una capa, pitch alineado a 256 (sirve de render target y para la pantalla).
+ * El tipo de memoria del hardware (kind) va en el BO: cada imagen solo admite los tipos Vulkan del suyo.
+ * SPDX-License-Identifier: MIT
+ */
+#include "tvk_private.h"
+
+#include "util/format_srgb.h"
+#include "util/u_math.h"
+#include "vk_format.h"
+
+#include "nv50/g80_defs.xml.h"
+#include "nv50/g80_texture.xml.h"
+
+static uint32_t
+tvk_choose_tile_mode(uint32_t height)
+{
+   /* nv50_tex_choose_tile_dims: se compara con el doble de la altura */
+   uint32_t ny = height * 2;
+   if (ny > 64)
+      return 0x40;
+   if (ny > 32)
+      return 0x30;
+   if (ny > 16)
+      return 0x20;
+   if (ny > 8)
+      return 0x10;
+   return 0x00;
+}
+
+static void
+tvk_image_layout(struct tvk_image *img)
+{
+   const uint32_t bpp = img->fmt->bpp;
+   uint32_t w = img->vk.extent.width;
+   uint32_t h = img->vk.extent.height;
+
+   if (img->linear) {
+      img->level[0].offset = 0;
+      img->level[0].pitch = align(w * bpp, 256);
+      img->level[0].tile_mode = 0;
+      /* la lectura anticipada de la gráfica puede pasarse del final: margen como en nv50 */
+      img->size = (uint64_t)img->level[0].pitch * align(MAX2(h, 8), 8);
+      img->layer_stride = img->size;
+      return;
+   }
+
+   uint64_t total = 0;
+   for (uint32_t l = 0; l < img->vk.mip_levels; l++) {
+      struct tvk_image_level *lvl = &img->level[l];
+      lvl->offset = total;
+      lvl->tile_mode = tvk_choose_tile_mode(h);
+      lvl->pitch = align(w * bpp, TVK_TILE_W(lvl->tile_mode));
+      total += (uint64_t)lvl->pitch * align(h, TVK_TILE_H(lvl->tile_mode));
+      w = u_minify(w, 1);
+      h = u_minify(h, 1);
+   }
+   if (img->vk.array_layers > 1) {
+      uint32_t tm = img->level[0].tile_mode;
+      img->layer_stride = align64(total, TVK_TILE_W(tm) * TVK_TILE_H(tm) * TVK_TILE_D(tm));
+      img->size = img->layer_stride * img->vk.array_layers;
+   } else {
+      img->layer_stride = total;
+      img->size = total;
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
+                const VkAllocationCallbacks *pAllocator, VkImage *pImage)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+
+   const struct tvk_format *fmt = tvk_format(pCreateInfo->format);
+   if (!fmt || pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
+       pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
+       pCreateInfo->mipLevels > TVK_MAX_MIP)
+      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   struct tvk_image *img = vk_image_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*img));
+   if (!img)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   img->fmt = fmt;
+   img->linear = pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR || !fmt->kind;
+   if (img->linear && (img->vk.mip_levels > 1 || img->vk.array_layers > 1)) {
+      vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+   }
+   img->kind = img->linear ? 0 : fmt->kind;
+   tvk_image_layout(img);
+
+   *pImage = tvk_image_to_handle(img);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_DestroyImage(VkDevice device, VkImage _image, const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VK_FROM_HANDLE(tvk_image, img, _image);
+   if (img)
+      vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+}
+
+static void
+tvk_image_memory_requirements(struct tvk_device *dev, const struct tvk_image *img,
+                              VkMemoryRequirements2 *reqs)
+{
+   struct tvk_physical_device *pdev = tvk_device_physical(dev);
+
+   /* 64 KiB: las páginas grandes de la VM de Tesla; en mosaico el kind va por página */
+   reqs->memoryRequirements = (VkMemoryRequirements) {
+      .size = align64(img->size, 0x10000),
+      .alignment = 0x10000,
+      .memoryTypeBits = tvk_memory_type_bits(pdev, img->kind),
+   };
+   vk_foreach_struct(stype, ext, reqs->pNext) {
+      switch (stype) {
+      case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
+         VkMemoryDedicatedRequirements *d = (void *)ext;
+         d->prefersDedicatedAllocation = false;
+         d->requiresDedicatedAllocation = false;
+         break;
+      }
+      default:
+         vk_debug_ignored_stype(stype);
+         break;
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2 *pInfo,
+                                VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VK_FROM_HANDLE(tvk_image, img, pInfo->image);
+   tvk_image_memory_requirements(dev, img, pMemoryRequirements);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements *pInfo,
+                                     VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VkImage handle;
+   if (tvk_CreateImage(device, pInfo->pCreateInfo, NULL, &handle) != VK_SUCCESS) {
+      pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) { 0 };
+      return;
+   }
+   VK_FROM_HANDLE(tvk_image, img, handle);
+   tvk_image_memory_requirements(dev, img, pMemoryRequirements);
+   tvk_DestroyImage(device, handle, NULL);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetImageSparseMemoryRequirements2(VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *pInfo,
+                                      uint32_t *pCount, VkSparseImageMemoryRequirements2 *pReqs)
+{
+   *pCount = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetDeviceImageSparseMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements *pInfo,
+                                           uint32_t *pCount, VkSparseImageMemoryRequirements2 *pReqs)
+{
+   *pCount = 0;
+}
+
+static void
+tvk_image_subresource_layout(const struct tvk_image *img, const VkImageSubresource2KHR *sub,
+                             VkSubresourceLayout2KHR *layout)
+{
+   const VkImageSubresource *s = &sub->imageSubresource;
+   const struct tvk_image_level *lvl = &img->level[s->mipLevel];
+   uint32_t h = u_minify(img->vk.extent.height, s->mipLevel);
+
+   layout->subresourceLayout = (VkSubresourceLayout) {
+      .offset = img->layer_stride * s->arrayLayer + lvl->offset,
+      .size = (uint64_t)lvl->pitch * (img->linear ? h : align(h, TVK_TILE_H(lvl->tile_mode))),
+      .rowPitch = lvl->pitch,
+      .arrayPitch = img->layer_stride,
+      .depthPitch = img->layer_stride,
+   };
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetImageSubresourceLayout2KHR(VkDevice device, VkImage image,
+                                  const VkImageSubresource2KHR *pSubresource,
+                                  VkSubresourceLayout2KHR *pLayout)
+{
+   VK_FROM_HANDLE(tvk_image, img, image);
+   tvk_image_subresource_layout(img, pSubresource, pLayout);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetDeviceImageSubresourceLayoutKHR(VkDevice device, const VkDeviceImageSubresourceInfoKHR *pInfo,
+                                       VkSubresourceLayout2KHR *pLayout)
+{
+   VkImage handle;
+   if (tvk_CreateImage(device, pInfo->pCreateInfo, NULL, &handle) != VK_SUCCESS) {
+      pLayout->subresourceLayout = (VkSubresourceLayout) { 0 };
+      return;
+   }
+   VK_FROM_HANDLE(tvk_image, img, handle);
+   tvk_image_subresource_layout(img, pInfo->pSubresource, pLayout);
+   tvk_DestroyImage(device, handle, NULL);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo *pBindInfos)
+{
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
+      VK_FROM_HANDLE(tvk_device_memory, mem, pBindInfos[i].memory);
+      VK_FROM_HANDLE(tvk_image, img, pBindInfos[i].image);
+
+      img->mem = mem;
+      img->addr = mem->bo.offset + pBindInfos[i].memoryOffset;
+
+      const VkBindMemoryStatusKHR *status =
+         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
+      if (status && status->pResult)
+         *status->pResult = VK_SUCCESS;
+   }
+   return VK_SUCCESS;
+}
+
+/* ---- Tablas de texturas y samplers ---- */
+
+/* Reserva una entrada (la 0 no se usa: es «ninguna») y escribe sus 8 palabras por la BAR */
+static uint16_t
+tvk_txc_alloc(struct tvk_device *dev, bool tsc, const uint32_t words[8])
+{
+   BITSET_WORD *used = tsc ? dev->tsc_used : dev->tic_used;
+   uint16_t id = 0;
+   simple_mtx_lock(&dev->txc_lock);
+   for (uint32_t i = 1; i < TVK_TIC_COUNT; i++) {
+      if (!BITSET_TEST(used, i)) {
+         BITSET_SET(used, i);
+         id = i;
+         break;
+      }
+   }
+   simple_mtx_unlock(&dev->txc_lock);
+   if (id) {
+      uint32_t *dst = (uint32_t *)((char *)dev->txc.map + (tsc ? TVK_TSC_OFFSET : 0) + id * 32);
+      memcpy(dst, words, 32);
+      __sync_synchronize();
+   }
+   return id;
+}
+
+static void
+tvk_txc_free(struct tvk_device *dev, bool tsc, uint16_t id)
+{
+   if (!id)
+      return;
+   simple_mtx_lock(&dev->txc_lock);
+   BITSET_CLEAR(tsc ? dev->tsc_used : dev->tic_used, id);
+   simple_mtx_unlock(&dev->txc_lock);
+}
+
+/* Fuente de un componente según el swizzle de la vista (sobre las fuentes del formato) */
+static uint32_t
+tvk_tic_source(uint32_t fmt_tic, VkComponentSwizzle sw, unsigned identity)
+{
+   static const unsigned shift[4] = {
+      G80_TIC_0_X_SOURCE__SHIFT, G80_TIC_0_Y_SOURCE__SHIFT,
+      G80_TIC_0_Z_SOURCE__SHIFT, G80_TIC_0_W_SOURCE__SHIFT,
+   };
+   switch (sw) {
+   case VK_COMPONENT_SWIZZLE_ZERO: return G80_TIC_SOURCE_ZERO;
+   case VK_COMPONENT_SWIZZLE_ONE: return G80_TIC_SOURCE_ONE_FLOAT;
+   case VK_COMPONENT_SWIZZLE_R: return (fmt_tic >> shift[0]) & 7;
+   case VK_COMPONENT_SWIZZLE_G: return (fmt_tic >> shift[1]) & 7;
+   case VK_COMPONENT_SWIZZLE_B: return (fmt_tic >> shift[2]) & 7;
+   case VK_COMPONENT_SWIZZLE_A: return (fmt_tic >> shift[3]) & 7;
+   default: return (fmt_tic >> shift[identity]) & 7;
+   }
+}
+
+/* Entrada TIC de una vista (nv50_create_texture_view) */
+static void
+tvk_view_tic(const struct tvk_image_view *view, uint32_t tic[8])
+{
+   const struct tvk_image *img = tvk_view_image(view);
+   const struct tvk_format *fmt = tvk_format(view->vk.format);
+   const uint32_t src_mask = 0x7ffc0000;   /* fuentes X/Y/Z/W */
+
+   tic[0] = (fmt->tic & ~src_mask) |
+            (tvk_tic_source(fmt->tic, view->vk.swizzle.r, 0) << G80_TIC_0_X_SOURCE__SHIFT) |
+            (tvk_tic_source(fmt->tic, view->vk.swizzle.g, 1) << G80_TIC_0_Y_SOURCE__SHIFT) |
+            (tvk_tic_source(fmt->tic, view->vk.swizzle.b, 2) << G80_TIC_0_Z_SOURCE__SHIFT) |
+            (tvk_tic_source(fmt->tic, view->vk.swizzle.a, 3) << G80_TIC_0_W_SOURCE__SHIFT);
+
+   uint64_t addr = img->addr + img->layer_stride * view->vk.base_array_layer;
+   tic[2] = 0x00001000 | G80_TIC_2_BORDER_SOURCE_COLOR | G80_TIC_2_NORMALIZED_COORDS;
+   if (fmt->flags & TVK_FMT_SRGB)
+      tic[2] |= G80_TIC_2_SRGB_CONVERSION;
+
+   if (img->linear) {
+      tic[1] = addr;
+      tic[2] |= G80_TIC_2_LAYOUT_PITCH | G80_TIC_2_TEXTURE_TYPE_TWO_D_NO_MIPMAP | (addr >> 32);
+      tic[3] = img->level[0].pitch;
+      tic[4] = img->vk.extent.width;
+      tic[5] = (1 << 16) | img->vk.extent.height;
+      tic[6] = tic[7] = 0;
+      return;
+   }
+
+   const uint32_t tm = img->level[0].tile_mode;
+   const bool array = view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY || view->vk.layer_count > 1;
+   tic[1] = addr;
+   tic[2] |= ((addr >> 32) & 0xff) | ((tm & 0x0f0) << (22 - 4)) | ((tm & 0xf00) << (25 - 8));
+   tic[2] |= array ? G80_TIC_2_TEXTURE_TYPE_TWO_D_ARRAY : G80_TIC_2_TEXTURE_TYPE_TWO_D;
+   tic[3] = 0x00300000;
+   tic[4] = (1u << 31) | img->vk.extent.width;
+   tic[5] = (img->vk.extent.height & 0xffff) | ((array ? view->vk.layer_count : 1) << 16) |
+            ((img->vk.mip_levels - 1) << G80_TIC_5_MAP_MIP_LEVEL__SHIFT);
+   tic[6] = 0x03000000;
+   uint32_t first = view->vk.base_mip_level, last = first + view->vk.level_count - 1;
+   tic[7] = (last << 4) | first;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_CreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
+                    const VkAllocationCallbacks *pAllocator, VkImageView *pView)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   struct tvk_image_view *view =
+      vk_image_view_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*view));
+   if (!view)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const struct tvk_format *fmt = tvk_format(view->vk.format);
+   if ((view->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && fmt && (fmt->flags & TVK_FMT_TEX)) {
+      uint32_t tic[8];
+      tvk_view_tic(view, tic);
+      view->tic = tvk_txc_alloc(dev, false, tic);
+      if (!view->tic) {
+         vk_image_view_destroy(&dev->vk, pAllocator, &view->vk);
+         return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "tabla de texturas llena");
+      }
+   }
+   *pView = tvk_image_view_to_handle(view);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_DestroyImageView(VkDevice device, VkImageView _view, const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VK_FROM_HANDLE(tvk_image_view, view, _view);
+   if (!view)
+      return;
+   tvk_txc_free(dev, false, view->tic);
+   vk_image_view_destroy(&dev->vk, pAllocator, &view->vk);
+}
+
+/* ---- Samplers (nv50_sampler_state_create) ---- */
+
+static uint32_t
+tvk_wrap(VkSamplerAddressMode m)
+{
+   switch (m) {
+   case VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT: return G80_TSC_WRAP_MIRROR;
+   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: return G80_TSC_WRAP_CLAMP_TO_EDGE;
+   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER: return G80_TSC_WRAP_BORDER;
+   case VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: return G80_TSC_WRAP_MIRROR_ONCE_CLAMP_TO_EDGE;
+   default: return G80_TSC_WRAP_WRAP;
+   }
+}
+
+static inline uint32_t
+tvk_fui(float f)
+{
+   union { float f; uint32_t u; } x = { .f = f };
+   return x.u;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
+                  const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   struct tvk_sampler *smp = vk_sampler_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*smp));
+   if (!smp)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const VkSamplerCreateInfo *ci = pCreateInfo;
+   uint32_t tsc[8] = { 0 };
+   tsc[0] = 0x00026000 | (tvk_wrap(ci->addressModeU) << 0) | (tvk_wrap(ci->addressModeV) << 3) |
+            (tvk_wrap(ci->addressModeW) << 6);
+   tsc[1] = (ci->magFilter == VK_FILTER_LINEAR ? G80_TSC_1_MAG_FILTER_LINEAR
+                                               : G80_TSC_1_MAG_FILTER_NEAREST) |
+            (ci->minFilter == VK_FILTER_LINEAR ? G80_TSC_1_MIN_FILTER_LINEAR
+                                               : G80_TSC_1_MIN_FILTER_NEAREST) |
+            (ci->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? G80_TSC_1_MIP_FILTER_LINEAR
+                                                             : G80_TSC_1_MIP_FILTER_NEAREST);
+   if (ci->anisotropyEnable) {
+      float a = ci->maxAnisotropy;
+      if (a >= 16)
+         tsc[0] |= 7 << 20;
+      else if (a >= 12)
+         tsc[0] |= 6 << 20;
+      else
+         tsc[0] |= ((uint32_t)a >> 1) << 20;
+   }
+   if (ci->compareEnable)
+      tsc[0] |= (1 << 9) | ((ci->compareOp & 7) << 10);
+
+   float bias = CLAMP(ci->mipLodBias, -16.0f, 15.0f);
+   tsc[1] |= ((int)(bias * 256.0f) & 0x1fff) << 12;
+   float minl = CLAMP(ci->minLod, 0.0f, 15.0f), maxl = CLAMP(ci->maxLod, 0.0f, 15.0f);
+   tsc[2] = (((int)(maxl * 256.0f) & 0xfff) << 12) | ((int)(minl * 256.0f) & 0xfff);
+
+   const float *bc = smp->vk.border_color_value.float32;
+   tsc[2] |= (uint32_t)util_format_linear_float_to_srgb_8unorm(bc[0]) << 24;
+   tsc[3] = ((uint32_t)util_format_linear_float_to_srgb_8unorm(bc[1]) << 12) |
+            ((uint32_t)util_format_linear_float_to_srgb_8unorm(bc[2]) << 20);
+   for (unsigned i = 0; i < 4; i++)
+      tsc[4 + i] = tvk_fui(bc[i]);
+
+   smp->tsc = tvk_txc_alloc(dev, true, tsc);
+   if (!smp->tsc) {
+      vk_sampler_destroy(&dev->vk, pAllocator, &smp->vk);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "tabla de samplers llena");
+   }
+   *pSampler = tvk_sampler_to_handle(smp);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_DestroySampler(VkDevice device, VkSampler sampler, const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(tvk_device, dev, device);
+   VK_FROM_HANDLE(tvk_sampler, smp, sampler);
+   if (!smp)
+      return;
+   tvk_txc_free(dev, true, smp->tsc);
+   vk_sampler_destroy(&dev->vk, pAllocator, &smp->vk);
+}

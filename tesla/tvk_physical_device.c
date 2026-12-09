@@ -298,19 +298,30 @@ tvk_create_drm_physical_device(struct vk_instance *vk_instance,
    os_get_total_physical_memory(&sys_heap);
    sys_heap = sys_heap / 4 * 3;   /* como los demás drivers: no prometer toda la RAM */
 
+   /* Tipos de memoria. En Tesla el tipo de almacenamiento (lineal, color en mosaico, Z16…) va en el BO,
+    * no en la imagen: hay un tipo Vulkan por cada uno y cada imagen pide el suyo (memoryTypeBits).
+    * Orden de la especificación: primero los que tienen menos propiedades. */
    if (pdev->vram_size) {
       uint32_t vram_heap = pdev->heap_count++;
       pdev->heaps[vram_heap] = (VkMemoryHeap) {
          .size = pdev->vram_size,
          .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
       };
-      pdev->type_kind[pdev->type_count] = TVK_MEM_VRAM;
+      pdev->mem[pdev->type_count] = (struct tvk_mem_type) { NOUVEAU_GEM_DOMAIN_VRAM, 0 };
       pdev->types[pdev->type_count++] = (VkMemoryType) {
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
          .heapIndex = vram_heap,
       };
+      for (unsigned k = 0; k < TVK_TILED_KIND_COUNT; k++) {
+         pdev->mem[pdev->type_count] = (struct tvk_mem_type) {
+            NOUVEAU_GEM_DOMAIN_VRAM, tvk_tiled_kinds[k] };
+         pdev->types[pdev->type_count++] = (VkMemoryType) {
+            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            .heapIndex = vram_heap,
+         };
+      }
       if (pdev->bar_size >= pdev->vram_size) {
-         pdev->type_kind[pdev->type_count] = TVK_MEM_VRAM_MAP;
+         pdev->mem[pdev->type_count] = (struct tvk_mem_type) { NOUVEAU_GEM_DOMAIN_VRAM, 0 };
          pdev->types[pdev->type_count++] = (VkMemoryType) {
             .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -321,7 +332,7 @@ tvk_create_drm_physical_device(struct vk_instance *vk_instance,
    }
    uint32_t sys = pdev->heap_count++;
    pdev->heaps[sys] = (VkMemoryHeap) { .size = sys_heap, .flags = 0 };
-   pdev->type_kind[pdev->type_count] = TVK_MEM_GART;
+   pdev->mem[pdev->type_count] = (struct tvk_mem_type) { NOUVEAU_GEM_DOMAIN_GART, 0 };
    pdev->types[pdev->type_count++] = (VkMemoryType) {
       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
@@ -386,37 +397,6 @@ tvk_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
       vk_foreach_struct(stype, ext, p->pNext)
          vk_debug_ignored_stype(stype);
    }
-}
-
-/* Formatos: de momento ninguno (llegarán con las imágenes, fase 4) */
-VKAPI_ATTR void VKAPI_CALL
-tvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format,
-                                       VkFormatProperties2 *pFormatProperties)
-{
-   pFormatProperties->formatProperties = (VkFormatProperties) { 0 };
-   vk_foreach_struct(stype, ext, pFormatProperties->pNext) {
-      switch (stype) {
-      case VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3: {
-         VkFormatProperties3 *p3 = (void *)ext;
-         p3->linearTilingFeatures = 0;
-         p3->optimalTilingFeatures = 0;
-         p3->bufferFeatures = 0;
-         break;
-      }
-      default:
-         vk_debug_ignored_stype(stype);
-         break;
-      }
-   }
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
-                                            const VkPhysicalDeviceImageFormatInfo2 *pInfo,
-                                            VkImageFormatProperties2 *pProps)
-{
-   pProps->imageFormatProperties = (VkImageFormatProperties) { 0 };
-   return VK_ERROR_FORMAT_NOT_SUPPORTED;
 }
 
 VKAPI_ATTR void VKAPI_CALL

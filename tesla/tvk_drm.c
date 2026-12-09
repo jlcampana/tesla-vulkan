@@ -196,56 +196,66 @@ tvk_channel_free(struct tvk_channel *chan)
 }
 
 int
-tvk_channel_submit(struct tvk_channel *chan, struct tvk_bo *cmd, uint32_t cmd_offset,
-                   uint32_t cmd_bytes, const struct tvk_submit_bo *bos, uint32_t bo_count)
+tvk_channel_submit(struct tvk_channel *chan, const struct tvk_push_entry *push, uint32_t push_count,
+                   const struct tvk_submit_bo *bos, uint32_t bo_count)
 {
-   struct drm_nouveau_gem_pushbuf_bo *kbo = calloc(bo_count + 1, sizeof(*kbo));
-   if (!kbo)
+   struct drm_nouveau_gem_pushbuf_bo *kbo = calloc(bo_count + push_count, sizeof(*kbo));
+   struct drm_nouveau_gem_pushbuf_push *kpush = calloc(push_count, sizeof(*kpush));
+   if (!kbo || !kpush) {
+      free(kbo);
+      free(kpush);
       return -ENOMEM;
-
-   const uint32_t all = NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART;
-   kbo[0] = (struct drm_nouveau_gem_pushbuf_bo) {
-      .handle = cmd->handle,
-      .read_domains = cmd->domain,
-      .valid_domains = all,
-      .presumed = { .valid = 1, .domain = cmd->domain, .offset = cmd->offset },
-   };
-   uint32_t n = 1;
-   for (uint32_t i = 0; i < bo_count; i++) {
-      /* El mismo BO dos veces no se puede: se juntan lectura y escritura */
-      uint32_t j;
-      for (j = 0; j < n; j++)
-         if (kbo[j].handle == bos[i].bo->handle)
-            break;
-      if (j == n) {
-         kbo[n++] = (struct drm_nouveau_gem_pushbuf_bo) {
-            .handle = bos[i].bo->handle,
-            .valid_domains = all,
-            .presumed = { .valid = 1, .domain = bos[i].bo->domain,
-                          .offset = bos[i].bo->offset },
-         };
-      }
-      if (bos[i].write)
-         kbo[j].write_domains |= bos[i].bo->domain;
-      else
-         kbo[j].read_domains |= bos[i].bo->domain;
    }
 
-   struct drm_nouveau_gem_pushbuf_push push = {
-      .bo_index = 0,
-      .offset = cmd_offset,
-      .length = cmd_bytes,
-   };
+   /* El mismo BO dos veces no se puede: se juntan lectura y escritura */
+   const uint32_t all = NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART;
+   uint32_t n = 0;
+#define TVK_ADD_BO(b, w, out_idx) do {                                              \
+      uint32_t j;                                                                   \
+      for (j = 0; j < n; j++)                                                       \
+         if (kbo[j].handle == (b)->handle)                                          \
+            break;                                                                  \
+      if (j == n) {                                                                 \
+         kbo[n++] = (struct drm_nouveau_gem_pushbuf_bo) {                           \
+            .handle = (b)->handle,                                                  \
+            .valid_domains = all,                                                   \
+            .presumed = { .valid = 1, .domain = (b)->domain, .offset = (b)->offset }, \
+         };                                                                         \
+      }                                                                             \
+      if (w)                                                                        \
+         kbo[j].write_domains |= (b)->domain;                                       \
+      else                                                                          \
+         kbo[j].read_domains |= (b)->domain;                                        \
+      out_idx = j;                                                                  \
+   } while (0)
+
+   for (uint32_t i = 0; i < push_count; i++) {
+      uint32_t idx;
+      TVK_ADD_BO(push[i].bo, false, idx);
+      kpush[i] = (struct drm_nouveau_gem_pushbuf_push) {
+         .bo_index = idx,
+         .offset = push[i].offset,
+         .length = push[i].bytes,
+      };
+   }
+   for (uint32_t i = 0; i < bo_count; i++) {
+      uint32_t idx;
+      TVK_ADD_BO(bos[i].bo, bos[i].write, idx);
+      (void)idx;
+   }
+#undef TVK_ADD_BO
+
    struct drm_nouveau_gem_pushbuf req = {
       .channel = chan->id,
       .nr_buffers = n,
       .buffers = (uintptr_t)kbo,
-      .nr_push = 1,
-      .push = (uintptr_t)&push,
+      .nr_push = push_count,
+      .push = (uintptr_t)kpush,
    };
    int ret = 0;
    if (drmCommandWriteRead(chan->fd, DRM_NOUVEAU_GEM_PUSHBUF, &req, sizeof(req)))
       ret = -errno;
    free(kbo);
+   free(kpush);
    return ret;
 }

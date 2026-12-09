@@ -1,0 +1,592 @@
+/* Fase 4: gráficos. Pruebas de menos a más, sobre una imagen de 64×64 en mosaico que luego se copia a
+ * un buffer para comprobar los píxeles:
+ *   borrado      loadOp CLEAR (rojo) + vkCmdClearAttachments (un cuadro verde)
+ *   triangulo    buffer de vértices, color interpolado, media pantalla
+ *   profundidad  D16: el triángulo cercano tapa al lejano en los dos órdenes
+ *   indices      un cuadrado con índices de 16 bits
+ *   textura      como vkcube: UBO + gl_VertexIndex y textura 4×4 con sampler
+ * Uso: VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo [prueba]
+ * Con TRI_PPM=fichero.ppm guarda la imagen de la última prueba. */
+#define _GNU_SOURCE
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <ucontext.h>
+#include <signal.h>
+#include <unistd.h>
+#include <vulkan/vulkan.h>
+
+#include "tri_vert.spv.h"
+#include "tri_frag.spv.h"
+#include "tex_vert.spv.h"
+#include "tex_frag.spv.h"
+
+#define MIRA(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
+   fprintf(stderr, "FALLO %s = %d (línea %d)\n", #x, r_, __LINE__); exit(1); } } while (0)
+
+#define W 64
+#define H 64
+#define FMT VK_FORMAT_B8G8R8A8_UNORM
+
+static VkDevice dev;
+static VkQueue q;
+static VkPhysicalDeviceMemoryProperties mp;
+static VkCommandPool pool;
+
+static uint32_t
+tipo_memoria(uint32_t bits, VkMemoryPropertyFlags quiero)
+{
+   for (uint32_t t = 0; t < mp.memoryTypeCount; t++)
+      if ((bits & (1u << t)) && (mp.memoryTypes[t].propertyFlags & quiero) == quiero)
+         return t;
+   fprintf(stderr, "sin tipo de memoria (bits 0x%x, quiero 0x%x)\n", bits, quiero);
+   exit(1);
+}
+
+struct buf { VkBuffer b; VkDeviceMemory m; void *p; };
+
+static struct buf
+buffer(VkDeviceSize tam, VkBufferUsageFlags uso)
+{
+   struct buf r;
+   MIRA(vkCreateBuffer(dev, &(VkBufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = tam, .usage = uso }, NULL, &r.b));
+   VkMemoryRequirements req;
+   vkGetBufferMemoryRequirements(dev, r.b, &req);
+   MIRA(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size,
+        .memoryTypeIndex = tipo_memoria(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) },
+        NULL, &r.m));
+   MIRA(vkBindBufferMemory(dev, r.b, r.m, 0));
+   MIRA(vkMapMemory(dev, r.m, 0, VK_WHOLE_SIZE, 0, &r.p));
+   return r;
+}
+
+static void
+buffer_fin(struct buf *b)
+{
+   vkDestroyBuffer(dev, b->b, NULL);
+   vkFreeMemory(dev, b->m, NULL);
+}
+
+struct img { VkImage i; VkDeviceMemory m; VkImageView v; };
+
+static struct img
+imagen(VkFormat f, VkImageUsageFlags uso, uint32_t w, uint32_t h, VkImageAspectFlags aspecto)
+{
+   struct img r;
+   MIRA(vkCreateImage(dev, &(VkImageCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = { w, h, 1 }, .mipLevels = 1,
+        .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = uso }, NULL, &r.i));
+   VkMemoryRequirements req;
+   vkGetImageMemoryRequirements(dev, r.i, &req);
+   MIRA(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size,
+        .memoryTypeIndex = tipo_memoria(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) },
+        NULL, &r.m));
+   MIRA(vkBindImageMemory(dev, r.i, r.m, 0));
+   MIRA(vkCreateImageView(dev, &(VkImageViewCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = r.i, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f,
+        .subresourceRange = { aspecto, 0, 1, 0, 1 } }, NULL, &r.v));
+   return r;
+}
+
+static void
+imagen_fin(struct img *i)
+{
+   vkDestroyImageView(dev, i->v, NULL);
+   vkDestroyImage(dev, i->i, NULL);
+   vkFreeMemory(dev, i->m, NULL);
+}
+
+static VkShaderModule
+modulo(const uint32_t *spv, size_t tam)
+{
+   VkShaderModule m;
+   MIRA(vkCreateShaderModule(dev, &(VkShaderModuleCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = tam, .pCode = spv }, NULL, &m));
+   return m;
+}
+
+/* Render pass de un color (+ profundidad opcional), con borrado */
+static VkRenderPass
+render_pass(bool z)
+{
+   VkAttachmentDescription at[2] = {
+      { 0, FMT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+        VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL },
+      { 0, VK_FORMAT_D16_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+        VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
+   };
+   VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+   VkAttachmentReference zref = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+   VkRenderPass rp;
+   MIRA(vkCreateRenderPass(dev, &(VkRenderPassCreateInfo){ .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .attachmentCount = z ? 2 : 1, .pAttachments = at, .subpassCount = 1,
+        .pSubpasses = &(VkSubpassDescription){ .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+           .colorAttachmentCount = 1, .pColorAttachments = &cref,
+           .pDepthStencilAttachment = z ? &zref : NULL } }, NULL, &rp));
+   return rp;
+}
+
+struct pipe_cfg {
+   const uint32_t *vs, *fs;
+   size_t vs_tam, fs_tam;
+   bool vertices;   /* pos vec2 + color vec3 en un buffer */
+   bool z;
+   VkPipelineLayout pl;
+   VkRenderPass rp;
+};
+
+static VkPipeline
+tuberia(const struct pipe_cfg *c)
+{
+   VkShaderModule vs = modulo(c->vs, c->vs_tam), fs = modulo(c->fs, c->fs_tam);
+   VkVertexInputBindingDescription vb = { 0, 5 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX };
+   VkVertexInputAttributeDescription va[2] = {
+      { 0, 0, VK_FORMAT_R32G32_SFLOAT, 0 },
+      { 1, 0, VK_FORMAT_R32G32B32_SFLOAT, 2 * sizeof(float) },
+   };
+   VkPipelineColorBlendAttachmentState blend = { .colorWriteMask = 0xf };
+   VkPipeline p;
+   MIRA(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
+        .pStages = (VkPipelineShaderStageCreateInfo[]){
+           { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+             .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
+           { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+             .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" } },
+        .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+           .vertexBindingDescriptionCount = c->vertices ? 1 : 0, .pVertexBindingDescriptions = &vb,
+           .vertexAttributeDescriptionCount = c->vertices ? 2 : 0, .pVertexAttributeDescriptions = va },
+        .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+           .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST },
+        .pViewportState = &(VkPipelineViewportStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
+           .pViewports = &(VkViewport){ 0, 0, W, H, 0, 1 }, .scissorCount = 1,
+           .pScissors = &(VkRect2D){ { 0, 0 }, { W, H } } },
+        .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+           .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+           .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1 },
+        .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+           .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+        .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+           .depthTestEnable = c->z, .depthWriteEnable = c->z, .depthCompareOp = VK_COMPARE_OP_LESS },
+        .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+           .attachmentCount = 1, .pAttachments = &blend },
+        .layout = c->pl, .renderPass = c->rp }, NULL, &p));
+   vkDestroyShaderModule(dev, vs, NULL);
+   vkDestroyShaderModule(dev, fs, NULL);
+   return p;
+}
+
+static VkCommandBuffer
+empezar(void)
+{
+   VkCommandBuffer cb;
+   MIRA(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 }, &cb));
+   MIRA(vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }));
+   return cb;
+}
+
+static void
+terminar(VkCommandBuffer cb)
+{
+   MIRA(vkEndCommandBuffer(cb));
+   VkFence f;
+   MIRA(vkCreateFence(dev, &(VkFenceCreateInfo){ .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }, NULL, &f));
+   MIRA(vkQueueSubmit(q, 1, &(VkSubmitInfo){ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1, .pCommandBuffers = &cb }, f));
+   MIRA(vkWaitForFences(dev, 1, &f, VK_TRUE, 5000000000ull));
+   vkDestroyFence(dev, f, NULL);
+   vkFreeCommandBuffers(dev, pool, 1, &cb);
+}
+
+/* Copia la imagen de color a un buffer (lineal, 64×64×4) */
+static void
+leer(VkCommandBuffer cb, VkImage i, struct buf *dst)
+{
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, 0, NULL, 0, NULL, 0, NULL);
+   vkCmdCopyImageToBuffer(cb, i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->b, 1,
+                          &(VkBufferImageCopy){ .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                                .imageExtent = { W, H, 1 } });
+}
+
+static void
+guardar_ppm(const uint32_t *px)
+{
+   const char *f = getenv("TRI_PPM");
+   if (!f)
+      return;
+   FILE *o = fopen(f, "wb");
+   if (!o)
+      return;
+   fprintf(o, "P6\n%d %d\n255\n", W, H);
+   for (int i = 0; i < W * H; i++) {
+      unsigned char rgb[3] = { (px[i] >> 16) & 0xff, (px[i] >> 8) & 0xff, px[i] & 0xff };
+      fwrite(rgb, 1, 3, o);
+   }
+   fclose(o);
+}
+
+/* Comprueba píxeles: lista de {x, y, color 0xAARRGGBB, tolerancia} */
+struct pixel { int x, y; uint32_t c; int tol; };
+
+static int
+comprobar(const char *nombre, const uint32_t *px, const struct pixel *ps, int n)
+{
+   int mal = 0;
+   guardar_ppm(px);
+   for (int i = 0; i < n; i++) {
+      uint32_t v = px[ps[i].y * W + ps[i].x];
+      int ok = 1;
+      for (int s = 0; s < 32; s += 8) {
+         int a = (v >> s) & 0xff, b = (ps[i].c >> s) & 0xff;
+         if (abs(a - b) > ps[i].tol)
+            ok = 0;
+      }
+      if (!ok) {
+         if (!mal)
+            printf("%-12s MAL:", nombre);
+         printf(" (%d,%d)=%08x quería %08x;", ps[i].x, ps[i].y, v, ps[i].c);
+         mal++;
+      }
+   }
+   if (mal) {
+      printf("\n   fila 0: %08x %08x %08x … fila 32: %08x %08x … fila 63: %08x %08x\n",
+             px[0], px[1], px[2], px[32 * W], px[32 * W + 32], px[63 * W], px[63 * W + 63]);
+   } else {
+      printf("%-12s bien\n", nombre);
+   }
+   return mal != 0;
+}
+
+static VkFramebuffer
+framebuffer(VkRenderPass rp, VkImageView c, VkImageView z)
+{
+   VkImageView vs[2] = { c, z };
+   VkFramebuffer fb;
+   MIRA(vkCreateFramebuffer(dev, &(VkFramebufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = rp, .attachmentCount = z ? 2 : 1, .pAttachments = vs, .width = W, .height = H,
+        .layers = 1 }, NULL, &fb));
+   return fb;
+}
+
+static void
+empezar_pase(VkCommandBuffer cb, VkRenderPass rp, VkFramebuffer fb, uint32_t color)
+{
+   VkClearValue cv[2];
+   cv[0].color = (VkClearColorValue){ { ((color >> 16) & 0xff) / 255.0f, ((color >> 8) & 0xff) / 255.0f,
+                                        (color & 0xff) / 255.0f, ((color >> 24) & 0xff) / 255.0f } };
+   cv[1].depthStencil = (VkClearDepthStencilValue){ 1.0f, 0 };
+   vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){ .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = rp, .framebuffer = fb, .renderArea = { { 0, 0 }, { W, H } }, .clearValueCount = 2,
+        .pClearValues = cv }, VK_SUBPASS_CONTENTS_INLINE);
+}
+
+/* ---- Pruebas ---- */
+
+static int
+p_borrado(void)
+{
+   struct img c = imagen(FMT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, W, H,
+                         VK_IMAGE_ASPECT_COLOR_BIT);
+   struct buf out = buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   memset(out.p, 0x55, W * H * 4);
+   VkRenderPass rp = render_pass(false);
+   VkFramebuffer fb = framebuffer(rp, c.v, VK_NULL_HANDLE);
+
+   VkCommandBuffer cb = empezar();
+   empezar_pase(cb, rp, fb, 0xffff0000);
+   vkCmdClearAttachments(cb, 1, &(VkClearAttachment){ VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                         { .color = { { 0, 1, 0, 1 } } } }, 1,
+                         &(VkClearRect){ { { 16, 8 }, { 16, 32 } }, 0, 1 });
+   vkCmdEndRenderPass(cb);
+   leer(cb, c.i, &out);
+   terminar(cb);
+
+   const struct pixel ps[] = {
+      { 0, 0, 0xffff0000, 0 }, { 63, 63, 0xffff0000, 0 }, { 15, 20, 0xffff0000, 0 },
+      { 16, 8, 0xff00ff00, 0 }, { 31, 39, 0xff00ff00, 0 }, { 32, 20, 0xffff0000, 0 },
+      { 20, 40, 0xffff0000, 0 },
+   };
+   int r = comprobar("borrado", out.p, ps, sizeof(ps) / sizeof(ps[0]));
+   vkDestroyFramebuffer(dev, fb, NULL);
+   vkDestroyRenderPass(dev, rp, NULL);
+   buffer_fin(&out);
+   imagen_fin(&c);
+   return r;
+}
+
+static int
+p_geometria(const char *nombre)
+{
+   const bool z = !strcmp(nombre, "profundidad"), idx = !strcmp(nombre, "indices");
+   struct img c = imagen(FMT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, W, H,
+                         VK_IMAGE_ASPECT_COLOR_BIT);
+   struct img d = { 0 };
+   if (z)
+      d = imagen(VK_FORMAT_D16_UNORM, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, W, H,
+                 VK_IMAGE_ASPECT_DEPTH_BIT);
+   struct buf out = buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   struct buf vb = buffer(4096, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   struct buf ib = buffer(256, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+   float *v = vb.p;
+   /* 0: triángulo arriba a la izquierda, colores R G B en los vértices
+    * 3: triángulo grande rojo; 6: triángulo grande verde (los dos tapan el centro)
+    * 9: cuadrado azul en el centro (índices) */
+   const float tri[] = {
+      -1, -1, 1, 0, 0,   1, -1, 0, 1, 0,   -1, 1, 0, 0, 1,
+      -1, -1, 1, 0, 0,   3, -1, 1, 0, 0,   -1, 3, 1, 0, 0,
+      -1, -1, 0, 1, 0,   3, -1, 0, 1, 0,   -1, 3, 0, 1, 0,
+      -0.5f, -0.5f, 0, 0, 1,   0.5f, -0.5f, 0, 0, 1,   0.5f, 0.5f, 0, 0, 1,   -0.5f, 0.5f, 0, 0, 1,
+   };
+   memcpy(v, tri, sizeof(tri));
+   const uint16_t ind[] = { 9, 10, 11, 9, 11, 12 };
+   memcpy(ib.p, ind, sizeof(ind));
+
+   VkPipelineLayout pl;
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &(VkPushConstantRange){ VK_SHADER_STAGE_VERTEX_BIT, 0, 4 } }, NULL, &pl));
+   VkRenderPass rp = render_pass(z);
+   struct pipe_cfg cfg = { tri_vert, tri_frag, sizeof(tri_vert), sizeof(tri_frag), true, z, pl, rp };
+   VkPipeline p = tuberia(&cfg);
+   VkFramebuffer fb = framebuffer(rp, c.v, z ? d.v : VK_NULL_HANDLE);
+
+   VkCommandBuffer cb = empezar();
+   empezar_pase(cb, rp, fb, 0xff000000);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
+   float zv = 0.5f;
+   if (z) {
+      /* lejano (rojo, z 0.7) y cercano (verde, z 0.3) en un orden; luego cercano antes que lejano
+       * en la otra mitad no hace falta: con LESS el verde gana siempre */
+      zv = 0.3f;
+      vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &zv);
+      vkCmdDraw(cb, 3, 1, 6, 0);
+      zv = 0.7f;
+      vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &zv);
+      vkCmdDraw(cb, 3, 1, 3, 0);
+   } else if (idx) {
+      vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &zv);
+      vkCmdBindIndexBuffer(cb, ib.b, 0, VK_INDEX_TYPE_UINT16);
+      vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+   } else {
+      vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &zv);
+      vkCmdDraw(cb, 3, 1, 0, 0);
+   }
+   vkCmdEndRenderPass(cb);
+   leer(cb, c.i, &out);
+   terminar(cb);
+
+   int r;
+   if (z) {
+      const struct pixel ps[] = { { 32, 32, 0xff00ff00, 0 }, { 2, 2, 0xff00ff00, 0 }, { 60, 60, 0xff00ff00, 0 } };
+      r = comprobar(nombre, out.p, ps, 3);
+   } else if (idx) {
+      const struct pixel ps[] = { { 32, 32, 0xff0000ff, 0 }, { 20, 20, 0xff0000ff, 0 }, { 43, 43, 0xff0000ff, 0 },
+                                  { 4, 4, 0xff000000, 0 }, { 60, 32, 0xff000000, 0 } };
+      r = comprobar(nombre, out.p, ps, 5);
+   } else {
+      /* (0,0) casi rojo; (62,1) casi verde; (1,62) casi azul; (60,60) fondo negro */
+      const struct pixel ps[] = { { 0, 0, 0xffff0000, 12 }, { 62, 0, 0xff00ff00, 12 },
+                                  { 0, 62, 0xff0000ff, 12 }, { 60, 60, 0xff000000, 0 },
+                                  { 40, 40, 0xff000000, 0 } };
+      r = comprobar(nombre, out.p, ps, 5);
+   }
+
+   vkDestroyPipeline(dev, p, NULL);
+   vkDestroyFramebuffer(dev, fb, NULL);
+   vkDestroyRenderPass(dev, rp, NULL);
+   vkDestroyPipelineLayout(dev, pl, NULL);
+   buffer_fin(&out);
+   buffer_fin(&vb);
+   buffer_fin(&ib);
+   imagen_fin(&c);
+   if (z)
+      imagen_fin(&d);
+   return r;
+}
+
+static int
+p_textura(void)
+{
+   struct img c = imagen(FMT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, W, H,
+                         VK_IMAGE_ASPECT_COLOR_BIT);
+   struct img t = imagen(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                         4, 4, VK_IMAGE_ASPECT_COLOR_BIT);
+   struct buf out = buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   struct buf up = buffer(4 * 4 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   struct buf ub = buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+
+   /* textura 4×4 (RGBA en memoria): cuadrantes rojo, verde / azul, blanco */
+   uint32_t *tp = up.p;
+   for (int y = 0; y < 4; y++)
+      for (int x = 0; x < 4; x++)
+         tp[y * 4 + x] = y < 2 ? (x < 2 ? 0xff0000ff : 0xff00ff00) : (x < 2 ? 0xffff0000 : 0xffffffff);
+   /* dos triángulos que cubren todo, uv 0..1 */
+   float *u = ub.p;
+   const float pos[6][4] = { { -1, -1, 0.5, 1 }, { 1, -1, 0.5, 1 }, { -1, 1, 0.5, 1 },
+                             { 1, -1, 0.5, 1 }, { 1, 1, 0.5, 1 }, { -1, 1, 0.5, 1 } };
+   const float uv[6][4] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+   memcpy(u, pos, sizeof(pos));
+   memcpy(u + 24, uv, sizeof(uv));
+
+   VkSampler smp;
+   MIRA(vkCreateSampler(dev, &(VkSamplerCreateInfo){ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.25f }, NULL, &smp));
+   VkDescriptorSetLayoutBinding binds[2] = {
+      { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+   };
+   VkDescriptorSetLayout dsl;
+   MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = binds },
+        NULL, &dsl));
+   VkPipelineLayout pl;
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl },
+        NULL, &pl));
+   VkDescriptorPool dp;
+   MIRA(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2,
+        .pPoolSizes = (VkDescriptorPoolSize[]){ { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
+                                                { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 } } },
+        NULL, &dp));
+   VkDescriptorSet ds;
+   MIRA(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp,
+        .descriptorSetCount = 1, .pSetLayouts = &dsl }, &ds));
+   vkUpdateDescriptorSets(dev, 2, (VkWriteDescriptorSet[]){
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &(VkDescriptorBufferInfo){ ub.b, 0, 256 } },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &(VkDescriptorImageInfo){ smp, t.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } },
+   }, 0, NULL);
+
+   VkRenderPass rp = render_pass(false);
+   struct pipe_cfg cfg = { tex_vert, tex_frag, sizeof(tex_vert), sizeof(tex_frag), false, false, pl, rp };
+   VkPipeline p = tuberia(&cfg);
+   VkFramebuffer fb = framebuffer(rp, c.v, VK_NULL_HANDLE);
+
+   VkCommandBuffer cb = empezar();
+   vkCmdCopyBufferToImage(cb, up.b, t.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                          &(VkBufferImageCopy){ .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                                .imageExtent = { 4, 4, 1 } });
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        0, 0, NULL, 0, NULL, 0, NULL);
+   empezar_pase(cb, rp, fb, 0xff808080);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, NULL);
+   vkCmdDraw(cb, 6, 1, 0, 0);
+   vkCmdEndRenderPass(cb);
+   leer(cb, c.i, &out);
+   terminar(cb);
+
+   const struct pixel ps[] = { { 8, 8, 0xffff0000, 0 }, { 56, 8, 0xff00ff00, 0 },
+                               { 8, 56, 0xff0000ff, 0 }, { 56, 56, 0xffffffff, 0 } };
+   int r = comprobar("textura", out.p, ps, 4);
+
+   vkDestroyPipeline(dev, p, NULL);
+   vkDestroyFramebuffer(dev, fb, NULL);
+   vkDestroyRenderPass(dev, rp, NULL);
+   vkDestroyPipelineLayout(dev, pl, NULL);
+   vkDestroyDescriptorPool(dev, dp, NULL);
+   vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+   vkDestroySampler(dev, smp, NULL);
+   buffer_fin(&out);
+   buffer_fin(&up);
+   buffer_fin(&ub);
+   imagen_fin(&c);
+   imagen_fin(&t);
+   return r;
+}
+
+/* Sin gdb en el Mac: la pila al caerse, para traducirla con addr2line en albedo */
+static void
+al_caer_ctx(int sig, siginfo_t *si, void *ctx)
+{
+   ucontext_t *uc = ctx;
+   void **sp = (void **)uc->uc_mcontext.gregs[REG_RSP];
+   void *rip = (void *)uc->uc_mcontext.gregs[REG_RIP];
+   Dl_info di;
+   if (dladdr(rip, &di) && di.dli_fname)
+      fprintf(stderr, "señal %d en %s +0x%lx\n", sig, di.dli_fname,
+              (unsigned long)((char *)rip - (char *)di.dli_fbase));
+   for (int i = 0; i < 8; i++) {
+      if (dladdr(sp[i], &di) && di.dli_fname)
+         fprintf(stderr, "  pila[%d] %s +0x%lx\n", i, di.dli_fname,
+                 (unsigned long)((char *)sp[i] - (char *)di.dli_fbase));
+   }
+   void *pila[32];
+   int n = backtrace(pila, 32);
+   backtrace_symbols_fd(pila, n, 2);
+   _exit(128 + sig);
+}
+
+int
+main(int argc, char **argv)
+{
+   struct sigaction sa = { .sa_flags = SA_SIGINFO | SA_RESETHAND };
+   sa.sa_sigaction = al_caer_ctx;
+   sigaction(SIGSEGV, &sa, NULL);
+   sigaction(SIGABRT, &sa, NULL);
+
+   VkInstance inst;
+   MIRA(vkCreateInstance(&(VkInstanceCreateInfo){ .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &(VkApplicationInfo){ .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                                                  .apiVersion = VK_API_VERSION_1_0 } }, NULL, &inst));
+   uint32_t n = 1;
+   VkPhysicalDevice pd;
+   vkEnumeratePhysicalDevices(inst, &n, &pd);
+   if (!n) {
+      fprintf(stderr, "sin dispositivos\n");
+      return 1;
+   }
+   vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+   float prio = 1;
+   MIRA(vkCreateDevice(pd, &(VkDeviceCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio } },
+        NULL, &dev));
+   vkGetDeviceQueue(dev, 0, 0, &q);
+   MIRA(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO },
+        NULL, &pool));
+
+   int fallos = 0;
+   const char *solo = argc > 1 ? argv[1] : NULL;
+#define SI(n) (!solo || !strcmp(solo, n))
+   if (SI("borrado")) fallos += p_borrado();
+   if (SI("triangulo")) fallos += p_geometria("triangulo");
+   if (SI("profundidad")) fallos += p_geometria("profundidad");
+   if (SI("indices")) fallos += p_geometria("indices");
+   if (SI("textura")) fallos += p_textura();
+
+   vkDestroyCommandPool(dev, pool, NULL);
+   vkDestroyDevice(dev, NULL);
+   vkDestroyInstance(inst, NULL);
+   printf("RESULTADO: %s\n", fallos ? "hay fallos" : "todo bien");
+   return fallos != 0;
+}

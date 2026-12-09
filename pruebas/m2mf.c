@@ -97,7 +97,8 @@ main(void)
    copia(&v, &b, TAM);
 
    struct tvk_submit_bo bos[] = { { &a, false }, { &v, true }, { &b, true } };
-   ret = tvk_channel_submit(&chan, &cmd, 0, n * 4, bos, 3);
+   struct tvk_push_entry push = { &cmd, 0, n * 4 };
+   ret = tvk_channel_submit(&chan, &push, 1, bos, 3);
    if (ret) { fprintf(stderr, "GEM_PUSHBUF: %s\n", strerror(-ret)); return 1; }
    printf("enviadas %u palabras; esperando...\n", n);
 
