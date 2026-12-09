@@ -150,7 +150,7 @@ prueba(const char *nombre, const uint32_t *spv, size_t spv_tam)
    return mal != 0;
 }
 
-/* Sin gdb en el Mac: la pila al caerse, para traducirla con addr2line en albedo */
+/* Sin gdb en el Mac: la pila al caerse, para traducirla con addr2line en el PC de desarrollo */
 static void
 al_caer_ctx(int sig, siginfo_t *si, void *ctx)
 {

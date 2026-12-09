@@ -547,7 +547,7 @@ p_textura(const char *nombre, int modo)
    return r;
 }
 
-/* Sin gdb en el Mac: la pila al caerse, para traducirla con addr2line en albedo */
+/* Sin gdb en el Mac: la pila al caerse, para traducirla con addr2line en el PC de desarrollo */
 static void
 al_caer_ctx(int sig, siginfo_t *si, void *ctx)
 {

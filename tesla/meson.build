@@ -1,5 +1,5 @@
 # Driver Vulkan «tesla» para GeForce Tesla (nv50), pensado para la GeForce 320M del Mac mini 2010.
-# Vive en el repo macmini (vulkan/tesla/) y compilar.sh lo copia a src/tesla/ del árbol de Mesa.
+# Vive en el repo tesla-vulkan (tesla/) y compilar.sh lo copia a src/tesla/ del árbol de Mesa.
 # SPDX-License-Identifier: MIT
 
 tvk_entrypoints = custom_target(

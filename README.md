@@ -1,0 +1,59 @@
+# tesla-vulkan
+
+Driver **Vulkan** experimental para las gráficas NVIDIA **Tesla** (GeForce 8 a GeForce 300), hecho y probado
+en la **GeForce 320M** (MCP89, chipset `0xaf`) de un Mac mini de 2010 con Linux y `nouveau`. Hoy esas
+gráficas solo tienen OpenGL (driver `nv50` de Mesa); NVK empieza en Kepler.
+
+Es un proyecto personal y está **escrito casi entero por una IA** (Claude) con supervisión humana. No forma
+parte de Mesa ni se va a proponer allí.
+
+![vkcube en la GeForce 320M](docs/vkcube.png)
+
+## Estado
+
+Vulkan 1.0 parcial. Funciona `vkcube` (Wayland), unos 90 fotogramas por segundo en la 320M.
+
+- **Probado**: memoria (VRAM, GART, mapeable por la BAR, un tipo por cada «kind» de mosaico), buffers, copias y
+  rellenos (M2MF), shaders de cálculo, imágenes 2D en mosaico, texturas y samplers (también separados e
+  inmutables), render passes, dibujado con y sin índices, profundidad, eliminación de caras, UBO, constantes de
+  empuje, presentación en Wayland (copia a buffer lineal + dma-buf).
+- **Escrito pero sin probar**: plantilla (stencil), mezcla, consultas de oclusión y de tiempo, presentación en X11,
+  importar memoria dma-buf.
+- **Falta**: `firstInstance`, imágenes de almacenamiento, texturas cúbicas y 3D, multimuestreo, distancias de
+  recorte, tamaño de punto, shaders de geometría, `DispatchIndirect`, caché de shaders, `robustBufferAccess`.
+  El envío a la gráfica es síncrono (se espera a que termine cada envío).
+
+## Cómo está hecho
+
+- Interfaz clásica de `nouveau` (`GEM_PUSHBUF`; el `VM_BIND` del kernel no admite Tesla), propia, sin
+  `libdrm_nouveau` (`tesla/tvk_drm.c`).
+- Runtime Vulkan común de Mesa (`src/vulkan/runtime`, WSI incluida).
+- Compilador de shaders: SPIR-V → NIR → **codegen nv50** del driver OpenGL de Mesa, usado sin modificar.
+- El estado 3D, las tablas de texturas (TIC/TSC), el reparto de varyings y el enlace VP→FP siguen al driver
+  `nv50` de gallium. `ESTUDIO.md` es el estudio de viabilidad inicial.
+
+## Compilar y probar
+
+Hace falta `podman`. `compilar.sh` descarga Mesa (commit fijado) en `fuentes/mesa`, le aplica `parches/`
+(la opción `-Dvulkan-drivers=tesla`), copia `tesla/` a `src/tesla/` y compila en un contenedor Debian 13:
+
+```sh
+./compilar.sh                 # → fuentes/salida/libvulkan_tesla.so
+MAC=usuario@equipo ./desplegar.sh      # copia a ~/vk/tesla/ del equipo con la Tesla (o MAC=… en local.env)
+MAC=usuario@equipo pruebas/compilar-pruebas.sh
+```
+
+En el equipo de pruebas (usuario en el grupo `render`):
+
+```sh
+VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vulkaninfo --summary
+VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vkcube --wsi wayland
+cd ~/vk && VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo   # y ./calculo, ./copia, ./memoria
+```
+
+Depuración: `TVK_DEBUG_SHADER=1` (código de los shaders), `TVK_DEBUG_PUSH=1` (órdenes enviadas),
+`TVK_DEBUG_VOLCAR=f.ppm` (guarda un fotograma presentado), `LD_PRELOAD=~/vk/pila.so` (pila al caerse).
+
+## Licencia
+
+MIT, como Mesa. Partes del código son adaptaciones del driver `nv50` de Mesa (también MIT).

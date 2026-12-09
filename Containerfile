@@ -1,4 +1,4 @@
-# Compilar Mesa (el driver Vulkan «tesla») para el Mac mini: Debian 13 como el Mac (misma glibc), x86-64 genérico.
+# Compilar Mesa (el driver Vulkan «tesla») en Debian 13, la misma glibc que el equipo de pruebas; x86-64 genérico.
 FROM docker.io/library/debian:13
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

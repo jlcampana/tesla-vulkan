@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Copia el driver «tesla» compilado al Mac mini (sin root): ~/vk/tesla/ con su manifiesto ICD.
+# Copia el driver «tesla» compilado al equipo de pruebas (sin root): ~/vk/tesla/ con su manifiesto ICD.
 # Para usarlo allí:  VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vulkaninfo
 set -euo pipefail
 cd "$(dirname "$0")"
-MAC=${MAC:-pandi@192.168.1.91}
+# El equipo con la gráfica: MAC=usuario@equipo, o en el fichero local.env (fuera de git)
+[ -f local.env ] && . ./local.env
+MAC=${MAC:?pon MAC=usuario@equipo (o créalo en local.env)}
 strip --strip-debug -o fuentes/salida/libvulkan_tesla.min.so fuentes/salida/libvulkan_tesla.so
 ssh "$MAC" 'mkdir -p ~/vk/tesla'
 scp -q fuentes/salida/libvulkan_tesla.min.so "$MAC":vk/tesla/libvulkan_tesla.so

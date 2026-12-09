@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Compila las pruebas del driver en el contenedor (Debian 13) y las copia al Mac mini (~/vk/).
+# Compila las pruebas del driver en el contenedor (Debian 13) y las copia al equipo de pruebas (~/vk/).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-MAC=${MAC:-pandi@192.168.1.91}
+# El equipo con la gráfica: MAC=usuario@equipo, o en el fichero local.env (fuera de git)
+[ -f local.env ] && . ./local.env
+MAC=${MAC:?pon MAC=usuario@equipo (o créalo en local.env)}
 INC="-I/v/tesla -I/v/fuentes/mesa/include -I/v/fuentes/mesa/src -I/v/fuentes/mesa/src/nouveau/drm -I/usr/include/libdrm"
-podman run --rm -v "$PWD:/v:Z" macmini-mesa bash -euc "
+podman run --rm -v "$PWD:/v:Z" tesla-mesa bash -euc "
   mkdir -p /v/fuentes/salida/spv
   for s in /v/pruebas/shaders/*.comp; do
     n=\$(basename \$s .comp)

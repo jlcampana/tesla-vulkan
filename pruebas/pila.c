@@ -1,5 +1,5 @@
 /* LD_PRELOAD=./pila.so programa: al caerse imprime la pila (biblioteca + desplazamiento) para
- * traducirla en albedo con addr2line. Sin gdb en el Mac. */
+ * traducirla con addr2line en el PC de desarrollo. Sin gdb en el Mac. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <signal.h>

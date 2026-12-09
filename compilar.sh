@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 # Compila el driver Vulkan «tesla» (GeForce 320M) dentro de Mesa, en un contenedor Debian 13.
-#   vulkan/tesla/          el driver (se copia a src/tesla/ del árbol de Mesa)
-#   vulkan/parches/*.patch los enganches en el meson de Mesa
-#   vulkan/fuentes/mesa    Mesa (fuera de git); se compila en vulkan/fuentes/obra
-# Resultado: vulkan/fuentes/salida/libvulkan_tesla.so
+#   tesla/          el driver (se copia a src/tesla/ del árbol de Mesa)
+#   parches/*.patch los enganches en el meson de Mesa
+#   fuentes/mesa    Mesa (fuera de git); se compila en fuentes/obra
+# Resultado: fuentes/salida/libvulkan_tesla.so
 set -euo pipefail
 cd "$(dirname "$0")"
 AQUI=$PWD
 MESA=$AQUI/fuentes/mesa
-IMAGEN=macmini-mesa
+IMAGEN=tesla-mesa
+
+# Mesa en la versión con la que se ha probado (el driver usa su runtime Vulkan y el compilador nv50)
+MESA_COMMIT=f4a7eabe72a5a70ae38f9f9ffd35259f562b7c7b
+if [ ! -d "$MESA/.git" ]; then
+  mkdir -p fuentes
+  git clone https://gitlab.freedesktop.org/mesa/mesa.git "$MESA"
+  git -C "$MESA" checkout -q "$MESA_COMMIT"
+fi
 
 podman build -q -t "$IMAGEN" . >/dev/null
 
