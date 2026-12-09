@@ -1,0 +1,39 @@
+diff --git a/meson.build b/meson.build
+index c8aa6f0..d6dec18 100644
+--- a/meson.build
++++ b/meson.build
+@@ -320,6 +320,7 @@ with_nouveau_vk = _vulkan_drivers.contains('nouveau')
+ with_asahi_vk = _vulkan_drivers.contains('asahi')
+ with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
+ with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
++with_tesla_vk = _vulkan_drivers.contains('tesla')
+ with_any_vk = _vulkan_drivers.length() != 0
+ 
+ with_llvm = with_llvm \
+diff --git a/meson.options b/meson.options
+index f3b9e88..abd3c9a 100644
+--- a/meson.options
++++ b/meson.options
+@@ -195,7 +195,7 @@ option(
+   choices : ['auto', 'amd', 'broadcom', 'freedreno', 'intel', 'intel_hasvk',
+              'panfrost', 'swrast', 'virtio', 'imagination',
+              'microsoft-experimental', 'nouveau', 'asahi', 'gfxstream',
+-             'kosmickrisp', 'all'],
++             'kosmickrisp', 'tesla', 'all'],
+   description : 'List of vulkan drivers to build. If this is set to auto ' +
+                 'all drivers applicable to the target OS/architecture ' +
+                 'will be built'
+diff --git a/src/meson.build b/src/meson.build
+index a011502..39a0a53 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -123,6 +123,9 @@ endif
+ if with_kosmickrisp_vk
+   subdir('kosmickrisp')
+ endif
++if with_tesla_vk
++  subdir('tesla')
++endif
+ if with_gallium
+   subdir('mesa')
+ endif

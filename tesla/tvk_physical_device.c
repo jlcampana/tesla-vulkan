@@ -1,0 +1,437 @@
+/*
+ * Dispositivo físico: detecta la gráfica Tesla y describe lo que puede hacer.
+ * Límites tomados del driver OpenGL nv50 de Mesa (nv50_screen.c) y de los mínimos de Vulkan 1.0.
+ * SPDX-License-Identifier: MIT
+ */
+#include "tvk_private.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+#include <xf86drm.h>
+
+#include "drm-uapi/nouveau_drm.h"
+#include "git_sha1.h"
+#include "util/os_misc.h"
+#include "util/u_debug.h"
+#include "vk_drm_syncobj.h"
+#include "vk_util.h"
+#include "vulkan/wsi/wsi_common.h"
+
+/* Chipsets con la clase 3D NVA3_3D (la más moderna de Tesla): GT215, GT216, GT218 y MCP89 */
+static bool
+tvk_chipset_supported(uint32_t chipset)
+{
+   switch (chipset) {
+   case 0xa3: case 0xa5: case 0xa8: case 0xaf:
+      return true;
+   default:
+      return debug_get_bool_option("TVK_ANY_TESLA", false) &&
+             (chipset == 0x50 || (chipset >= 0x84 && chipset <= 0xaf));
+   }
+}
+
+static const char *
+tvk_chipset_name(uint32_t chipset)
+{
+   switch (chipset) {
+   case 0xa3: return "GT215";
+   case 0xa5: return "GT216";
+   case 0xa8: return "GT218";
+   case 0xaf: return "MCP89";
+   default:   return "Tesla";
+   }
+}
+
+static void
+tvk_get_device_extensions(struct vk_device_extension_table *ext)
+{
+   *ext = (struct vk_device_extension_table) {
+      .KHR_dedicated_allocation = true,
+      .KHR_get_memory_requirements2 = true,
+      .KHR_bind_memory2 = true,
+      .KHR_maintenance1 = true,
+   };
+}
+
+static void
+tvk_get_device_features(struct vk_features *f)
+{
+   /* De momento nada opcional: se irá encendiendo según funcione cada cosa */
+   *f = (struct vk_features) {
+      .robustBufferAccess = false,
+   };
+}
+
+static void
+tvk_get_device_properties(const struct tvk_instance *instance,
+                          const struct tvk_physical_device *pdev,
+                          struct vk_properties *p)
+{
+   const VkSampleCountFlags samples = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+   uint64_t page = 4096;
+   os_get_page_size(&page);
+
+   *p = (struct vk_properties) {
+      .apiVersion = VK_MAKE_API_VERSION(0, 1, 0, VK_HEADER_VERSION),
+      .driverVersion = vk_get_driver_version(),
+      .vendorID = TVK_VENDOR_ID,
+      .deviceID = pdev->pci_device,
+      /* MCP89/MCP79 son integradas (memoria compartida); GT21x son tarjetas */
+      .deviceType = pdev->chipset == 0xaf || pdev->chipset == 0xaa || pdev->chipset == 0xac ?
+                    VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU :
+                    VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+
+      .maxImageDimension1D = 8192,
+      .maxImageDimension2D = 8192,
+      .maxImageDimension3D = 2048,
+      .maxImageDimensionCube = 8192,
+      .maxImageArrayLayers = 512,
+      .maxTexelBufferElements = 128 * 1024 * 1024,
+      .maxUniformBufferRange = 65536,
+      .maxStorageBufferRange = 128 * 1024 * 1024,
+      .maxPushConstantsSize = 128,
+      .maxMemoryAllocationCount = 4096,
+      .maxSamplerAllocationCount = 4000,
+      .bufferImageGranularity = 0x10000,
+      .sparseAddressSpaceSize = 0,
+      .maxBoundDescriptorSets = 4,
+      .maxPerStageDescriptorSamplers = 16,
+      .maxPerStageDescriptorUniformBuffers = 12,
+      .maxPerStageDescriptorStorageBuffers = 4,
+      .maxPerStageDescriptorSampledImages = 16,
+      .maxPerStageDescriptorStorageImages = 4,
+      .maxPerStageDescriptorInputAttachments = 4,
+      .maxPerStageResources = 128,
+      .maxDescriptorSetSamplers = 96,
+      .maxDescriptorSetUniformBuffers = 72,
+      .maxDescriptorSetUniformBuffersDynamic = 8,
+      .maxDescriptorSetStorageBuffers = 24,
+      .maxDescriptorSetStorageBuffersDynamic = 4,
+      .maxDescriptorSetSampledImages = 96,
+      .maxDescriptorSetStorageImages = 24,
+      .maxDescriptorSetInputAttachments = 4,
+      .maxVertexInputAttributes = 16,
+      .maxVertexInputBindings = 16,
+      .maxVertexInputAttributeOffset = 2047,
+      .maxVertexInputBindingStride = 2048,
+      .maxVertexOutputComponents = 64,
+      .maxFragmentInputComponents = 64,
+      .maxFragmentOutputAttachments = 8,
+      .maxFragmentDualSrcAttachments = 1,
+      .maxFragmentCombinedOutputResources = 8 + 4 + 4,
+      .maxComputeSharedMemorySize = 16384,
+      .maxComputeWorkGroupCount = { 65535, 65535, 65535 },
+      .maxComputeWorkGroupInvocations = 512,
+      .maxComputeWorkGroupSize = { 512, 512, 64 },
+      .subPixelPrecisionBits = 8,
+      .subTexelPrecisionBits = 8,
+      .mipmapPrecisionBits = 8,
+      .maxDrawIndexedIndexValue = UINT32_MAX,
+      .maxDrawIndirectCount = 1,
+      .maxSamplerLodBias = 15,
+      .maxSamplerAnisotropy = 16,
+      .maxViewports = 1,
+      .maxViewportDimensions = { 8192, 8192 },
+      .viewportBoundsRange = { -16384, 16384 },
+      .viewportSubPixelBits = 8,
+      .minMemoryMapAlignment = page,
+      .minTexelBufferOffsetAlignment = 64,
+      .minUniformBufferOffsetAlignment = 256,
+      .minStorageBufferOffsetAlignment = 16,
+      .minTexelOffset = -8,
+      .maxTexelOffset = 7,
+      .minTexelGatherOffset = -8,
+      .maxTexelGatherOffset = 7,
+      .minInterpolationOffset = -0.5,
+      .maxInterpolationOffset = 0.4375,
+      .subPixelInterpolationOffsetBits = 4,
+      .maxFramebufferWidth = 8192,
+      .maxFramebufferHeight = 8192,
+      .maxFramebufferLayers = 512,
+      .framebufferColorSampleCounts = samples,
+      .framebufferDepthSampleCounts = samples,
+      .framebufferStencilSampleCounts = samples,
+      .framebufferNoAttachmentsSampleCounts = samples,
+      .maxColorAttachments = 8,
+      .sampledImageColorSampleCounts = samples,
+      .sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .sampledImageDepthSampleCounts = samples,
+      .sampledImageStencilSampleCounts = samples,
+      .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .maxSampleMaskWords = 1,
+      .timestampComputeAndGraphics = true,
+      .timestampPeriod = 1.0f,
+      .maxClipDistances = 8,
+      .maxCullDistances = 0,
+      .maxCombinedClipAndCullDistances = 8,
+      .discreteQueuePriorities = 2,
+      .pointSizeRange = { 1.0, 63.375 },
+      .lineWidthRange = { 1.0, 1.0 },
+      .pointSizeGranularity = 0.0625,
+      .lineWidthGranularity = 0.0,
+      .strictLines = false,
+      .standardSampleLocations = true,
+      .optimalBufferCopyOffsetAlignment = 1,
+      .optimalBufferCopyRowPitchAlignment = 1,
+      .nonCoherentAtomSize = 64,
+
+      /* Vulkan 1.1 */
+      .deviceNodeMask = 0,
+      .deviceLUIDValid = false,
+      .subgroupSize = 32,
+      .subgroupSupportedStages = 0,
+      .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT,
+      .subgroupQuadOperationsInAllStages = false,
+      .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES,
+      .maxMultiviewViewCount = 0,
+      .maxMultiviewInstanceIndex = 0,
+      .protectedNoFault = false,
+      .maxPerSetDescriptors = 1024,
+      .maxMemoryAllocationSize = 1u << 31,
+
+      /* Vulkan 1.2 */
+      .driverID = VK_DRIVER_ID_MESA_NVK, /* no hay un identificador propio registrado */
+      .conformanceVersion = (VkConformanceVersion) { 0, 0, 0, 0 },
+      .denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
+      .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
+      .maxTimelineSemaphoreValueDifference = UINT64_MAX,
+      .framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+   };
+
+   snprintf(p->deviceName, sizeof(p->deviceName), "NVIDIA %s (NV%02X, tesla)",
+            pdev->chipset == 0xaf ? "GeForce 320M (MCP89)" : tvk_chipset_name(pdev->chipset),
+            pdev->chipset);
+   snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE, "tesla");
+   snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 " · driver Vulkan para Tesla (nouveau, experimental)");
+
+   memcpy(p->pipelineCacheUUID, instance->driver_build_sha, VK_UUID_SIZE);
+   memcpy(p->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
+   memset(p->deviceUUID, 0, VK_UUID_SIZE);
+   memcpy(p->deviceUUID, &(uint16_t){ TVK_VENDOR_ID }, 2);
+   memcpy(p->deviceUUID + 2, &pdev->pci_device, 2);
+   p->deviceUUID[4] = pdev->chipset;
+}
+
+VkResult
+tvk_create_drm_physical_device(struct vk_instance *vk_instance,
+                               struct _drmDevice *drm_device,
+                               struct vk_physical_device **out)
+{
+   struct tvk_instance *instance = (struct tvk_instance *)vk_instance;
+   VkResult result;
+
+   if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)) ||
+       drm_device->bustype != DRM_BUS_PCI ||
+       drm_device->deviceinfo.pci->vendor_id != TVK_VENDOR_ID)
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
+   const char *path = drm_device->nodes[DRM_NODE_RENDER];
+   int fd = open(path, O_RDWR | O_CLOEXEC);
+   if (fd < 0)
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
+   drmVersionPtr version = drmGetVersion(fd);
+   bool is_nouveau = version && strcmp(version->name, "nouveau") == 0;
+   drmFreeVersion(version);
+
+   uint64_t chipset = 0;
+   if (!is_nouveau || tvk_drm_getparam(fd, NOUVEAU_GETPARAM_CHIPSET_ID, &chipset) ||
+       !tvk_chipset_supported(chipset)) {
+      close(fd);
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
+
+   struct tvk_physical_device *pdev =
+      vk_zalloc(&instance->vk.alloc, sizeof(*pdev), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+   if (!pdev) {
+      close(fd);
+      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   uint64_t v;
+   pdev->chipset = chipset;
+   pdev->pci_device = drm_device->deviceinfo.pci->device_id;
+   if (!tvk_drm_getparam(fd, NOUVEAU_GETPARAM_FB_SIZE, &v))
+      pdev->vram_size = v;
+   if (!tvk_drm_getparam(fd, NOUVEAU_GETPARAM_AGP_SIZE, &v))
+      pdev->gart_size = v;
+   if (!tvk_drm_getparam(fd, NOUVEAU_GETPARAM_VRAM_BAR_SIZE, &v))
+      pdev->bar_size = v;
+   snprintf(pdev->render_path, sizeof(pdev->render_path), "%s", path);
+
+   struct stat st;
+   if (stat(path, &st) == 0)
+      pdev->render_dev = st.st_rdev;
+
+   struct vk_physical_device_dispatch_table dispatch_table;
+   vk_physical_device_dispatch_table_from_entrypoints(&dispatch_table,
+                                                      &tvk_physical_device_entrypoints, true);
+   vk_physical_device_dispatch_table_from_entrypoints(&dispatch_table,
+                                                      &wsi_physical_device_entrypoints, false);
+
+   struct vk_device_extension_table extensions;
+   tvk_get_device_extensions(&extensions);
+   struct vk_features features;
+   tvk_get_device_features(&features);
+   struct vk_properties properties;
+   tvk_get_device_properties(instance, pdev, &properties);
+   properties.drmHasRender = true;
+   properties.drmRenderMajor = major(pdev->render_dev);
+   properties.drmRenderMinor = minor(pdev->render_dev);
+
+   result = vk_physical_device_init(&pdev->vk, &instance->vk, &extensions, &features,
+                                    &properties, &dispatch_table);
+   if (result != VK_SUCCESS) {
+      vk_free(&instance->vk.alloc, pdev);
+      close(fd);
+      return result;
+   }
+
+   /* Memoria. La 320M no tiene memoria propia: «VRAM» son los MB que el firmware reserva de la RAM
+    * (256 MB) y GART es el resto de la RAM. Las dos son igual de rápidas para la gráfica. */
+   uint64_t sys_heap = 0;
+   os_get_total_physical_memory(&sys_heap);
+   sys_heap = sys_heap / 4 * 3;   /* como los demás drivers: no prometer toda la RAM */
+
+   if (pdev->vram_size) {
+      uint32_t vram_heap = pdev->heap_count++;
+      pdev->heaps[vram_heap] = (VkMemoryHeap) {
+         .size = pdev->vram_size,
+         .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+      };
+      pdev->type_kind[pdev->type_count] = TVK_MEM_VRAM;
+      pdev->types[pdev->type_count++] = (VkMemoryType) {
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = vram_heap,
+      };
+      if (pdev->bar_size >= pdev->vram_size) {
+         pdev->type_kind[pdev->type_count] = TVK_MEM_VRAM_MAP;
+         pdev->types[pdev->type_count++] = (VkMemoryType) {
+            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            .heapIndex = vram_heap,
+         };
+      }
+   }
+   uint32_t sys = pdev->heap_count++;
+   pdev->heaps[sys] = (VkMemoryHeap) { .size = sys_heap, .flags = 0 };
+   pdev->type_kind[pdev->type_count] = TVK_MEM_GART;
+   pdev->types[pdev->type_count++] = (VkMemoryType) {
+      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+      .heapIndex = sys,
+   };
+
+   /* Sincronización con syncobj del DRM (nouveau los tiene desde Linux 6.6) */
+   pdev->syncobj_type = vk_drm_syncobj_get_type(fd);
+   uint32_t n = 0;
+   if (pdev->syncobj_type.features)
+      pdev->sync_types[n++] = &pdev->syncobj_type;
+   pdev->sync_types[n] = NULL;
+   pdev->vk.supported_sync_types = pdev->sync_types;
+
+   close(fd);
+   *out = &pdev->vk;
+   return VK_SUCCESS;
+}
+
+void
+tvk_physical_device_destroy(struct vk_physical_device *vk_pdev)
+{
+   struct tvk_physical_device *pdev = container_of(vk_pdev, struct tvk_physical_device, vk);
+   vk_physical_device_finish(&pdev->vk);
+   vk_free(&pdev->vk.instance->alloc, pdev);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
+                                       VkPhysicalDeviceMemoryProperties2 *pMemoryProperties)
+{
+   VK_FROM_HANDLE(tvk_physical_device, pdev, physicalDevice);
+   VkPhysicalDeviceMemoryProperties *p = &pMemoryProperties->memoryProperties;
+
+   p->memoryHeapCount = pdev->heap_count;
+   for (uint32_t i = 0; i < pdev->heap_count; i++)
+      p->memoryHeaps[i] = pdev->heaps[i];
+   p->memoryTypeCount = pdev->type_count;
+   for (uint32_t i = 0; i < pdev->type_count; i++)
+      p->memoryTypes[i] = pdev->types[i];
+
+   vk_foreach_struct(stype, ext, pMemoryProperties->pNext)
+      vk_debug_ignored_stype(stype);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
+                                            uint32_t *pQueueFamilyPropertyCount,
+                                            VkQueueFamilyProperties2 *pQueueFamilyProperties)
+{
+   VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out, pQueueFamilyProperties,
+                          pQueueFamilyPropertyCount);
+
+   vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
+      p->queueFamilyProperties = (VkQueueFamilyProperties) {
+         .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         .queueCount = 1,
+         .timestampValidBits = 64,
+         .minImageTransferGranularity = { 1, 1, 1 },
+      };
+      vk_foreach_struct(stype, ext, p->pNext)
+         vk_debug_ignored_stype(stype);
+   }
+}
+
+/* Formatos: de momento ninguno (llegarán con las imágenes, fase 4) */
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format,
+                                       VkFormatProperties2 *pFormatProperties)
+{
+   pFormatProperties->formatProperties = (VkFormatProperties) { 0 };
+   vk_foreach_struct(stype, ext, pFormatProperties->pNext) {
+      switch (stype) {
+      case VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3: {
+         VkFormatProperties3 *p3 = (void *)ext;
+         p3->linearTilingFeatures = 0;
+         p3->optimalTilingFeatures = 0;
+         p3->bufferFeatures = 0;
+         break;
+      }
+      default:
+         vk_debug_ignored_stype(stype);
+         break;
+      }
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
+                                            const VkPhysicalDeviceImageFormatInfo2 *pInfo,
+                                            VkImageFormatProperties2 *pProps)
+{
+   pProps->imageFormatProperties = (VkImageFormatProperties) { 0 };
+   return VK_ERROR_FORMAT_NOT_SUPPORTED;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice physicalDevice,
+                                                  const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
+                                                  uint32_t *pPropertyCount,
+                                                  VkSparseImageFormatProperties2 *pProperties)
+{
+   *pPropertyCount = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice,
+                                              const VkPhysicalDeviceExternalBufferInfo *pInfo,
+                                              VkExternalBufferProperties *pProps)
+{
+   pProps->externalMemoryProperties = (VkExternalMemoryProperties) { 0 };
+}
