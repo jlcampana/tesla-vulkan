@@ -83,6 +83,12 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   POINT_SIZE 1 al iniciar, POINT_SPRITE_ENABLE en listas de puntos y modo de polígono POINT, gl_PointCoord (entrada
   PCOORD, semántica 20) con POINT_COORD_REPLACE_MAP como nv50_sprite_coords_validate. Lo común de las pruebas nuevas
   está en `pruebas/comun.h`.
+  Distancias de recorte/eliminación (el runtime ya las junta; mapa tras la posición, CLIP_DISTANCE_ENABLE/MODE).
+  imageCubeArray (prueba cubo_array) y shaderImageGatherExtended: los desplazamientos de textura no inmediatos y
+  textureGatherOffsets se bajan con nir_lower_tex (el hardware solo tiene inmediatos). **textureGather con componente
+  ≠ 0 no funciona**: el emisor nv50 ignora `gatherComp` (el hardware devuelve la fuente X de la TIC); haría falta una
+  TIC por componente en cada vista. Visto una vez (no reproducido en 23 pasadas): `consultas` sin dibujar nada,
+  oclusión 0, justo después de desplegar.
   Falta: DrawIndirectCount, storage images,
   multimuestreo, distancias de recorte, caché de shaders.
 

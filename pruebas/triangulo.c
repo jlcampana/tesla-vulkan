@@ -30,6 +30,8 @@
 #include "tex3d_frag.spv.h"
 #include "arr_frag.spv.h"
 #include "tex1d_frag.spv.h"
+#include "cuboarr_frag.spv.h"
+#include "gather_frag.spv.h"
 
 #define MIRA(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
    fprintf(stderr, "FALLO %s = %d (línea %d)\n", #x, r_, __LINE__); exit(1); } } while (0)
@@ -841,13 +843,15 @@ p_tipos(const char *nombre, int modo)
 {
    /* ARGB (como se lee el destino BGRA) */
    const uint32_t pal[6] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff, 0xffffff00, 0xffff00ff };
-   static const VkImageType tipos[5] = { VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_1D,
-                                         VK_IMAGE_TYPE_2D };
-   static const VkImageViewType vistas[5] = { VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_3D,
+   /* modos: 0 cubo, 1 3D, 2 array, 3 1D, 4 BC1, 5 array de cubos, 6 textureGather */
+   static const VkImageType tipos[7] = { VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_1D,
+                                         VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D };
+   static const VkImageViewType vistas[7] = { VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_3D,
                                               VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_1D,
+                                              VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
                                               VK_IMAGE_VIEW_TYPE_2D };
    const VkFormat tf = modo == 4 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
-   const uint32_t capas = modo == 0 ? 6 : modo == 2 ? 4 : 1;
+   const uint32_t capas = modo == 0 ? 6 : modo == 5 ? 12 : modo == 2 ? 4 : 1;
    const VkExtent3D ext = modo == 3 ? (VkExtent3D){ 4, 1, 1 } : modo == 4 ? (VkExtent3D){ 8, 8, 1 } :
                           (VkExtent3D){ 4, 4, modo == 1 ? 4 : 1 };
 
@@ -855,13 +859,16 @@ p_tipos(const char *nombre, int modo)
                          VK_IMAGE_ASPECT_COLOR_BIT);
    struct buf out = buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
    struct buf ub = buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-   struct buf up = buffer(6 * 64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   struct buf up = buffer(12 * 64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
 
    /* RGBA en memoria: R y B cambiados respecto a ARGB */
    uint32_t *tp = up.p;
-   for (uint32_t k = 0; k < 6 * 16; k++) {
-      uint32_t v = pal[modo == 3 ? k % 6 : (k / 16) % 6];
+   for (uint32_t k = 0; k < 12 * 16; k++) {
+      /* en el array de cubos el segundo cubo va con la paleta desplazada una cara */
+      uint32_t l = k / 16, v = pal[modo == 3 ? k % 6 : modo == 5 ? (l + l / 6) % 6 : l % 6];
       tp[k] = (v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16);
+      if (modo == 6)   /* rojo = 16 × índice del texel (verde = rojo + 1) */
+         tp[k] = 0xff000000 | ((16 * (k % 16) + 1) << 8) | (16 * (k % 16));
    }
    if (modo == 4) {
       /* bloques BC1: color0 (565), color1 = 0, índices 0 → todo color0. Rojo, verde / azul, blanco */
@@ -880,7 +887,7 @@ p_tipos(const char *nombre, int modo)
 
    struct img t;
    MIRA(vkCreateImage(dev, &(VkImageCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .flags = modo == 0 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
+        .flags = modo == 0 || modo == 5 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
         .imageType = tipos[modo], .format = tf, .extent = ext, .mipLevels = 1,
         .arrayLayers = capas, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT }, NULL, &t.i));
@@ -932,9 +939,10 @@ p_tipos(const char *nombre, int modo)
         .pImageInfo = &(VkDescriptorImageInfo){ smp, t.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } },
    }, 0, NULL);
 
-   static const uint32_t *fs[5] = { cubo_frag, tex3d_frag, arr_frag, tex1d_frag, tex_frag };
-   static const size_t fs_tam[5] = { sizeof(cubo_frag), sizeof(tex3d_frag), sizeof(arr_frag), sizeof(tex1d_frag),
-                                     sizeof(tex_frag) };
+   static const uint32_t *fs[7] = { cubo_frag, tex3d_frag, arr_frag, tex1d_frag, tex_frag, cuboarr_frag,
+                                    gather_frag };
+   static const size_t fs_tam[7] = { sizeof(cubo_frag), sizeof(tex3d_frag), sizeof(arr_frag), sizeof(tex1d_frag),
+                                     sizeof(tex_frag), sizeof(cuboarr_frag), sizeof(gather_frag) };
    VkRenderPass rp = render_pass(false);
    struct pipe_cfg cfg = { tex_vert, fs[modo], sizeof(tex_vert), fs_tam[modo], false, false, false, 0, pl, rp };
    VkPipeline p = tuberia(&cfg);
@@ -955,8 +963,19 @@ p_tipos(const char *nombre, int modo)
    terminar(cb);
 
    /* cubo: +X cara 0, -Y cara 3, +Z cara 4, -Z cara 5; el resto: 0, 1, 2, 3 */
-   const uint32_t e[4] = { pal[0], modo == 0 ? pal[3] : pal[1], modo == 0 ? pal[4] : pal[2],
-                           modo == 0 ? pal[5] : pal[3] };
+   uint32_t e[4] = { pal[0], modo == 0 ? pal[3] : pal[1], modo == 0 ? pal[4] : pal[2],
+                     modo == 0 ? pal[5] : pal[3] };
+   if (modo == 5) {   /* (cubo 0, +X), (cubo 1, +X) / (cubo 0, -Y), (cubo 1, -Z) */
+      e[0] = pal[0];
+      e[1] = pal[1];
+      e[2] = pal[3];
+      e[3] = pal[0];
+   } else if (modo == 6) {   /* (i0,j1), (i1,j1), (i1,j0), (i0,j0) → R, G, B, A, leído como ARGB */
+      e[0] = 0x5090a060;
+      e[1] = 0x00405010;
+      e[2] = 0x60a0b070;
+      e[3] = 0x40809050;
+   }
    const struct pixel ps[] = { { 16, 16, e[0], 0 }, { 48, 16, e[1], 0 }, { 16, 48, e[2], 0 }, { 48, 48, e[3], 0 } };
    int r = comprobar(nombre, out.p, ps, 4);
 
@@ -1020,7 +1039,9 @@ main(int argc, char **argv)
    float prio = 1;
    MIRA(vkCreateDevice(pd, &(VkDeviceCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
-           .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio } },
+           .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio },
+        .pEnabledFeatures = &(VkPhysicalDeviceFeatures){ .imageCubeArray = true,
+                                                         .shaderImageGatherExtended = true } },
         NULL, &dev));
    vkGetDeviceQueue(dev, 0, 0, &q);
    MIRA(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO },
@@ -1054,6 +1075,8 @@ main(int argc, char **argv)
    if (SI("array")) fallos += p_tipos("array", 2);
    if (SI("tex1d")) fallos += p_tipos("tex1d", 3);
    if (SI("bc1")) fallos += p_tipos("bc1", 4);
+   if (SI("cubo_array")) fallos += p_tipos("cubo_array", 5);
+   if (SI("gather")) fallos += p_tipos("gather", 6);
    if (SI("cara_cw")) fallos += p_geometria("cara_cw");
    if (SI("cara_ccw")) fallos += p_geometria("cara_ccw");
 

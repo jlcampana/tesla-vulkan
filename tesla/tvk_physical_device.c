@@ -90,6 +90,8 @@ tvk_get_device_features(struct vk_features *f)
       .largePoints = true,                /* estado: puntos */
       .shaderClipDistance = true,         /* estado: recorte */
       .shaderCullDistance = true,         /* estado: eliminacion */
+      .imageCubeArray = true,             /* triangulo: cubo_array */
+      .shaderImageGatherExtended = true,  /* triangulo: gather (desplazamiento calculado) */
       .occlusionQueryPrecise = true,      /* triangulo: consultas (cuenta exacta) */
    };
 }

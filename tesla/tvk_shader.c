@@ -311,6 +311,17 @@ tvk_shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *ali
    glsl_get_natural_size_align_bytes(type, size, align);
 }
 
+/* El hardware solo tiene desplazamientos de textura inmediatos: los calculados van a la coordenada */
+static bool
+tvk_offset_no_inmediato(const nir_instr *instr, const void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   int i = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   return i >= 0 && !nir_src_is_const(tex->src[i].src);
+}
+
 static void
 tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map)
 {
@@ -340,6 +351,17 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map)
             nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
+   /* textureGatherOffsets → cuatro gathers; desplazamientos calculados → coordenadas */
+   const nir_lower_tex_options tex_opts = {
+      .lower_tg4_offsets = true,
+      .lower_offset_filter = tvk_offset_no_inmediato,
+   };
+   if (nir->info.stage != MESA_SHADER_COMPUTE || nir->info.num_textures) {
+      bool progress = false;
+      NIR_PASS(progress, nir, nir_lower_tex, &tex_opts);
+      if (progress)
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+   }
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_remove_dead_variables,
             nir_var_shader_temp | nir_var_function_temp | nir_var_mem_shared |
