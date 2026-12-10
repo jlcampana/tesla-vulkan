@@ -15,6 +15,7 @@
  *   condicional   VK_EXT_conditional_rendering: draws y ClearAttachments con valores 7, 0, 0 invertido y
  *                 0x80000000; consulta de oclusión dentro de una condición falsa; el borrado del loadOp y
  *                 ClearColorImage no se condicionan
+ *   logica        extendedDynamicState2LogicOp: COPY, XOR dos veces, INVERT y NO_OP, un cuadrante cada uno
  * SPDX-License-Identifier: MIT
  */
 #define L 32
@@ -79,6 +80,8 @@ igual(const char *que, uint64_t v, uint64_t quiero)
 static VkPipelineLayout pl;
 
 /* geo.vert (posición xyz, color en w) + geo.frag; renderPass nulo = dynamic rendering */
+static bool logica;   /* tuberia(): con logic op (de estado dinámico) */
+
 static VkPipeline
 tuberia(VkRenderPass rp, bool dinamica)
 {
@@ -87,7 +90,7 @@ tuberia(VkRenderPass rp, bool dinamica)
       VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, VK_DYNAMIC_STATE_CULL_MODE,
       VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
       VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
-      VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+      VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_LOGIC_OP_EXT,
    };
    VkPipeline p;
    MIRA(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
@@ -123,10 +126,11 @@ tuberia(VkRenderPass rp, bool dinamica)
            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
+           .logicOpEnable = logica, .logicOp = VK_LOGIC_OP_CLEAR,
            .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xf } },
         .pDynamicState = dinamica ? &(VkPipelineDynamicStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-           .dynamicStateCount = sizeof(dyn) / sizeof(dyn[0]), .pDynamicStates = dyn } : NULL,
+           .dynamicStateCount = sizeof(dyn) / sizeof(dyn[0]) - !logica, .pDynamicStates = dyn } : NULL,
         .layout = pl, .renderPass = rp }, NULL, &p));
    vkDestroyShaderModule(dev, v, NULL);
    vkDestroyShaderModule(dev, f, NULL);
@@ -147,6 +151,7 @@ static PFN_vkCmdBindVertexBuffers2EXT bind_vb2;
 static PFN_vkResetQueryPoolEXT reset_query;
 static PFN_vkCmdBeginConditionalRenderingEXT begin_cond;
 static PFN_vkCmdEndConditionalRenderingEXT end_cond;
+static PFN_vkCmdSetLogicOpEXT set_logic;
 
 /* empieza dynamic rendering sobre la imagen (borrada a negro) */
 static void
@@ -241,6 +246,49 @@ p_dinamico(void)
    vkDestroyPipeline(dev, p, NULL);
    imagen_fin(&im);
    return resultado("dinamico");
+}
+
+static int
+p_logica(void)
+{
+   struct img im = imagen(RGBA8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   logica = true;
+   VkPipeline p = tuberia(VK_NULL_HANDLE, true);
+   logica = false;
+   struct buf vb = buffer(3 * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   const float v[3][4] = { { -1, -1, 0, 0.2f }, { 3, -1, 0, 0.2f }, { -1, 3, 0, 0.2f } };
+   memcpy(vb.p, v, sizeof(v));
+   VkCommandBuffer cb = empezar();
+   empezar_dinamico(cb, &im);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   bind_vb2(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 }, NULL, (VkDeviceSize[]){ 16 });
+   set_topology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   set_restart(cb, VK_FALSE);
+   set_depth_test(cb, VK_FALSE);
+   set_discard(cb, VK_FALSE);
+   set_front(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+   set_cull(cb, VK_CULL_MODE_NONE);
+   const VkLogicOp ops[4][2] = { { VK_LOGIC_OP_COPY, VK_LOGIC_OP_NO_OP }, { VK_LOGIC_OP_XOR, VK_LOGIC_OP_XOR },
+                                 { VK_LOGIC_OP_INVERT, VK_LOGIC_OP_NO_OP }, { VK_LOGIC_OP_NO_OP, VK_LOGIC_OP_NO_OP } };
+   for (int q = 0; q < 4; q++) {
+      cuadrante(cb, q);
+      for (int k = 0; k < 2; k++) {
+         set_logic(cb, ops[q][k]);
+         vkCmdDraw(cb, 3, 1, 0, 0);
+      }
+   }
+   struct buf b = acabar_dinamico(cb, &im);
+   terminar(cb);
+   const uint32_t quiero[4] = { rgba(0.2f, 0.4f, 0.6f, 1), 0, 0xffffffff, 0 };
+   for (int q = 0; q < 4; q++)
+      for (int y = 2; y < L / 2; y += 5)
+         for (int x = 2; x < L / 2; x += 5)
+            mirar(&b, (q & 1) * L / 2 + x, (q >> 1) * L / 2 + y, quiero[q]);
+   buffer_fin(&b);
+   buffer_fin(&vb);
+   vkDestroyPipeline(dev, p, NULL);
+   imagen_fin(&im);
+   return resultado("logica");
 }
 
 static int
@@ -576,6 +624,7 @@ divisor(uint32_t div, const uint32_t quiero[4])
            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
+           .logicOpEnable = logica, .logicOp = VK_LOGIC_OP_CLEAR,
            .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xf } },
         .layout = pl }, NULL, &p));
    vkDestroyShaderModule(dev, v, NULL);
@@ -806,7 +855,7 @@ main(int argc, char **argv)
       .extendedDynamicState = VK_TRUE };
    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT f_eds2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT, .pNext = &f_eds,
-      .extendedDynamicState2 = VK_TRUE };
+      .extendedDynamicState2 = VK_TRUE, .extendedDynamicState2LogicOp = VK_TRUE };
    VkPhysicalDeviceHostQueryResetFeatures f_hqr = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, .pNext = &f_eds2,
       .hostQueryReset = VK_TRUE };
@@ -817,7 +866,7 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT, .pNext = &f_div,
       .conditionalRendering = VK_TRUE };
    pnext_dispositivo = &f_cr;
-   iniciar(&(VkPhysicalDeviceFeatures){ 0 });
+   iniciar(&(VkPhysicalDeviceFeatures){ .logicOp = VK_TRUE });
 #define CARGA(v, n) v = (__typeof__(v))vkGetDeviceProcAddr(dev, n); if (!v) { fprintf(stderr, "sin %s\n", n); return 1; }
    CARGA(begin_rendering, "vkCmdBeginRenderingKHR");
    CARGA(end_rendering, "vkCmdEndRenderingKHR");
@@ -833,11 +882,13 @@ main(int argc, char **argv)
    CARGA(reset_query, "vkResetQueryPoolEXT");
    CARGA(begin_cond, "vkCmdBeginConditionalRenderingEXT");
    CARGA(end_cond, "vkCmdEndConditionalRenderingEXT");
+   CARGA(set_logic, "vkCmdSetLogicOpEXT");
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl));
 #define SI(n) (argc < 2 || pedida(argc, argv, n))
    int fallos = 0;
    if (SI("dinamico")) fallos += p_dinamico();
+   if (SI("logica")) fallos += p_logica();
    if (SI("u8")) fallos += p_u8();
    if (SI("sin_imagenes")) fallos += p_sin_imagenes();
    if (SI("timeline")) fallos += p_timeline();

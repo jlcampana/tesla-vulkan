@@ -159,6 +159,7 @@ tvk_get_device_features(struct vk_features *f)
       .imagelessFramebuffer = true,       /* sin_imagenes */
       .extendedDynamicState = true,       /* dinamico */
       .extendedDynamicState2 = true,      /* dinamico: descarte, reinicio */
+      .extendedDynamicState2LogicOp = true,   /* extensiones: logica (el logic op se emite en cada draw) */
       .timelineSemaphore = true,          /* timeline */
       .samplerMirrorClampToEdge = true,   /* estado: espejo */
       .hostQueryReset = true,             /* reset */
