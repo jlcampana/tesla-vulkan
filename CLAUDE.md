@@ -438,3 +438,7 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - EXTENDED_USAGE en GetPhysicalDeviceImageFormatProperties: funciones = unión de los formatos compatibles (misma
   clase de tamaño; comprimidos solo con su par sRGB/lineal; profundidad no). extended_usage_bit_compatibility:
   1658 Pass, 0 Fail.
+- Limitación: vistas sRGB con swizzle que mueve el alfa a RGB o RGB al alfa (image_view ...srgb.component_swizzle
+  a_r_g_b/b_a_r_g/g_b_a_r: 63 fallos). nv50 hace la conversión sRGB en los canales RGB de salida, tras el swizzle.
+- Dynamic rendering suspendido/reanudado: con RESUMING no se aplican los loadOp y con SUSPENDING no se resuelve al
+  acabar. dynamic_rendering basic: 15/15; random + basic de primario y secundarios: 415/415.

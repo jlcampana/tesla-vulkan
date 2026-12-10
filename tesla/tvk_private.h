@@ -670,6 +670,7 @@ struct tvk_cmd_buffer {
          uint32_t layers;
          uint32_t view_mask;   /* multiview: capas = vistas */
          uint32_t width, height;
+         bool suspende;        /* VK_RENDERING_SUSPENDING_BIT: sin resolve al acabar */
       } rp;
       struct {
          bool active;

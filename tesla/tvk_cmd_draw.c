@@ -241,6 +241,11 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
 
    tvk_emit_framebuffer(cmd);
 
+   /* al reanudar un render pass suspendido no se aplican los loadOp (ni al suspender los resolve) */
+   cmd->gfx.rp.suspende = pInfo->flags & VK_RENDERING_SUSPENDING_BIT;
+   if (pInfo->flags & VK_RENDERING_RESUMING_BIT)
+      return;
+
    /* borrados de loadOp = CLEAR (en multiview, las capas de las vistas); el renderizado condicional no les
     * afecta */
    tvk_cond_pausa(cmd, true);
@@ -283,6 +288,8 @@ tvk_CmdEndRendering(VkCommandBuffer commandBuffer)
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    cmd->gfx.rp.active = false;
    tvk_cmd_serialize(cmd);
+   if (cmd->gfx.rp.suspende)
+      return;
 
    /* resolución de los adjuntos con muestras (área de render, todas las capas) */
    bool hubo = false;
