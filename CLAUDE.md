@@ -78,6 +78,11 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   Tabla de formatos ampliada con nv50_formats.c (enteros sin filtro lineal, mezcla ni blit: `TVK_FMT_INT`; swizzle
   ONE → ONE_INT en enteros). `pruebas/formatos.c` (lee/escribe/borra/vertices, un formato por línea). A2B10G10R10_SNORM
   como textura sale UNORM en el hardware: solo vértice.
+  Features de estado encendidas con `pruebas/estado.c` (independentBlend, fillModeNonSolid, depthClamp, depthBiasClamp,
+  wideLines, logicOp, depthBounds, samplerAnisotropy, largePoints; occlusionQueryPrecise por `consultas`). Puntos:
+  POINT_SIZE 1 al iniciar, POINT_SPRITE_ENABLE en listas de puntos y modo de polígono POINT, gl_PointCoord (entrada
+  PCOORD, semántica 20) con POINT_COORD_REPLACE_MAP como nv50_sprite_coords_validate. Lo común de las pruebas nuevas
+  está en `pruebas/comun.h`.
   Falta: DrawIndirectCount, storage images,
-  multimuestreo, distancias de recorte, tamaño de punto, caché de shaders.
+  multimuestreo, distancias de recorte, caché de shaders.
 

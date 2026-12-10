@@ -454,7 +454,14 @@ tvk_emit_zsa(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphics_state 
    tvk_cmd_1(cmd, S3D, NV50_3D_DEPTH_TEST_ENABLE, has_z && ds->depth.test_enable);
    if (has_z && ds->depth.test_enable)
       tvk_cmd_1(cmd, S3D, NV50_3D_DEPTH_TEST_FUNC, tvk_compare_op(ds->depth.compare_op));
-   tvk_cmd_1(cmd, S3D, NV50_3D_DEPTH_BOUNDS_EN, 0);
+   if (has_z && ds->depth.bounds_test.enable) {
+      tvk_cmd_1(cmd, S3D, NV50_3D_DEPTH_BOUNDS_EN, 1);
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_DEPTH_BOUNDS(0), 2);
+      p[0] = fui(ds->depth.bounds_test.min);
+      p[1] = fui(ds->depth.bounds_test.max);
+   } else {
+      tvk_cmd_1(cmd, S3D, NV50_3D_DEPTH_BOUNDS_EN, 0);
+   }
 
    if (has_s && ds->stencil.test_enable) {
       const struct vk_stencil_test_face_state *f = &ds->stencil.front, *b = &ds->stencil.back;
@@ -520,7 +527,14 @@ tvk_emit_blend(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphics_stat
       }
       p[i] = m;
    }
-   tvk_cmd_1(cmd, S3D, NV50_3D_LOGIC_OP_ENABLE, 0);
+   if (cb->logic_op_enable) {
+      /* el orden de VkLogicOp es el de GL (0x1500 + n) */
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_LOGIC_OP_ENABLE, 2);
+      p[0] = 1;
+      p[1] = NV50_3D_LOGIC_OP_CLEAR + cb->logic_op;
+   } else {
+      tvk_cmd_1(cmd, S3D, NV50_3D_LOGIC_OP_ENABLE, 0);
+   }
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_BLEND_COLOR(0), 4);
    for (uint32_t i = 0; i < 4; i++)
       p[i] = fui(cb->blend_constants[i]);
@@ -611,7 +625,7 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
 {
    struct tvk_varying dummy = { 0 };
    uint32_t interp = fp->interp, colors = fp->colors, psiz = 0, primid = 0;
-   uint32_t lin[4] = { 0 };
+   uint32_t lin[4] = { 0 }, pntc[8] = { 0 };
    uint8_t map[64];
    int m, n, i;
 
@@ -629,6 +643,15 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
             break;
       if (fp->in[i].sn == 9 /* TGSI_SEMANTIC_PRIMID */)
          primid = m;
+      if (fp->in[i].sn == 20 /* TGSI_SEMANTIC_PCOORD */ && points) {
+         /* gl_PointCoord: el hardware sustituye esas componentes por la coordenada del sprite */
+         int mm = m;
+         for (int c = 0; c < 4; ++c)
+            if (fp->in[i].mask & (1 << c)) {
+               pntc[mm / 8] |= (c + 1) << ((mm % 8) * 4);
+               ++mm;
+            }
+      }
       m = tvk_vec4_map(map, m, lin, &fp->in[i], n < vp->out_nr ? &vp->out[n] : &dummy);
    }
    if (points && vp->psiz < 0x40) {
@@ -655,6 +678,9 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_NOPERSPECTIVE_BITMAP(0), 4);
    memcpy(p, lin, 16);
    tvk_cmd_1(cmd, S3D, NV50_3D_GP_ENABLE, 0);
+   tvk_cmd_1(cmd, S3D, NV50_3D_POINT_SPRITE_ENABLE, points);
+   p = tvk_cmd_mthd(cmd, S3D, NV50_3D_POINT_COORD_REPLACE_MAP(0), 8);
+   memcpy(p, pntc, 32);
 }
 
 static void
@@ -757,7 +783,8 @@ tvk_flush_gfx(struct tvk_cmd_buffer *cmd)
       fprintf(stderr, "tesla: draw sin shader de vértices o de fragmentos (no admitido)\n");
       return false;
    }
-   const bool points = dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   const bool points = dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+                       dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT;
 
    tvk_emit_programs(cmd, points);
    tvk_emit_resources(cmd, cmd->gfx.vs, 0);

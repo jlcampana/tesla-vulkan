@@ -511,6 +511,10 @@ tvk_device_init_engines(struct tvk_device *dev)
    }
    OUT1(TVK_SUBC_3D, NV50_3D_RASTERIZE_ENABLE, 1);
    OUT1(TVK_SUBC_3D, NV50_3D_POINT_RASTER_RULES, NV50_3D_POINT_RASTER_RULES_OGL);
+   /* puntos: tamaño 1 si el shader no escribe gl_PointSize; gl_PointCoord con el origen arriba */
+   OUT1(TVK_SUBC_3D, NV50_3D_POINT_SIZE, fui(1.0f));
+   OUT1(TVK_SUBC_3D, NV50_3D_POINT_SPRITE_CTRL, NV50_3D_POINT_SPRITE_CTRL_COORD_ORIGIN_UPPER_LEFT);
+   OUT1(TVK_SUBC_3D, NV50_3D_POINT_SMOOTH_ENABLE, 0);
    OUT1(TVK_SUBC_3D, NV50_3D_FRAG_COLOR_CLAMP_EN, 0);   /* Vulkan no limita el color */
    OUT1(TVK_SUBC_3D, NV50_3D_EDGEFLAG, 1);
    OUT1(TVK_SUBC_3D, NV50_3D_VB_ELEMENT_BASE, 0);

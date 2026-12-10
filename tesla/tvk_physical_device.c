@@ -79,6 +79,16 @@ tvk_get_device_features(struct vk_features *f)
       .fullDrawIndexUint32 = true,
       .multiDrawIndirect = true,          /* indirecto, inst_indices */
       .drawIndirectFirstInstance = true,  /* indirecto */
+      .independentBlend = true,           /* estado: blend_indep */
+      .fillModeNonSolid = true,           /* estado: lineas_poligono, puntos_poligono */
+      .depthClamp = true,                 /* estado: depth_clamp */
+      .depthBiasClamp = true,             /* estado: bias_clamp */
+      .wideLines = true,                  /* estado: lineas_anchas */
+      .logicOp = true,                    /* estado: logic_op */
+      .depthBounds = true,                /* estado: depth_bounds */
+      .samplerAnisotropy = true,          /* estado: anisotropia */
+      .largePoints = true,                /* estado: puntos */
+      .occlusionQueryPrecise = true,      /* triangulo: consultas (cuenta exacta) */
    };
 }
 
@@ -186,9 +196,9 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .maxCombinedClipAndCullDistances = 8,
       .discreteQueuePriorities = 2,
       .pointSizeRange = { 1.0, 63.375 },
-      .lineWidthRange = { 1.0, 1.0 },
+      .lineWidthRange = { 1.0, 10.0 },
       .pointSizeGranularity = 0.0625,
-      .lineWidthGranularity = 0.0,
+      .lineWidthGranularity = 0.125,
       .strictLines = false,
       .standardSampleLocations = true,
       .optimalBufferCopyOffsetAlignment = 1,

@@ -22,9 +22,11 @@ Vulkan 1.0 parcial. Funciona `vkcube` (Wayland), unos 90 fotogramas por segundo 
   `DispatchIndirect`, presentación en Wayland (copia a buffer lineal + dma-buf). Formatos: color de 8, 16 y 32 bits
   por componente (UNORM, SNORM, UINT, SINT, SFLOAT, sRGB), empaquetados 10:10:10:2, 11:11:10, 9:9:9:5, 5:6:5,
   1:5:5:5 y 4:4:4:4, y vértices también SCALED y de 3 componentes (`pruebas/formatos.c` los comprueba uno a uno).
+  Estado: blend independiente, polígonos en líneas o puntos, depth clamp, depth bias (con límite), líneas anchas,
+  logic op, depth bounds, anisotropía, puntos con `gl_PointSize` y `gl_PointCoord` (`pruebas/estado.c`).
 - **Escrito pero sin probar**: presentación en X11, importar memoria dma-buf, `ClearDepthStencilImage`.
 - **Falta**: imágenes de almacenamiento, multimuestreo, distancias de
-  recorte, tamaño de punto, shaders de geometría, caché de shaders, `robustBufferAccess`.
+  recorte, shaders de geometría, caché de shaders, `robustBufferAccess`.
   El envío a la gráfica es síncrono (se espera a que termine cada envío).
 
 ## Cómo está hecho
@@ -52,7 +54,7 @@ En el equipo de pruebas (usuario en el grupo `render`):
 ```sh
 VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vulkaninfo --summary
 VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vkcube --wsi wayland
-cd ~/vk && VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo   # y ./formatos, ./calculo, ./copia, ./memoria
+cd ~/vk && VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo   # y ./formatos, ./estado, ./calculo, ./copia, ./memoria
 ```
 
 Depuración: `TVK_DEBUG_SHADER=1` (código de los shaders), `TVK_DEBUG_PUSH=1` (órdenes enviadas),
