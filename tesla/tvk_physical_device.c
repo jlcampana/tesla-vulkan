@@ -124,6 +124,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_tooling_info = true,
       .EXT_texel_buffer_alignment = true,
       .EXT_subgroup_size_control = true,
+      .EXT_robustness2 = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -234,6 +235,8 @@ tvk_get_device_features(struct vk_features *f)
       .texelBufferAlignment = true,
       .subgroupSizeControl = true,        /* un subgrupo = una invocación: el único tamaño es 1 */
       .computeFullSubgroups = true,
+      .robustBufferAccess2 = true,        /* SSBO: límite exacto en el shader; UBO: c[] cortado a 256 */
+      .nullDescriptor = true,
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */
@@ -424,6 +427,8 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .storageTexelBufferOffsetSingleTexelAlignment = false,
       .uniformTexelBufferOffsetAlignmentBytes = 256,
       .uniformTexelBufferOffsetSingleTexelAlignment = false,
+      .robustStorageBufferAccessSizeAlignment = 4,
+      .robustUniformBufferAccessSizeAlignment = 256,
    };
 
    snprintf(p->deviceName, sizeof(p->deviceName), "NVIDIA %s (NV%02X, tesla)",

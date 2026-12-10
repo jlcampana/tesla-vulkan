@@ -1,0 +1,45 @@
+#version 450
+// robustness2: límites exactos (robustBufferAccess2) y descriptores nulos (nullDescriptor)
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer A { uint a[]; };          // rango de 20 bytes
+layout(set = 0, binding = 1) buffer O { uint o[]; };
+layout(set = 0, binding = 2) uniform U { uvec4 u[64]; };      // rango de 20 bytes
+layout(set = 0, binding = 3) buffer N { uint n[]; };          // nulo
+layout(set = 0, binding = 4) uniform NU { uvec4 nu[4]; };     // nulo
+layout(set = 0, binding = 5, r32ui) uniform uimage2D ni;      // nulo
+layout(set = 0, binding = 6) uniform sampler2D nt;            // nulo
+layout(set = 0, binding = 7) uniform usamplerBuffer ntb;      // nulo
+layout(push_constant) uniform P { uint cero; };               // 0, para que no se pliegue nada
+void main()
+{
+   for (uint i = 0u; i < 8u; i++)
+      o[i] = a[i + cero];
+   o[8] = uint(a.length());
+   o[9] = u[0u + cero].x;
+   o[10] = u[1u + cero].x;
+   o[11] = u[20u + cero].x;
+   o[12] = u[40u + cero].y;
+   o[13] = n[3u + cero];
+   o[14] = uint(n.length());
+   o[15] = nu[1u + cero].z;
+   o[16] = imageLoad(ni, ivec2(1, 1)).x;
+   ivec2 s = imageSize(ni);
+   o[17] = uint(s.x);
+   o[18] = uint(s.y);
+   vec4 t = texelFetch(nt, ivec2(0, 0), 0);
+   o[19] = floatBitsToUint(t.x);
+   o[20] = floatBitsToUint(t.y);
+   o[21] = floatBitsToUint(t.z);
+   o[22] = floatBitsToUint(t.w);
+   o[23] = uint(textureSize(nt, 0).x);
+   uvec4 b = texelFetch(ntb, 2);
+   o[24] = b.x;
+   o[25] = b.w;
+   o[26] = uint(textureSize(ntb));
+   memoryBarrierBuffer();
+   for (uint i = 5u; i < 16u; i++)
+      a[i + cero] = 0xaaaa0000u + i;
+   n[1u + cero] = 0xbbbbu;
+   imageStore(ni, ivec2(0, 0), uvec4(0xccccu));
+   o[27] = 0x600du;
+}

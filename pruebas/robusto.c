@@ -5,7 +5,9 @@
  * robustImageAccess (VK_EXT_image_robustness): imageLoad, texelFetch e imageStore fuera de una imagen 8×8 con
  * otra (B) justo detrás en la misma memoria: B no cambia, cada texel de A acaba con lo que escribió su invocación
  * y lo leído fuera es 0 o algo de A.
- *   ./robusto [ssbo|vertices|imagenes]
+ * robustness2: límites exactos de los SSBO (lo leído fuera es 0, lo escrito fuera se pierde) y de los UBO (a 256
+ * bytes), y descriptores nulos (SSBO, UBO, imagen, textura, texel buffer y buffer de vértices).
+ *   ./robusto [ssbo|vertices|imagenes|nulos]
  * SPDX-License-Identifier: MIT
  */
 #define L 64
@@ -15,6 +17,8 @@
 #include "rob_vert.spv.h"
 #include "rob_frag.spv.h"
 #include "rob_img.spv.h"
+#include "rob2.spv.h"
+#include "rob2_vert.spv.h"
 
 static bool
 pedida(int argc, char **argv, const char *n)
@@ -25,7 +29,7 @@ pedida(int argc, char **argv, const char *n)
    return false;
 }
 
-#define FALLO(...) do { if (!malos++) snprintf(primero, sizeof(primero), __VA_ARGS__); } while (0)
+#define FALLO(...) do { if (getenv("ROB_TODO")) { fprintf(stderr, __VA_ARGS__); fputc(10, stderr); } if (!(*malos_p)++) snprintf(primero, 160, __VA_ARGS__); } while (0)
 
 static int
 resultado(const char *nombre, int malos, const char *primero)
@@ -115,7 +119,7 @@ p_ssbo(void)
    vkCmdDispatch(cb, 8, 1, 1);
    terminar(cb);
 
-   int malos = 0;
+   int malos = 0, *malos_p = &malos;
    char primero[160] = "";
    const uint32_t *r = o.p;
    /* un valor leído fuera vale si es 0 o algo que haya estado en el buffer */
@@ -186,8 +190,8 @@ p_vertices(void)
    copiar_a_buffer(cb, rt.i, b.b);
    terminar(cb);
 
-   int malos = 0;
-   char primero[128] = "";
+   int malos = 0, *malos_p = &malos;
+   char primero[160] = "";
    const uint32_t *px = b.p;
    for (unsigned i = 0; i < L * L; i++)
       if (px[i] != 0xff0000ff)
@@ -300,7 +304,7 @@ p_imagenes(void)
    vkCmdCopyImageToBuffer(cb, ib, VK_IMAGE_LAYOUT_GENERAL, rb.b, 1, &reg);
    terminar(cb);
 
-   int malos = 0;
+   int malos = 0, *malos_p = &malos;
    char primero[160] = "";
    const uint32_t *r = o.p, *pa = ra.p, *pb = rb.p;
 #define DE_A(v) ((v) == 0 || (v) == 0x1234 || ((v) >> 16) == 0xaaaa)
@@ -336,20 +340,252 @@ p_imagenes(void)
    return resultado("imagenes", malos, primero);
 }
 
+/* robustness2 en cálculo: A con rango de 20 bytes desde el 256, U igual, y el resto de descriptores nulos */
+static int
+p_nulos_calculo(int *malos_p, char *primero)
+{
+   VkBuffer a, ub;
+   const VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 1024,
+                                   .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT };
+   MIRA(vkCreateBuffer(dev, &bi, NULL, &a));
+   MIRA(vkCreateBuffer(dev, &bi, NULL, &ub));
+   VkMemoryRequirements req;
+   vkGetBufferMemoryRequirements(dev, a, &req);
+   VkDeviceMemory m;
+   MIRA(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 2 * req.size,
+        .memoryTypeIndex = tipo_memoria(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) }, NULL, &m));
+   MIRA(vkBindBufferMemory(dev, a, m, 0));
+   MIRA(vkBindBufferMemory(dev, ub, m, req.size));
+   uint32_t *p;
+   MIRA(vkMapMemory(dev, m, 0, VK_WHOLE_SIZE, 0, (void **)&p));
+   uint32_t *pa = p, *pu = p + req.size / 4;
+   for (unsigned i = 0; i < 256; i++) {
+      pa[i] = 0x5000 + i;
+      pu[i] = 0x6000 + i;
+   }
+   struct buf o = buffer(64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   memset(o.p, 0xee, 64 * 4);
+   VkSampler smp;
+   MIRA(vkCreateSampler(dev, &(VkSamplerCreateInfo){ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO }, NULL, &smp));
+
+   const VkShaderStageFlags cs = VK_SHADER_STAGE_COMPUTE_BIT;
+   VkDescriptorSetLayout dsl;
+   MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 8,
+        .pBindings = (VkDescriptorSetLayoutBinding[]){
+           { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, cs, NULL },
+           { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, cs, NULL },
+           { 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, cs, NULL },
+           { 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, cs, NULL },
+           { 4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, cs, NULL },
+           { 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, cs, NULL },
+           { 6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, cs, NULL },
+           { 7, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, cs, NULL } } }, NULL, &dsl));
+   VkPipelineLayout pl;
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl,
+        .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){ cs, 0, 4 } }, NULL, &pl));
+   VkDescriptorPool dp;
+   MIRA(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 5,
+        .pPoolSizes = (VkDescriptorPoolSize[]){ { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 },
+                                                { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 },
+                                                { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 },
+                                                { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
+                                                { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1 } } }, NULL, &dp));
+   VkDescriptorSet ds;
+   MIRA(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp,
+        .descriptorSetCount = 1, .pSetLayouts = &dsl }, &ds));
+#define W(b, t, ...) { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b, \
+                       .descriptorCount = 1, .descriptorType = t, __VA_ARGS__ }
+   const VkBufferView nula = VK_NULL_HANDLE;
+   vkUpdateDescriptorSets(dev, 8, (VkWriteDescriptorSet[]){
+      W(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &(VkDescriptorBufferInfo){ a, 256, 20 }),
+      W(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &(VkDescriptorBufferInfo){ o.b, 0, VK_WHOLE_SIZE }),
+      W(2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &(VkDescriptorBufferInfo){ ub, 0, 20 }),
+      W(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &(VkDescriptorBufferInfo){ VK_NULL_HANDLE, 0, VK_WHOLE_SIZE }),
+      W(4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = &(VkDescriptorBufferInfo){ VK_NULL_HANDLE, 0, VK_WHOLE_SIZE }),
+      W(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        .pImageInfo = &(VkDescriptorImageInfo){ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL }),
+      W(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &(VkDescriptorImageInfo){ smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }),
+      W(7, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .pTexelBufferView = &nula) }, 0, NULL);
+#undef W
+   VkShaderModule sm = modulo(rob2, sizeof(rob2));
+   VkPipeline pipe;
+   MIRA(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = cs, .module = sm, .pName = "main" },
+        .layout = pl }, NULL, &pipe));
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+   const uint32_t cero = 0;
+   vkCmdPushConstants(cb, pl, cs, 0, 4, &cero);
+   vkCmdDispatch(cb, 1, 1, 1);
+   terminar(cb);
+
+   const uint32_t *r = o.p;
+#define ES(i, v) do { if (r[i] != (uint32_t)(v)) FALLO("o[%u]=%08x quería %08x", i, r[i], (uint32_t)(v)); } while (0)
+   for (unsigned i = 0; i < 8; i++)
+      ES(i, i < 5 ? 0x5040 + i : 0);
+   ES(8, 5);
+   ES(9, 0x6000);
+   ES(10, 0x6004);
+   ES(11, 0);
+   ES(12, 0);
+   ES(13, 0);
+   ES(14, 0);
+   ES(15, 0);
+   ES(16, 0);
+   ES(17, 0);
+   ES(18, 0);
+   ES(19, 0);
+   ES(20, 0);
+   ES(21, 0);
+   if (r[22] != 0 && r[22] != 0x3f800000)
+      FALLO("textura nula: alfa %08x", r[22]);
+   ES(23, 0);
+   ES(24, 0);
+   if (r[25] != 0 && r[25] != 1)
+      FALLO("texel buffer nulo: alfa %08x", r[25]);
+   ES(26, 0);
+   ES(27, 0x600d);
+#undef ES
+   for (unsigned i = 0; i < 256; i++)
+      if (pa[i] != 0x5000 + i)
+         FALLO("escrito fuera del rango: a[%u]=%08x", i, pa[i]);
+
+   vkDestroyPipeline(dev, pipe, NULL);
+   vkDestroyShaderModule(dev, sm, NULL);
+   vkDestroyDescriptorPool(dev, dp, NULL);
+   vkDestroyPipelineLayout(dev, pl, NULL);
+   vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+   vkDestroySampler(dev, smp, NULL);
+   vkDestroyBuffer(dev, a, NULL);
+   vkDestroyBuffer(dev, ub, NULL);
+   vkFreeMemory(dev, m, NULL);
+   buffer_fin(&o);
+   return 0;
+}
+
+/* Buffer de vértices nulo: el atributo 1 se lee como (0,0,0,0) o (0,0,0,1) */
+static void
+p_nulos_vertices(int *malos_p, char *primero)
+{
+   struct buf vb = buffer(3 * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   const float v[12] = { -1, -1, 0, 0, 3, -1, 0, 0, -1, 3, 0, 0 };
+   memcpy(vb.p, v, sizeof(v));
+   struct img rt = imagen(VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   VkRenderPass rp = render_pass(VK_FORMAT_R8G8B8A8_UNORM, true);
+   VkFramebuffer fb;
+   MIRA(vkCreateFramebuffer(dev, &(VkFramebufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = rp, .attachmentCount = 1, .pAttachments = &rt.v, .width = L, .height = L, .layers = 1 },
+        NULL, &fb));
+   VkPipelineLayout pl;
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl));
+   VkShaderModule vs = modulo(rob2_vert, sizeof(rob2_vert)), fs = modulo(rob_frag, sizeof(rob_frag));
+   VkPipeline gp;
+   MIRA(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
+        .pStages = (VkPipelineShaderStageCreateInfo[]){
+           { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+             .module = vs, .pName = "main" },
+           { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+             .module = fs, .pName = "main" } },
+        .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 2,
+           .pVertexBindingDescriptions = (VkVertexInputBindingDescription[]){
+              { 0, 16, VK_VERTEX_INPUT_RATE_VERTEX }, { 1, 16, VK_VERTEX_INPUT_RATE_VERTEX } },
+           .vertexAttributeDescriptionCount = 2,
+           .pVertexAttributeDescriptions = (VkVertexInputAttributeDescription[]){
+              { 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 }, { 1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0 } } },
+        .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+           .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST },
+        .pViewportState = &(VkPipelineViewportStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
+           .pViewports = &(VkViewport){ 0, 0, L, L, 0, 1 }, .scissorCount = 1,
+           .pScissors = &(VkRect2D){ { 0, 0 }, { L, L } } },
+        .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1 },
+        .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+           .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+        .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
+           .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xf } },
+        .layout = pl, .renderPass = rp }, NULL, &gp));
+   vkDestroyShaderModule(dev, vs, NULL);
+   vkDestroyShaderModule(dev, fs, NULL);
+   struct buf b = buffer(L * L * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   VkCommandBuffer cb = empezar();
+   vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){ .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = rp, .framebuffer = fb, .renderArea = { { 0, 0 }, { L, L } }, .clearValueCount = 1,
+        .pClearValues = &(VkClearValue){ .color = { { 0, 0, 0, 0 } } } }, VK_SUBPASS_CONTENTS_INLINE);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+   vkCmdBindVertexBuffers(cb, 0, 2, (VkBuffer[]){ vb.b, VK_NULL_HANDLE }, (VkDeviceSize[]){ 0, 0 });
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdEndRenderPass(cb);
+   copiar_a_buffer(cb, rt.i, b.b);
+   terminar(cb);
+   const uint32_t *px = b.p;
+   /* (0.25,0.5,0.75,1) + (0,0,0,0 o 1): alfa saturado en los dos casos */
+   for (unsigned i = 0; i < L * L; i++) {
+      const uint32_t q = px[i];
+      if ((q & 0xffffff) != 0xbf8040 && abs((int)(q & 0xff) - 0x40) > 1)
+         FALLO("vértices nulos: (%u,%u)=%08x quería ffbf8040", i % L, i / L, q);
+      if (abs((int)((q >> 8) & 0xff) - 0x80) > 1 || abs((int)((q >> 16) & 0xff) - 0xbf) > 1 || q >> 24 != 0xff) {
+         FALLO("vértices nulos: (%u,%u)=%08x quería ffbf8040", i % L, i / L, q);
+         break;
+      }
+   }
+   vkDestroyPipeline(dev, gp, NULL);
+   vkDestroyPipelineLayout(dev, pl, NULL);
+   vkDestroyFramebuffer(dev, fb, NULL);
+   vkDestroyRenderPass(dev, rp, NULL);
+   buffer_fin(&b);
+   buffer_fin(&vb);
+   imagen_fin(&rt);
+}
+
+static int
+p_nulos(void)
+{
+   int malos = 0, *malos_p = &malos;
+   char primero[160] = "";
+   p_nulos_calculo(&malos, primero);
+   p_nulos_vertices(&malos, primero);
+   return resultado("nulos", malos, primero);
+}
+
 int
 main(int argc, char **argv)
 {
-   static const char *const ext[] = { "VK_EXT_image_robustness" };
+   static const char *const ext[] = { "VK_EXT_image_robustness", "VK_EXT_robustness2" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 1;
+   n_ext_dispositivo = 2;
+   static VkPhysicalDeviceRobustness2FeaturesEXT f_r2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, .robustBufferAccess2 = VK_TRUE,
+      .nullDescriptor = VK_TRUE };
    static VkPhysicalDeviceImageRobustnessFeaturesEXT f_ir = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT, .robustImageAccess = VK_TRUE };
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT, .pNext = &f_r2,
+      .robustImageAccess = VK_TRUE };
    pnext_dispositivo = &f_ir;
    iniciar(&(VkPhysicalDeviceFeatures){ .robustBufferAccess = VK_TRUE });
    int fallos = 0;
    if (argc < 2 || pedida(argc, argv, "ssbo")) fallos += p_ssbo();
    if (argc < 2 || pedida(argc, argv, "vertices")) fallos += p_vertices();
    if (argc < 2 || pedida(argc, argv, "imagenes")) fallos += p_imagenes();
+   if (argc < 2 || pedida(argc, argv, "nulos")) fallos += p_nulos();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    acabar();
    return fallos ? 1 : 0;

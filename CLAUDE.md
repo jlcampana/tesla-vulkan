@@ -311,3 +311,18 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   texel), subgroup_size_control (min=max=1, requiredSubgroupSizeStages=COMPUTE, maxComputeWorkgroupSubgroups=512)
   y computeFullSubgroups. Prueba v11 `v13` (features obligatorias, propiedades, órdenes del núcleo, datos privados,
   herramientas); v11 crea ahora la instancia con 1.3.
+- **DXVK**: el DXVK actual pide fragmentStoresAndAtomics (Tesla no escribe en memoria desde gráficos), shaderInt16,
+  8/16 bits en SSBO, descriptorIndexing con update-after-bind, scalarBlockLayout y maintenance5/6. DXVK 2.0–2.2
+  piden por base 1.3 + bufferDeviceAddress, vulkanMemoryModel, robustness2 (robustBufferAccess2 y nullDescriptor);
+  el resto lo pide el frontend según el nivel: D3D9 solo cosas que ya hay. Objetivo: DXVK 2.2 con D3D9.
+  Código de DXVK en fuentes/dxvk (fuera de git) para mirar los requisitos.
+- VK_EXT_robustness2: lecturas de SSBO acotadas con `tvk_robust_load_instr` (dentro de un if; 0 fuera, sin tocar
+  memoria); nir_lower_robust_access sigue con escrituras y atómicos (sus lecturas van al desplazamiento 0, que es
+  semántica de robustez 1). Con nullDescriptor activado los SSBO y las imágenes se acotan siempre (un descriptor nulo
+  tiene tamaño 0; su ranura g[] lleva a la dirección 0, que da trampa), y el bit va en `tvk_hash_state`. UBO nulo o sin
+  descriptor → `dev->ceros` (256 bytes a cero en GART, en todos los envíos): un c[] sin buffer lee la dirección 0 y da
+  TRAP_CCACHE. robustUniformBufferAccessSizeAlignment 256 (lo de fuera del c[] da 0), Storage 4. Texturas, texel
+  buffers e imágenes nulos y buffers de vértices nulos ya daban 0. Prueba robusto `nulos` (ROB_TODO=1 enseña todos
+  los fallos).
+- CTS: cts/compilar-cts.sh (VK-GL-CTS vulkan-cts-1.3.10.0 en fuentes/cts, obra en fuentes/cts-obra, imagen
+  tesla-cts = tesla-mesa + cmake, libpng, cargo; también deqp-runner).

@@ -1039,7 +1039,13 @@ tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsi
 
    for (uint32_t j = 0; j < sh->ubo_count; j++) {
       uint64_t addr;
+      struct tvk_descriptor nulo;
       const struct tvk_descriptor *d = tvk_cmd_slot_desc(ds, &sh->ubo[j], &addr);
+      if (!d || !d->range) {   /* nulo: 256 bytes a cero (un c[] sin buffer leería la dirección 0, con trampa) */
+         nulo = (struct tvk_descriptor) { .addr = dev->ceros.offset, .range = 256, .bo = &dev->ceros };
+         d = &nulo;
+         addr = d->addr;
+      }
       if (!d) {
          tvk_cmd_1(cmd, S3D, NV50_3D_SET_PROGRAM_CB, ((1 + j) << 8) | prog);
          continue;

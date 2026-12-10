@@ -457,6 +457,7 @@ tvk_emit_dispatch_base(struct tvk_cmd_buffer *cmd, uint32_t bx, uint32_t by, uin
 static bool
 tvk_flush_compute(struct tvk_cmd_buffer *cmd)
 {
+   struct tvk_device *dev = tvk_cmd_device(cmd);
    struct tvk_shader *sh = cmd->cs.shader;
    uint32_t *p;
 
@@ -523,7 +524,13 @@ tvk_flush_compute(struct tvk_cmd_buffer *cmd)
    /* UBO → buffer de constantes 96+j → c(1+j) */
    for (uint32_t j = 0; j < sh->ubo_count; j++) {
       uint64_t addr = 0;
+      struct tvk_descriptor nulo;
       const struct tvk_descriptor *d = tvk_cmd_slot_desc(&cmd->cs.d, &sh->ubo[j], &addr);
+      if (!d || !d->range) {   /* nulo: 256 bytes a cero (un c[] sin buffer leería la dirección 0, con trampa) */
+         nulo = (struct tvk_descriptor) { .addr = dev->ceros.offset, .range = 256, .bo = &dev->ceros };
+         d = &nulo;
+         addr = d->addr;
+      }
       if (!d) {
          p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_SET_PROGRAM_CB, 1);
          p[0] = (1 + j) << 8;

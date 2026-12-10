@@ -199,6 +199,7 @@ struct tvk_device {
    struct tvk_bo tls;
    struct tvk_bo uniforms;   /* 64 KiB para PCP (constantes de empuje) y 64 KiB para AUX; los UBO van directos */
    struct tvk_bo txc;        /* tablas TIC/TSC */
+   struct tvk_bo ceros;      /* 256 bytes a cero: los UBO nulos (nullDescriptor) */
    uint32_t tls_bytes;       /* por hilo */
    /* Memoria local mayor para un shader que la pide (tvk_tls_crecer): el BO nuevo espera en tls_nuevo hasta el
     * siguiente envío, que lo pone en LOCAL_ADDRESS (en el hilo de la cola, con la gráfica parada) */
@@ -237,7 +238,7 @@ struct tvk_device {
 VK_DEFINE_HANDLE_CASTS(tvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 
 /* BOs del dispositivo que tienen que ir en cada envío */
-#define TVK_DEVICE_BO_COUNT 5
+#define TVK_DEVICE_BO_COUNT 6
 static inline void
 tvk_device_bos(struct tvk_device *dev, struct tvk_submit_bo *out)
 {
@@ -246,6 +247,7 @@ tvk_device_bos(struct tvk_device *dev, struct tvk_submit_bo *out)
    out[2] = (struct tvk_submit_bo) { &dev->tls, true };
    out[3] = (struct tvk_submit_bo) { &dev->uniforms, true };
    out[4] = (struct tvk_submit_bo) { &dev->txc, false };
+   out[5] = (struct tvk_submit_bo) { &dev->ceros, false };
 }
 
 static inline struct tvk_physical_device *

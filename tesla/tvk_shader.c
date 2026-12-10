@@ -182,6 +182,8 @@ tvk_hash_state(struct vk_physical_device *vk_pdev, const struct vk_graphics_pipe
    struct mesa_blake3 h;
    _mesa_blake3_init(&h);
    _mesa_blake3_update(&h, &stages, sizeof(stages));
+   const bool nulos = enabled_features->nullDescriptor;   /* acota siempre los SSBO y las imágenes */
+   _mesa_blake3_update(&h, &nulos, sizeof(nulos));
    if (stages & VK_SHADER_STAGE_FRAGMENT_BIT) {
       const float m = tvk_min_sample_shading(state);
       _mesa_blake3_update(&h, &m, sizeof(m));
@@ -916,7 +918,6 @@ static bool
 tvk_robust_filter(const nir_intrinsic_instr *intr, const void *data)
 {
    switch (intr->intrinsic) {
-   case nir_intrinsic_load_ssbo:
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
@@ -924,6 +925,28 @@ tvk_robust_filter(const nir_intrinsic_instr *intr, const void *data)
    default:
       return false;
    }
+}
+
+/* Lecturas de SSBO acotadas (robustBufferAccess2): dentro de un if, para no tocar la memoria (que daría trampa, y
+ * con un descriptor nulo no hay), y 0 fuera. nir_lower_robust_access en cambio lee el desplazamiento 0. */
+static bool
+tvk_robust_load_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ssbo)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   const unsigned bytes = intr->def.num_components * intr->def.bit_size / 8;
+   nir_def *size = nir_get_ssbo_size(b, 32, intr->src[0].ssa);
+   nir_def *valid = nir_ult(b, nir_iadd_imm(b, intr->src[1].ssa, bytes - 1), size);
+   nir_def *zero = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+   nir_push_if(b, valid);
+   nir_instr *copia = nir_instr_clone(b->shader, &intr->instr);
+   nir_builder_instr_insert(b, copia);
+   nir_pop_if(b, NULL);
+   nir_def *r = nir_if_phi(b, &nir_instr_as_intrinsic(copia)->def, zero);
+   nir_def_rewrite_uses(&intr->def, r);
+   nir_instr_remove(&intr->instr);
+   return true;
 }
 
 static bool
@@ -1164,8 +1187,10 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
             nir_address_format_32bit_index_offset);
-   if (robust_ssbo)
+   if (robust_ssbo) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_robust_load_instr, nir_metadata_none, NULL);
       NIR_PASS(_, nir, nir_lower_robust_access, tvk_robust_filter, NULL);
+   }
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
    if (map->global >= 0)
@@ -1641,10 +1666,12 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    struct tvk_slot_map map;
    tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts, tvk_usa_global(nir));
    map.sh = sh;
-   tvk_lower_nir(nir, &map, info->robustness &&
-                 info->robustness->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-                 info->robustness &&
-                 info->robustness->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT);
+   /* con nullDescriptor se acota siempre: un descriptor nulo tiene tamaño 0 y su ranura no lleva a ninguna memoria */
+   const bool nulos = dev->vk.enabled_features.nullDescriptor;
+   tvk_lower_nir(nir, &map, nulos || (info->robustness &&
+                 info->robustness->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT),
+                 nulos || (info->robustness &&
+                 info->robustness->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT));
 
    if (stage == MESA_SHADER_COMPUTE) {
       sh->block[0] = nir->info.workgroup_size[0];

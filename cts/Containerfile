@@ -1,0 +1,4 @@
+# Para compilar el CTS de Vulkan (deqp-vk) y deqp-runner: la imagen del driver y lo que les falta
+FROM tesla-mesa
+RUN apt-get update && apt-get install -y --no-install-recommends cmake libpng-dev cargo git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*

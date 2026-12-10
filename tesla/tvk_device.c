@@ -607,7 +607,7 @@ tvk_dev_bo(struct tvk_device *dev, uint64_t size, bool map, struct tvk_bo *bo)
 static void
 tvk_device_free_bos(struct tvk_device *dev)
 {
-   struct tvk_bo *bos[] = { &dev->code, &dev->stack, &dev->tls, &dev->uniforms, &dev->txc };
+   struct tvk_bo *bos[] = { &dev->code, &dev->stack, &dev->tls, &dev->uniforms, &dev->txc, &dev->ceros };
    for (unsigned i = 0; i < ARRAY_SIZE(bos); i++) {
       if (bos[i]->handle)
          tvk_bo_free(dev->fd, bos[i]);
@@ -657,11 +657,14 @@ tvk_device_init_engines(struct tvk_device *dev)
        tvk_dev_bo(dev, stack_size, false, &dev->stack) ||
        tvk_dev_bo(dev, tls_size, false, &dev->tls) ||
        tvk_dev_bo(dev, 5 << 16, false, &dev->uniforms) ||
-       tvk_dev_bo(dev, 3 << 16, true, &dev->txc)) {
+       tvk_dev_bo(dev, 3 << 16, true, &dev->txc) ||
+       tvk_bo_new(dev->fd, 4096, 4096, NOUVEAU_GEM_DOMAIN_GART, 0, 0, &dev->ceros) ||
+       tvk_bo_map(dev->fd, &dev->ceros)) {
       tvk_device_free_bos(dev);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "memoria del dispositivo");
    }
    memset(dev->txc.map, 0, 3 << 16);
+   memset(dev->ceros.map, 0, 4096);
    dev->null_tsc = tvk_default_tsc(dev);
    simple_mtx_init(&dev->code_lock, mtx_plain);
    simple_mtx_init(&dev->txc_lock, mtx_plain);
