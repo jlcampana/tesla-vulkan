@@ -1450,6 +1450,17 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
       };
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_interp_at_instr, nir_metadata_control_flow, &ia);
       _mesa_hash_table_destroy(ia.copias, NULL);
+      /* EarlyFragmentTests: la profundidad ya está probada y escrita antes del shader, así que lo que escriba en
+       * gl_FragDepth se ignora (si se exportara, el hardware haría el test tarde con ese valor) */
+      if (nir->info.fs.early_fragment_tests) {
+         nir_foreach_shader_out_variable(var, nir) {
+            if (var->data.location == FRAG_RESULT_DEPTH) {
+               var->data.mode = nir_var_shader_temp;
+               nir->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+            }
+         }
+         nir_fixup_deref_modes(nir);
+      }
       NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir), nir_var_shader_out);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_lower_var_copies);

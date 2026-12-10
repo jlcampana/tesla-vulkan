@@ -447,3 +447,5 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - gl_ClipDistance[i] con i dinámico en GS (entrada compacta): el codegen cuenta el índice en vec4 y no en
   componentes. Opciones NIR de tesla con support_indirect_inputs/outputs = 0 → nir_lower_indirect_derefs_to_if_else_trees
   también baja los arrays compactos. clipping.user_defined *dynamic_index*: 64/64; clipping entero sin fallos.
+- EarlyFragmentTests + gl_FragDepth: la salida de profundidad pasa a shader_temp (se ignora, como pide la
+  especificación). early_fragment: 22/22.
