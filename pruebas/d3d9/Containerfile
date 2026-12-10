@@ -1,0 +1,4 @@
+# mingw-w64 para compilar las pruebas de Windows (D3D9) que se lanzan con Wine y DXVK
+FROM tesla-mesa
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
+    && rm -rf /var/lib/apt/lists/*

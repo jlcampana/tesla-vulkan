@@ -154,6 +154,8 @@ struct tvk_physical_device {
    dev_t render_dev;
    uint32_t chipset;      /* 0xaf = MCP89 */
    uint32_t pci_device;
+   uint16_t pci_domain;   /* VK_EXT_pci_bus_info y deviceUUID */
+   uint8_t pci_bus, pci_dev, pci_func;
    uint64_t vram_size;
    uint64_t gart_size;
    uint64_t bar_size;
@@ -266,6 +268,7 @@ struct tvk_device_memory {
    uint64_t contada;    /* bytes sumados a heap_used (0 en las importadas) */
    struct list_head bda_link;   /* en dev->bda si se reservó con VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT */
    bool bda;
+   uint64_t map_size;   /* mapeo colocado (VK_EXT_map_memory_placed): su tamaño, que puede ser menor que el BO */
 };
 
 uint16_t tvk_memory_ssbo_tic(struct tvk_device *dev, struct tvk_device_memory *mem);

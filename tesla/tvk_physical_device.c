@@ -125,6 +125,9 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_texel_buffer_alignment = true,
       .EXT_subgroup_size_control = true,
       .EXT_robustness2 = true,
+      .EXT_pci_bus_info = true,
+      .EXT_map_memory_placed = true,
+      .KHR_map_memory2 = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -237,6 +240,8 @@ tvk_get_device_features(struct vk_features *f)
       .computeFullSubgroups = true,
       .robustBufferAccess2 = true,        /* SSBO: límite exacto en el shader; UBO: c[] cortado a 256 */
       .nullDescriptor = true,
+      .memoryMapPlaced = true,            /* mmap MAP_FIXED de toda la memoria */
+      .memoryUnmapReserve = true,
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */
@@ -429,6 +434,11 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .uniformTexelBufferOffsetSingleTexelAlignment = false,
       .robustStorageBufferAccessSizeAlignment = 4,
       .robustUniformBufferAccessSizeAlignment = 256,
+      .pciDomain = pdev->pci_domain,
+      .pciBus = pdev->pci_bus,
+      .pciDevice = pdev->pci_dev,
+      .pciFunction = pdev->pci_func,
+      .minPlacedMemoryMapAlignment = 4096,
    };
 
    snprintf(p->deviceName, sizeof(p->deviceName), "NVIDIA %s (NV%02X, tesla)",
@@ -442,10 +452,16 @@ tvk_get_device_properties(const struct tvk_instance *instance,
    memcpy(p->shaderBinaryUUID, instance->driver_build_sha, VK_UUID_SIZE);
    p->shaderBinaryVersion = 0;
    memcpy(p->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
+   /* como nv_device_uuid (el nouveau de OpenGL): Wine empareja por UUID la GPU de Vulkan con la de EGL, y si no
+    * coinciden ve dos y no llega a leer la configuración de las pantallas */
    memset(p->deviceUUID, 0, VK_UUID_SIZE);
-   memcpy(p->deviceUUID, &(uint16_t){ TVK_VENDOR_ID }, 2);
-   memcpy(p->deviceUUID + 2, &pdev->pci_device, 2);
-   p->deviceUUID[4] = pdev->chipset;
+   memcpy(p->deviceUUID, &(uint16_t){ pdev->chipset }, 2);
+   memcpy(p->deviceUUID + 2, &(uint16_t){ TVK_VENDOR_ID }, 2);
+   memcpy(p->deviceUUID + 4, &(uint16_t){ pdev->pci_device }, 2);
+   memcpy(p->deviceUUID + 6, &pdev->pci_domain, 2);
+   p->deviceUUID[8] = pdev->pci_bus;
+   p->deviceUUID[9] = pdev->pci_dev;
+   p->deviceUUID[10] = pdev->pci_func;
 }
 
 VkResult
@@ -487,6 +503,10 @@ tvk_create_drm_physical_device(struct vk_instance *vk_instance,
    uint64_t v;
    pdev->chipset = chipset;
    pdev->pci_device = drm_device->deviceinfo.pci->device_id;
+   pdev->pci_domain = drm_device->businfo.pci->domain;
+   pdev->pci_bus = drm_device->businfo.pci->bus;
+   pdev->pci_dev = drm_device->businfo.pci->dev;
+   pdev->pci_func = drm_device->businfo.pci->func;
    if (!tvk_drm_getparam(fd, NOUVEAU_GETPARAM_FB_SIZE, &v))
       pdev->vram_size = v;
    if (!tvk_drm_getparam(fd, NOUVEAU_GETPARAM_AGP_SIZE, &v))

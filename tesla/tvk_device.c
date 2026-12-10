@@ -4,6 +4,8 @@
  */
 #include "tvk_private.h"
 
+#include <sys/mman.h>
+
 #include "util/format/u_format_bptc.h"
 #include "util/half_float.h"
 #include "util/u_atomic.h"
@@ -1170,6 +1172,21 @@ tvk_GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice,
    }
 }
 
+/* Quita el mapeo de la memoria; con reservar, deja el hueco reservado (VK_MEMORY_UNMAP_RESERVE_BIT_EXT) */
+static void
+tvk_memory_unmap(struct tvk_device_memory *mem, bool reservar)
+{
+   if (!mem->bo.map)
+      return;
+   const uint64_t size = mem->map_size ? mem->map_size : mem->bo.size;
+   if (reservar)
+      mmap(mem->bo.map, size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+   else
+      munmap(mem->bo.map, size);
+   mem->bo.map = NULL;
+   mem->map_size = 0;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_FreeMemory(VkDevice device, VkDeviceMemory _mem, const VkAllocationCallbacks *pAllocator)
 {
@@ -1187,6 +1204,7 @@ tvk_FreeMemory(VkDevice device, VkDeviceMemory _mem, const VkAllocationCallbacks
    }
    if (mem->contada)
       p_atomic_add(&tvk_device_physical(dev)->heap_used[mem->heap], -(int64_t)mem->contada);
+   tvk_memory_unmap(mem, false);   /* (un mapeo colocado no tiene el tamaño del BO) */
    if (!tvk_bo_unref(dev, mem->bo.handle)) {
       tvk_bo_unmap(&mem->bo);   /* otra memoria sigue con el BO */
       mem->bo.handle = 0;
@@ -1267,6 +1285,22 @@ tvk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo, voi
    if (mem->bo.map)
       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "la memoria ya está mapeada");
 
+   /* VK_EXT_map_memory_placed (Wine en wow64 pone los mapeos por debajo de 4 GiB): toda la memoria (sin
+    * memoryMapRangePlaced) en la dirección pedida */
+   const VkMemoryMapPlacedInfoEXT *pl = (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) ?
+      vk_find_struct_const(pMemoryMapInfo->pNext, MEMORY_MAP_PLACED_INFO_EXT) : NULL;
+   if (pl && pl->pPlacedAddress) {
+      const uint64_t size = MIN2(align64(mem->vk.size, 4096), mem->bo.size);
+      void *m = mmap(pl->pPlacedAddress, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dev->fd,
+                     mem->bo.map_handle);
+      if (m == MAP_FAILED)
+         return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "mmap colocado: %s", strerror(errno));
+      mem->bo.map = m;
+      mem->map_size = size;
+      *ppData = m;
+      return VK_SUCCESS;
+   }
+
    int ret = tvk_bo_map(dev->fd, &mem->bo);
    if (ret)
       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "mmap: %s", strerror(-ret));
@@ -1280,7 +1314,7 @@ tvk_UnmapMemory2KHR(VkDevice device, const VkMemoryUnmapInfoKHR *pMemoryUnmapInf
 {
    VK_FROM_HANDLE(tvk_device_memory, mem, pMemoryUnmapInfo->memory);
    if (mem)
-      tvk_bo_unmap(&mem->bo);
+      tvk_memory_unmap(mem, pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT);
    return VK_SUCCESS;
 }
 

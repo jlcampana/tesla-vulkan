@@ -23,6 +23,8 @@
  *                 dibujan solo el triángulo 0 1 2
  *   escritura     VK_EXT_color_write_enable: el mismo triángulo con la escritura activada y desactivada
  *   bda           bufferDeviceAddress en un fragment shader: el color se lee por un puntero (push constant)
+ *   colocado      VK_EXT_map_memory_placed: mapeo en una dirección reservada, una copia de la GPU lo ve, y al
+ *                 desmapear con RESERVE el hueco sigue reservado
  *   presupuesto   VK_EXT_memory_budget: el uso del montón sube 16 MiB al reservarlos y vuelve al liberarlos
  *   borra_zs      vkCmdClearDepthStencilImage: D24S8 solo la profundidad y solo el estarcido (el otro se conserva),
  *                 D32F y D16 enteras
@@ -35,6 +37,7 @@
 #define L 32
 #include "comun.h"
 #include <unistd.h>
+#include <sys/mman.h>
 
 #include "geo_vert.spv.h"
 #include "geo_frag.spv.h"
@@ -189,6 +192,8 @@ static PFN_vkQueueSubmit2KHR submit2;
 static PFN_vkCmdPipelineBarrier2KHR barrier2;
 static PFN_vkCmdCopyBuffer2KHR copy_buffer2;
 static PFN_vkGetBufferDeviceAddressKHR get_bda;
+static PFN_vkMapMemory2KHR map2;
+static PFN_vkUnmapMemory2KHR unmap2;
 
 /* empieza dynamic rendering sobre la imagen (borrada a negro) */
 static void
@@ -1295,6 +1300,58 @@ presupuesto(VkPhysicalDeviceMemoryBudgetPropertiesEXT *b)
 }
 
 static int
+p_colocado(void)
+{
+   const size_t tam = 64 * 1024;
+   VkBuffer b;
+   MIRA(vkCreateBuffer(dev, &(VkBufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = tam,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT }, NULL, &b));
+   VkMemoryRequirements req;
+   vkGetBufferMemoryRequirements(dev, b, &req);
+   VkDeviceMemory m;
+   MIRA(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size,
+        .memoryTypeIndex = tipo_memoria(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) }, NULL, &m));
+   MIRA(vkBindBufferMemory(dev, b, m, 0));
+   /* un hueco reservado, como hace Wine por debajo de 4 GiB */
+   const size_t hueco = (req.size + 0xffff) & ~(size_t)0xffff;
+   char *r = mmap(NULL, hueco, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+   void *p = NULL;
+   MIRA(map2(dev, &(VkMemoryMapInfoKHR){ .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR,
+        .pNext = &(VkMemoryMapPlacedInfoEXT){ .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT,
+                                              .pPlacedAddress = r },
+        .flags = VK_MEMORY_MAP_PLACED_BIT_EXT, .memory = m, .offset = 0, .size = VK_WHOLE_SIZE }, &p));
+   igual("dirección colocada", p == r, 1);
+   uint32_t *w = p;
+   for (unsigned i = 0; i < tam / 4; i++)
+      w[i] = 0x1000 + i;
+   /* la GPU copia la primera mitad sobre la segunda */
+   VkCommandBuffer cb = empezar();
+   vkCmdCopyBuffer(cb, b, b, 1, &(VkBufferCopy){ 0, tam / 2, tam / 2 });
+   terminar(cb);
+   igual("copiado por la GPU", w[tam / 8 + 5], 0x1005);
+   MIRA(unmap2(dev, &(VkMemoryUnmapInfoKHR){ .sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR,
+        .flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT, .memory = m }));
+   /* el hueco sigue ocupado: MAP_FIXED_NOREPLACE no puede ponerse encima */
+   void *otra = mmap(r, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+   igual("hueco reservado", otra == MAP_FAILED, 1);
+   if (otra != MAP_FAILED)
+      munmap(otra, 4096);
+   /* se puede volver a mapear colocado en el mismo sitio */
+   MIRA(map2(dev, &(VkMemoryMapInfoKHR){ .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR,
+        .pNext = &(VkMemoryMapPlacedInfoEXT){ .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT,
+                                              .pPlacedAddress = r },
+        .flags = VK_MEMORY_MAP_PLACED_BIT_EXT, .memory = m, .offset = 0, .size = VK_WHOLE_SIZE }, &p));
+   igual("otra vez colocado", ((uint32_t *)p)[7], 0x1007);
+   MIRA(unmap2(dev, &(VkMemoryUnmapInfoKHR){ .sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR,
+        .flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT, .memory = m }));
+   vkDestroyBuffer(dev, b, NULL);
+   vkFreeMemory(dev, m, NULL);
+   munmap(r, hueco);
+   return resultado("colocado");
+}
+
+static int
 p_presupuesto(void)
 {
    const uint64_t T = 16u << 20;
@@ -1449,7 +1506,7 @@ main(int argc, char **argv)
       "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_memory_budget",
       "VK_EXT_vertex_input_dynamic_state", "VK_KHR_synchronization2", "VK_KHR_copy_commands2",
       "VK_KHR_load_store_op_none", "VK_EXT_primitive_topology_list_restart", "VK_EXT_color_write_enable",
-      "VK_KHR_buffer_device_address",
+      "VK_KHR_buffer_device_address", "VK_KHR_map_memory2", "VK_EXT_map_memory_placed",
    };
    ext_dispositivo = ext;
    n_ext_dispositivo = sizeof(ext) / sizeof(ext[0]);
@@ -1476,8 +1533,11 @@ main(int argc, char **argv)
    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT f_div = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, .pNext = &f_hqr,
       .vertexAttributeInstanceRateDivisor = VK_TRUE, .vertexAttributeInstanceRateZeroDivisor = VK_TRUE };
+   VkPhysicalDeviceMapMemoryPlacedFeaturesEXT f_mmp = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT, .pNext = &f_div,
+      .memoryMapPlaced = VK_TRUE, .memoryUnmapReserve = VK_TRUE };
    VkPhysicalDeviceBufferDeviceAddressFeaturesKHR f_bda = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR, .pNext = &f_div,
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR, .pNext = &f_mmp,
       .bufferDeviceAddress = VK_TRUE };
    VkPhysicalDeviceColorWriteEnableFeaturesEXT f_cwe = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT, .pNext = &f_bda,
@@ -1518,6 +1578,8 @@ main(int argc, char **argv)
    CARGA(barrier2, "vkCmdPipelineBarrier2KHR");
    CARGA(copy_buffer2, "vkCmdCopyBuffer2KHR");
    CARGA(get_bda, "vkGetBufferDeviceAddressKHR");
+   CARGA(map2, "vkMapMemory2KHR");
+   CARGA(unmap2, "vkUnmapMemory2KHR");
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl));
 #define SI(n) (argc < 2 || pedida(argc, argv, n))
@@ -1539,6 +1601,7 @@ main(int argc, char **argv)
    if (SI("reinicio")) fallos += p_reinicio();
    if (SI("escritura")) fallos += p_escritura();
    if (SI("bda")) fallos += p_bda();
+   if (SI("colocado")) fallos += p_colocado();
    if (SI("divisor")) fallos += p_divisor();
    if (SI("condicional")) fallos += p_condicional();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);

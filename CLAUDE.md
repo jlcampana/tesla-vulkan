@@ -326,3 +326,16 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   los fallos).
 - CTS: cts/compilar-cts.sh (VK-GL-CTS vulkan-cts-1.3.10.0 en fuentes/cts, obra en fuentes/cts-obra, imagen
   tesla-cts = tesla-mesa + cmake, libpng, cargo; también deqp-runner).
+- **D3D9 con DXVK 2.2 funciona** (64 y 32 bits): `pruebas/dxvk.sh [64|32]` (Wine 11.23 wow64 de Kron4ek y DXVK 2.2
+  en ~/vk del Mac, prefijo ~/vk/wine-prefijo; descargas en fuentes/descargas; .exe con mingw en la imagen
+  tesla-mingw, pruebas/d3d9/Containerfile). Lo que hizo falta:
+  - Sin monitor conectado al Mac (DP y HDMI «disconnected») niri no anuncia wl_output y Wine no ve pantallas ni por
+    Wayland ni por X11 («Failed to read display config», DXVK sin adaptadores) → driver gráfico «null» de Wine por
+    omisión (DXVK presenta por GDI); `WINE_GRAFICOS=wayland` con monitor. winewayland de Wine 11 necesita
+    libxkbregistry y libwayland-client 1.26 (wl_fixes), que se sacan de los .deb a ~/vk/wine-libs.
+  - Una ventana oculta no tiene superficie con winewayland: la prueba hace ShowWindow.
+  - 32 bits (wow64): VK_EXT_map_memory_placed (mmap MAP_FIXED de toda la memoria en la dirección de Wine; RESERVE →
+    mmap PROT_NONE; `mem->map_size`, que FreeMemory respeta) + anunciar KHR_map_memory2. Prueba extensiones
+    `colocado`.
+  - deviceUUID como nv_device_uuid (chipset, fabricante, dispositivo, PCI) y VK_EXT_pci_bus_info: Wine empareja la
+    GPU de Vulkan con la de EGL (nouveau GL) por UUID.
