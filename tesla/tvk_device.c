@@ -732,7 +732,9 @@ tvk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_init;
    }
    vk_device_set_drm_fd(&dev->vk, dev->fd);
-   dev->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+   /* el envío espera con la CPU: si un semáforo timeline espera un valor que aún nadie ha enviado
+    * (wait-before-signal), el runtime pasa la cola a un hilo propio en lugar de bloquear vkQueueSubmit */
+   dev->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND;
    dev->vk.command_buffer_ops = &tvk_cmd_buffer_ops;
 
    int ret = tvk_channel_new(dev->fd, &dev->chan);

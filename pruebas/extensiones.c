@@ -1,0 +1,498 @@
+/*
+ * Extensiones sueltas (de 1.2 y 1.3) sobre Vulkan 1.1.
+ *
+ *   ./extensiones [prueba...]   sin argumentos, todas:
+ *   dinamico      VK_KHR_dynamic_rendering sin render pass + VK_EXT_extended_dynamic_state(2): un cuadrante por
+ *                 caso con viewport/scissor «with count», cara frontal, cull, descarte y paso de vértices dinámicos
+ *   u8            índices de 8 bits (VK_KHR_index_type_uint8) con reinicio de primitiva dinámico (0xff)
+ *   sin_imagenes  VK_KHR_imageless_framebuffer (la vista va en vkCmdBeginRenderPass)
+ *   timeline      VK_KHR_timeline_semaphore: señal desde la CPU y la cola, espera antes de la señal
+ *   reset         VK_EXT_host_query_reset: oclusión, reset desde la CPU y VK_NOT_READY
+ * SPDX-License-Identifier: MIT
+ */
+#define L 32
+#include "comun.h"
+
+#include "geo_vert.spv.h"
+#include "geo_frag.spv.h"
+
+#define RGBA8 VK_FORMAT_R8G8B8A8_UNORM
+
+static bool
+pedida(int argc, char **argv, const char *n)
+{
+   for (int i = 1; i < argc; i++)
+      if (!strcmp(argv[i], n))
+         return true;
+   return false;
+}
+
+static int malos;
+static char primero[160];
+#define FALLO(...) do { if (!malos++) snprintf(primero, sizeof(primero), __VA_ARGS__); } while (0)
+
+static int
+resultado(const char *nombre)
+{
+   if (malos)
+      printf("%-13s MAL: %d fallos; el primero %s\n", nombre, malos, primero);
+   else
+      printf("%-13s bien\n", nombre);
+   int r = malos ? 1 : 0;
+   malos = 0;
+   return r;
+}
+
+static uint32_t
+rgba(float r, float g, float b, float a)
+{
+   return (uint32_t)lrintf(r * 255) | (uint32_t)lrintf(g * 255) << 8 | (uint32_t)lrintf(b * 255) << 16 |
+          (uint32_t)lrintf(a * 255) << 24;
+}
+
+static void
+mirar(const struct buf *b, int x, int y, uint32_t quiero)
+{
+   uint32_t v = ((const uint32_t *)b->p)[y * L + x];
+   for (int c = 0; c < 4; c++)
+      if (abs((int)((v >> (8 * c)) & 0xff) - (int)((quiero >> (8 * c)) & 0xff)) > 1) {
+         FALLO("(%d,%d) = %08x, quería %08x", x, y, v, quiero);
+         return;
+      }
+}
+
+static void
+igual(const char *que, uint64_t v, uint64_t quiero)
+{
+   if (v != quiero)
+      FALLO("%s = %llu, quería %llu", que, (unsigned long long)v, (unsigned long long)quiero);
+}
+
+static VkPipelineLayout pl;
+
+/* geo.vert (posición xyz, color en w) + geo.frag; renderPass nulo = dynamic rendering */
+static VkPipeline
+tuberia(VkRenderPass rp, bool dinamica)
+{
+   VkShaderModule v = modulo(geo_vert, sizeof(geo_vert)), f = modulo(geo_frag, sizeof(geo_frag));
+   const VkDynamicState dyn[] = {
+      VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, VK_DYNAMIC_STATE_CULL_MODE,
+      VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
+      VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
+      VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+   };
+   VkPipeline p;
+   MIRA(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = rp ? NULL : &(VkPipelineRenderingCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1,
+           .pColorAttachmentFormats = (VkFormat[]){ RGBA8 } },
+        .stageCount = 2,
+        .pStages = (VkPipelineShaderStageCreateInfo[]){
+           { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+             .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = v, .pName = "main" },
+           { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+             .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = f, .pName = "main" } },
+        .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+           .vertexBindingDescriptionCount = 1,
+           .pVertexBindingDescriptions = &(VkVertexInputBindingDescription){ 0, 16, VK_VERTEX_INPUT_RATE_VERTEX },
+           .vertexAttributeDescriptionCount = 1,
+           .pVertexAttributeDescriptions = &(VkVertexInputAttributeDescription){
+              0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 } },
+        .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+           .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST },
+        .pViewportState = &(VkPipelineViewportStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+           .viewportCount = dinamica ? 0 : 1, .pViewports = &(VkViewport){ 0, 0, L, L, 0, 1 },
+           .scissorCount = dinamica ? 0 : 1, .pScissors = &(VkRect2D){ { 0, 0 }, { L, L } } },
+        .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+           .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1 },
+        .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+           .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+        .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
+           .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xf } },
+        .pDynamicState = dinamica ? &(VkPipelineDynamicStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+           .dynamicStateCount = sizeof(dyn) / sizeof(dyn[0]), .pDynamicStates = dyn } : NULL,
+        .layout = pl, .renderPass = rp }, NULL, &p));
+   vkDestroyShaderModule(dev, v, NULL);
+   vkDestroyShaderModule(dev, f, NULL);
+   return p;
+}
+
+static PFN_vkCmdBeginRenderingKHR begin_rendering;
+static PFN_vkCmdEndRenderingKHR end_rendering;
+static PFN_vkCmdSetCullModeEXT set_cull;
+static PFN_vkCmdSetFrontFaceEXT set_front;
+static PFN_vkCmdSetPrimitiveTopologyEXT set_topology;
+static PFN_vkCmdSetViewportWithCountEXT set_viewports;
+static PFN_vkCmdSetScissorWithCountEXT set_scissors;
+static PFN_vkCmdSetRasterizerDiscardEnableEXT set_discard;
+static PFN_vkCmdSetPrimitiveRestartEnableEXT set_restart;
+static PFN_vkCmdSetDepthTestEnableEXT set_depth_test;
+static PFN_vkCmdBindVertexBuffers2EXT bind_vb2;
+static PFN_vkResetQueryPoolEXT reset_query;
+
+/* empieza dynamic rendering sobre la imagen (borrada a negro) */
+static void
+empezar_dinamico(VkCommandBuffer cb, const struct img *im)
+{
+   barrera(cb, im->i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+   begin_rendering(cb, &(VkRenderingInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = { { 0, 0 }, { L, L } }, .layerCount = 1, .colorAttachmentCount = 1,
+        .pColorAttachments = &(VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+           .imageView = im->v, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+           .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+           .clearValue = { .color = { { 0, 0, 0, 0 } } } } });
+}
+
+static struct buf
+acabar_dinamico(VkCommandBuffer cb, const struct img *im)
+{
+   end_rendering(cb);
+   barrera(cb, im->i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   struct buf b = buffer(L * L * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   memset(b.p, 0xcd, L * L * 4);
+   copiar_a_buffer(cb, im->i, b.b);
+   return b;
+}
+
+/* el cuadrante q (0 arriba izquierda, 1 arriba derecha, 2 abajo izquierda, 3 abajo derecha) como viewport y
+ * scissor */
+static void
+cuadrante(VkCommandBuffer cb, int q)
+{
+   const float h = L / 2;
+   set_viewports(cb, 1, &(VkViewport){ (q & 1) * h, (q >> 1) * h, h, h, 0, 1 });
+   set_scissors(cb, 1, &(VkRect2D){ { (q & 1) * L / 2, (q >> 1) * L / 2 }, { L / 2, L / 2 } });
+}
+
+static int
+p_dinamico(void)
+{
+   struct img im = imagen(RGBA8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   VkPipeline p = tuberia(VK_NULL_HANDLE, true);
+   /* tres triángulos que cubren todo, con huecos entre vértices: el paso dinámico (32) se los salta */
+   struct buf vb = buffer(3 * 6 * 32, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   float (*v)[4] = vb.p;
+   const float pos[3][2] = { { -1, -1 }, { 3, -1 }, { -1, 3 } };
+   const float color[3] = { 0.2f, 0.4f, 0.6f };
+   for (int t = 0; t < 3; t++)
+      for (int i = 0; i < 3; i++) {
+         float *a = v[(t * 3 + i) * 2], *hueco = v[(t * 3 + i) * 2 + 1];
+         a[0] = pos[i][0]; a[1] = pos[i][1]; a[2] = 0; a[3] = color[t];
+         hueco[0] = 9; hueco[1] = 9; hueco[2] = 9; hueco[3] = 1;
+      }
+   VkCommandBuffer cb = empezar();
+   empezar_dinamico(cb, &im);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   bind_vb2(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 }, NULL, (VkDeviceSize[]){ 32 });
+   set_topology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   set_restart(cb, VK_FALSE);
+   set_depth_test(cb, VK_FALSE);
+   set_discard(cb, VK_FALSE);
+   set_front(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+   /* 0: sin cull → color 0.2 */
+   cuadrante(cb, 0);
+   set_cull(cb, VK_CULL_MODE_NONE);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   /* 1: cull de las dos caras → nada */
+   cuadrante(cb, 1);
+   set_cull(cb, VK_CULL_MODE_FRONT_AND_BACK);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   /* 2: descarte del rasterizado → nada */
+   cuadrante(cb, 2);
+   set_cull(cb, VK_CULL_MODE_NONE);
+   set_discard(cb, VK_TRUE);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   set_discard(cb, VK_FALSE);
+   /* 3: el triángulo va en el sentido de las agujas (área negativa): con cull BACK solo sale con cara CW */
+   cuadrante(cb, 3);
+   set_cull(cb, VK_CULL_MODE_BACK_BIT);
+   set_front(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+   vkCmdDraw(cb, 3, 1, 3, 0);        /* 0.4: trasera, fuera */
+   set_front(cb, VK_FRONT_FACE_CLOCKWISE);
+   vkCmdDraw(cb, 3, 1, 6, 0);        /* 0.6: delantera */
+   struct buf b = acabar_dinamico(cb, &im);
+   terminar(cb);
+   const uint32_t negro = 0;
+   const uint32_t quiero[4] = { rgba(0.2f, 0.4f, 0.6f, 1), negro, negro, rgba(0.6f, 0.4f, 0.6f, 1) };
+   for (int q = 0; q < 4; q++)
+      for (int y = 2; y < L / 2; y += 5)
+         for (int x = 2; x < L / 2; x += 5)
+            mirar(&b, (q & 1) * L / 2 + x, (q >> 1) * L / 2 + y, quiero[q]);
+   buffer_fin(&b);
+   buffer_fin(&vb);
+   vkDestroyPipeline(dev, p, NULL);
+   imagen_fin(&im);
+   return resultado("dinamico");
+}
+
+static int
+p_u8(void)
+{
+   struct img im = imagen(RGBA8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   VkPipeline p = tuberia(VK_NULL_HANDLE, true);
+   /* dos triángulos en una tira, separados por 0xff: el de arriba a la izquierda y el de abajo a la derecha */
+   struct buf vb = buffer(6 * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   const float v[6][4] = { { -1, -1, 0, 0.2f }, { 0, -1, 0, 0.2f }, { -1, 0, 0, 0.2f },
+                           { 1, 1, 0, 0.8f }, { 0, 1, 0, 0.8f }, { 1, 0, 0, 0.8f } };
+   memcpy(vb.p, v, sizeof(v));
+   struct buf ib = buffer(64, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+   const uint8_t idx[] = { 7, 0, 1, 2, 0xff, 3, 4, 5 };   /* el primero no cuenta (desplazamiento impar) */
+   memcpy(ib.p, idx, sizeof(idx));
+   VkCommandBuffer cb = empezar();
+   empezar_dinamico(cb, &im);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   bind_vb2(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 }, NULL, (VkDeviceSize[]){ 16 });
+   set_viewports(cb, 1, &(VkViewport){ 0, 0, L, L, 0, 1 });
+   set_scissors(cb, 1, &(VkRect2D){ { 0, 0 }, { L, L } });
+   set_cull(cb, VK_CULL_MODE_NONE);
+   set_front(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+   set_discard(cb, VK_FALSE);
+   set_depth_test(cb, VK_FALSE);
+   set_topology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+   set_restart(cb, VK_TRUE);
+   vkCmdBindIndexBuffer(cb, ib.b, 1, VK_INDEX_TYPE_UINT8_KHR);
+   vkCmdDrawIndexed(cb, 7, 1, 0, 0, 0);
+   struct buf b = acabar_dinamico(cb, &im);
+   terminar(cb);
+   mirar(&b, 3, 3, rgba(0.2f, 0.4f, 0.6f, 1));
+   mirar(&b, L - 4, L - 4, rgba(0.8f, 0.4f, 0.6f, 1));
+   mirar(&b, L - 4, 3, 0);
+   mirar(&b, 3, L - 4, 0);
+   buffer_fin(&b);
+   buffer_fin(&ib);
+   buffer_fin(&vb);
+   vkDestroyPipeline(dev, p, NULL);
+   imagen_fin(&im);
+   return resultado("u8");
+}
+
+static int
+p_sin_imagenes(void)
+{
+   struct img im = imagen(RGBA8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   VkRenderPass rp = render_pass(RGBA8, true);
+   VkPipeline p = tuberia(rp, false);
+   VkFramebuffer fb;
+   MIRA(vkCreateFramebuffer(dev, &(VkFramebufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .pNext = &(VkFramebufferAttachmentsCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO, .attachmentImageInfoCount = 1,
+           .pAttachmentImageInfos = &(VkFramebufferAttachmentImageInfo){
+              .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENT_IMAGE_INFO,
+              .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+              .width = L, .height = L, .layerCount = 1, .viewFormatCount = 1,
+              .pViewFormats = (VkFormat[]){ RGBA8 } } },
+        .flags = VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT, .renderPass = rp, .attachmentCount = 1,
+        .width = L, .height = L, .layers = 1 }, NULL, &fb));
+   struct buf vb = buffer(3 * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   const float v[3][4] = { { -1, -1, 0, 0.8f }, { 3, -1, 0, 0.8f }, { -1, 3, 0, 0.8f } };
+   memcpy(vb.p, v, sizeof(v));
+   VkCommandBuffer cb = empezar();
+   vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){ .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .pNext = &(VkRenderPassAttachmentBeginInfo){
+           .sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO, .attachmentCount = 1,
+           .pAttachments = &im.v },
+        .renderPass = rp, .framebuffer = fb, .renderArea = { { 0, 0 }, { L, L } }, .clearValueCount = 1,
+        .pClearValues = &(VkClearValue){ .color = { { 0, 0, 0, 0 } } } }, VK_SUBPASS_CONTENTS_INLINE);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdEndRenderPass(cb);
+   struct buf b = buffer(L * L * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   copiar_a_buffer(cb, im.i, b.b);
+   terminar(cb);
+   for (int y = 1; y < L; y += 6)
+      for (int x = 1; x < L; x += 6)
+         mirar(&b, x, y, rgba(0.8f, 0.4f, 0.6f, 1));
+   buffer_fin(&b);
+   buffer_fin(&vb);
+   vkDestroyFramebuffer(dev, fb, NULL);
+   vkDestroyPipeline(dev, p, NULL);
+   vkDestroyRenderPass(dev, rp, NULL);
+   imagen_fin(&im);
+   return resultado("sin_imagenes");
+}
+
+static int
+p_timeline(void)
+{
+   PFN_vkGetSemaphoreCounterValueKHR valor =
+      (PFN_vkGetSemaphoreCounterValueKHR)vkGetDeviceProcAddr(dev, "vkGetSemaphoreCounterValueKHR");
+   PFN_vkSignalSemaphoreKHR senal = (PFN_vkSignalSemaphoreKHR)vkGetDeviceProcAddr(dev, "vkSignalSemaphoreKHR");
+   PFN_vkWaitSemaphoresKHR esperar = (PFN_vkWaitSemaphoresKHR)vkGetDeviceProcAddr(dev, "vkWaitSemaphoresKHR");
+   VkSemaphore s;
+   MIRA(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){ .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &(VkSemaphoreTypeCreateInfo){ .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                               .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 1 } },
+        NULL, &s));
+   uint64_t x = 0;
+   MIRA(valor(dev, s, &x));
+   igual("inicial", x, 1);
+   MIRA(senal(dev, &(VkSemaphoreSignalInfo){ .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+        .semaphore = s, .value = 3 }));
+   MIRA(valor(dev, s, &x));
+   igual("CPU", x, 3);
+
+   /* la cola señala 5 */
+   const uint64_t cinco = 5;
+   MIRA(vkQueueSubmit(q, 1, &(VkSubmitInfo){ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = &(VkTimelineSemaphoreSubmitInfo){ .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+           .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &cinco },
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &s }, VK_NULL_HANDLE));
+   VkResult r = esperar(dev, &(VkSemaphoreWaitInfo){ .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1, .pSemaphores = &s, .pValues = &cinco }, 5000000000ull);
+   igual("espera 5", r, VK_SUCCESS);
+   MIRA(valor(dev, s, &x));
+   igual("cola", x, 5);
+
+   /* espera antes de la señal: el relleno espera a 7 (que pone la CPU después) y señala 8 */
+   struct buf b = buffer(256, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   uint32_t *p = b.p;
+   p[0] = 0;
+   VkCommandBuffer cb = empezar();
+   vkCmdFillBuffer(cb, b.b, 0, 4, 0x1234);
+   MIRA(vkEndCommandBuffer(cb));
+   VkFence f;
+   MIRA(vkCreateFence(dev, &(VkFenceCreateInfo){ .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }, NULL, &f));
+   const uint64_t siete = 7, ocho = 8;
+   MIRA(vkQueueSubmit(q, 1, &(VkSubmitInfo){ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = &(VkTimelineSemaphoreSubmitInfo){ .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+           .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &siete,
+           .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &ocho },
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &s,
+        .pWaitDstStageMask = (VkPipelineStageFlags[]){ VK_PIPELINE_STAGE_TRANSFER_BIT },
+        .commandBufferCount = 1, .pCommandBuffers = &cb, .signalSemaphoreCount = 1, .pSignalSemaphores = &s }, f));
+   igual("antes de 7", p[0], 0);
+   MIRA(senal(dev, &(VkSemaphoreSignalInfo){ .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+        .semaphore = s, .value = 7 }));
+   r = vkWaitForFences(dev, 1, &f, VK_TRUE, 5000000000ull);
+   igual("valla", r, VK_SUCCESS);
+   igual("relleno", p[0], 0x1234);
+   r = esperar(dev, &(VkSemaphoreWaitInfo){ .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1, .pSemaphores = &s, .pValues = &ocho }, 5000000000ull);
+   igual("espera 8", r, VK_SUCCESS);
+   MIRA(valor(dev, s, &x));
+   igual("final", x, 8);
+   MIRA(vkQueueWaitIdle(q));
+   vkDestroyFence(dev, f, NULL);
+   vkFreeCommandBuffers(dev, pool, 1, &cb);
+   buffer_fin(&b);
+   vkDestroySemaphore(dev, s, NULL);
+   return resultado("timeline");
+}
+
+static int
+p_reset(void)
+{
+   struct img im = imagen(RGBA8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   VkPipeline p = tuberia(VK_NULL_HANDLE, true);
+   VkQueryPool qp;
+   MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 2 }, NULL, &qp));
+   reset_query(dev, qp, 0, 2);
+   struct buf vb = buffer(3 * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   const float v[3][4] = { { -1, -1, 0, 0.8f }, { 3, -1, 0, 0.8f }, { -1, 3, 0, 0.8f } };
+   memcpy(vb.p, v, sizeof(v));
+   VkCommandBuffer cb = empezar();
+   empezar_dinamico(cb, &im);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   bind_vb2(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 }, NULL, (VkDeviceSize[]){ 16 });
+   set_viewports(cb, 1, &(VkViewport){ 0, 0, L, L, 0, 1 });
+   set_scissors(cb, 1, &(VkRect2D){ { 0, 0 }, { L, L } });
+   set_cull(cb, VK_CULL_MODE_NONE);
+   set_front(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+   set_discard(cb, VK_FALSE);
+   set_depth_test(cb, VK_FALSE);
+   set_topology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   set_restart(cb, VK_FALSE);
+   vkCmdBeginQuery(cb, qp, 0, 0);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdEndQuery(cb, qp, 0);
+   struct buf b = acabar_dinamico(cb, &im);
+   terminar(cb);
+   uint64_t r[2] = { 0 };
+   VkResult res = vkGetQueryPoolResults(dev, qp, 0, 1, sizeof(r), r, sizeof(r),
+                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+   igual("oclusión", res, VK_SUCCESS);
+   igual("muestras", r[0], L * L);
+   reset_query(dev, qp, 0, 1);
+   res = vkGetQueryPoolResults(dev, qp, 0, 1, sizeof(r), r, sizeof(r),
+                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   igual("tras reset", res, VK_NOT_READY);
+   igual("disponible", r[1], 0);
+   buffer_fin(&b);
+   buffer_fin(&vb);
+   vkDestroyQueryPool(dev, qp, NULL);
+   vkDestroyPipeline(dev, p, NULL);
+   imagen_fin(&im);
+   return resultado("reset");
+}
+
+int
+main(int argc, char **argv)
+{
+   api_version = VK_API_VERSION_1_1;
+   static const char *const ext[] = {
+      "VK_KHR_create_renderpass2", "VK_KHR_dynamic_rendering",
+      "VK_KHR_imageless_framebuffer", "VK_KHR_image_format_list", "VK_KHR_index_type_uint8",
+      "VK_KHR_timeline_semaphore", "VK_EXT_extended_dynamic_state", "VK_EXT_extended_dynamic_state2",
+      "VK_EXT_host_query_reset",
+   };
+   ext_dispositivo = ext;
+   n_ext_dispositivo = sizeof(ext) / sizeof(ext[0]);
+   VkPhysicalDeviceDynamicRenderingFeatures f_dr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = VK_TRUE };
+   VkPhysicalDeviceImagelessFramebufferFeatures f_if = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES, .pNext = &f_dr,
+      .imagelessFramebuffer = VK_TRUE };
+   VkPhysicalDeviceIndexTypeUint8FeaturesKHR f_u8 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR, .pNext = &f_if,
+      .indexTypeUint8 = VK_TRUE };
+   VkPhysicalDeviceTimelineSemaphoreFeatures f_tl = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .pNext = &f_u8,
+      .timelineSemaphore = VK_TRUE };
+   VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f_eds = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, .pNext = &f_tl,
+      .extendedDynamicState = VK_TRUE };
+   VkPhysicalDeviceExtendedDynamicState2FeaturesEXT f_eds2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT, .pNext = &f_eds,
+      .extendedDynamicState2 = VK_TRUE };
+   VkPhysicalDeviceHostQueryResetFeatures f_hqr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, .pNext = &f_eds2,
+      .hostQueryReset = VK_TRUE };
+   pnext_dispositivo = &f_hqr;
+   iniciar(&(VkPhysicalDeviceFeatures){ 0 });
+#define CARGA(v, n) v = (__typeof__(v))vkGetDeviceProcAddr(dev, n); if (!v) { fprintf(stderr, "sin %s\n", n); return 1; }
+   CARGA(begin_rendering, "vkCmdBeginRenderingKHR");
+   CARGA(end_rendering, "vkCmdEndRenderingKHR");
+   CARGA(set_cull, "vkCmdSetCullModeEXT");
+   CARGA(set_front, "vkCmdSetFrontFaceEXT");
+   CARGA(set_topology, "vkCmdSetPrimitiveTopologyEXT");
+   CARGA(set_viewports, "vkCmdSetViewportWithCountEXT");
+   CARGA(set_scissors, "vkCmdSetScissorWithCountEXT");
+   CARGA(set_discard, "vkCmdSetRasterizerDiscardEnableEXT");
+   CARGA(set_restart, "vkCmdSetPrimitiveRestartEnableEXT");
+   CARGA(set_depth_test, "vkCmdSetDepthTestEnableEXT");
+   CARGA(bind_vb2, "vkCmdBindVertexBuffers2EXT");
+   CARGA(reset_query, "vkResetQueryPoolEXT");
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl));
+#define SI(n) (argc < 2 || pedida(argc, argv, n))
+   int fallos = 0;
+   if (SI("dinamico")) fallos += p_dinamico();
+   if (SI("u8")) fallos += p_u8();
+   if (SI("sin_imagenes")) fallos += p_sin_imagenes();
+   if (SI("timeline")) fallos += p_timeline();
+   if (SI("reset")) fallos += p_reset();
+   printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
+   vkDestroyPipelineLayout(dev, pl, NULL);
+   acabar();
+   return fallos ? 1 : 0;
+}

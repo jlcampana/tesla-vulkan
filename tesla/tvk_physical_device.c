@@ -80,6 +80,21 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_shader_draw_parameters = true,
       .KHR_storage_buffer_storage_class = true,
       .KHR_variable_pointers = true,      /* sin las features: solo la extensión */
+      /* sueltas, de 1.2 y 1.3 (pruebas/extensiones.c) */
+      .KHR_create_renderpass2 = true,
+      .KHR_driver_properties = true,
+      .KHR_dynamic_rendering = true,
+      .KHR_image_format_list = true,
+      .KHR_imageless_framebuffer = true,
+      .KHR_index_type_uint8 = true,
+      .EXT_index_type_uint8 = true,
+      .KHR_separate_depth_stencil_layouts = true,
+      .KHR_shader_non_semantic_info = true,
+      .KHR_timeline_semaphore = true,     /* syncobj con timeline en nouveau */
+      .KHR_uniform_buffer_standard_layout = true,
+      .EXT_extended_dynamic_state = true,
+      .EXT_extended_dynamic_state2 = true,
+      .EXT_host_query_reset = true,
 #ifdef TVK_USE_WSI_PLATFORM
       .KHR_swapchain = true,
 #endif
@@ -118,8 +133,19 @@ tvk_get_device_features(struct vk_features *f)
       .transformFeedback = true,          /* xfb */
 
       /* Vulkan 1.1 */
-      .multiview = true,                  /* triangulo: multiview */
+      .multiview = true,                  /* geometria: multiview */
       .shaderDrawParameters = true,       /* triangulo: instancias (gl_BaseInstance, gl_DrawID) */
+
+      /* extensiones (pruebas/extensiones.c) */
+      .dynamicRendering = true,           /* dinamico */
+      .imagelessFramebuffer = true,       /* sin_imagenes */
+      .extendedDynamicState = true,       /* dinamico */
+      .extendedDynamicState2 = true,      /* dinamico: descarte, reinicio */
+      .timelineSemaphore = true,          /* timeline */
+      .hostQueryReset = true,             /* reset */
+      .indexTypeUint8 = true,             /* u8 */
+      .uniformBufferStandardLayout = true,
+      .separateDepthStencilLayouts = true,
    };
 }
 

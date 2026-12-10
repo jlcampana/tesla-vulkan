@@ -6,6 +6,8 @@
  */
 #include "tvk_private.h"
 
+#include "util/os_time.h"
+
 #include <string.h>
 
 #include "drm-uapi/nouveau_drm.h"
@@ -184,9 +186,14 @@ tvk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool, uint32_t firstQu
       volatile const uint32_t *seq = (const uint32_t *)q;
       bool avail = *seq == 1;
       if (!avail && (flags & VK_QUERY_RESULT_WAIT_BIT)) {
-         /* el envío es síncrono: si no está ya, como mucho falta que termine la GPU */
-         tvk_bo_wait(dev->fd, &pool->bo, false, false);
-         avail = *seq == 1;
+         /* el envío es síncrono: si no está ya, como mucho falta que termine la GPU; con la cola en su hilo
+          * (semáforos timeline esperando) puede que aún no se haya enviado, así que se reintenta un rato */
+         for (int t = 0; !avail && t < 5000; t++) {
+            tvk_bo_wait(dev->fd, &pool->bo, false, false);
+            avail = *seq == 1;
+            if (!avail)
+               os_time_sleep(1000);
+         }
       }
       if (!avail)
          result = VK_NOT_READY;

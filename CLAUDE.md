@@ -150,4 +150,10 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   descriptores → escrituras normales. Subgrupos de 1 invocación (nv50 no tiene vote/ballot; solo BASIC en cálculo):
   `tvk_lower_subgroup_instr`, que también baja gl_LocalInvocationIndex (el codegen no lo tiene) y va tras
   nir_lower_system_values. Pruebas `pruebas/v11.c` (shaders v11_* con --target-env vulkan1.1) y geometria `multiview`.
+  Extensiones sueltas (`pruebas/extensiones.c`): dynamic_rendering, imageless_framebuffer, create_renderpass2 (el
+  runtime), extended_dynamic_state 1 y 2 (todo el estado ya sale de dynamic_graphics_state en cada draw),
+  index_type_uint8 (ya estaba VB_ELEMENT_U8), host_query_reset, timeline_semaphore (syncobj con timeline de nouveau).
+  Envío THREADED_ON_DEMAND: el envío espera con la CPU, así que con una espera antes de la señal el runtime pasa la
+  cola a su hilo (con IMMEDIATE vkQueueSubmit se bloqueaba); por eso GetQueryPoolResults con WAIT reintenta un rato.
+  dynamic_rendering sin KHR_depth_stencil_resolve (que la especificación exige: falta resolver profundidad).
 
