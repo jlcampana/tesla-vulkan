@@ -133,6 +133,7 @@ tvk_get_device_features(struct vk_features *f)
       .shaderClipDistance = true,         /* estado: recorte */
       .shaderCullDistance = true,         /* estado: eliminacion */
       .imageCubeArray = true,             /* triangulo: cubo_array */
+      .textureCompressionBC = true,       /* triangulo: bc1; formatos: bc7, bc6h (BC6H/BC7 emulados) */
       .dualSrcBlend = true,               /* estado: doble_fuente */
       .alphaToOne = true,                 /* muestras: alfa_uno, alfa_uno_1 */
       .shaderImageGatherExtended = true,  /* triangulo: gather (desplazamiento calculado) */

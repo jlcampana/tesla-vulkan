@@ -3,6 +3,8 @@
  *   escribe el fragment shader escribe un valor (float, uint o int) en una imagen del formato
  *   borra   lo mismo con loadOp CLEAR
  *   vertices un atributo de vértice de cada formato, pasado al fragment shader y escrito en RGBA32F
+ *   bloques  BC7 (emulado) de 12×8 con 3×2 bloques de colores distintos, en un buffer con filas de 4 bloques y
+ *            desde la fila 1 de bloques, pasado a RGBA8 con BlitImage
  * Uso: VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./formatos [lee|escribe|borra|vertices [FORMATO]] */
 #include <vulkan/vulkan.h>
 
@@ -91,6 +93,12 @@ static const struct lee lee[] = {
    { V(A4R4G4B4_UNORM_PACK16), 2, F, { 0x8f03 }, { 1, 0, 0.2, 0.53333 }, 0.002 },
    { V(B4G4R4A4_UNORM_PACK16), 2, F, { 0x8f03 }, { 0, 1, 0.53333, 0.2 }, 0.002 },
    { V(R4G4B4A4_UNORM_PACK16), 2, F, { 0x8f03 }, { 0.53333, 1, 0, 0.2 }, 0.002 },
+   /* comprimidos (un bloque de 4×4 de un color): BC7 modo 6 y BC6H modo 11 hechos a mano; BC6H/BC7 van
+    * emulados (descomprimidos con la CPU al subir) */
+   { V(BC7_UNORM_BLOCK), 16, F, { 0x04102040, 0x7ffe4082 }, { 0.50196, 0.25098, 0.12549, 0.99608 }, 0.003 },
+   { V(BC7_SRGB_BLOCK), 16, F, { 0x04102040, 0x7ffe4082 }, { 0.21586, 0.05127, 0.01444, 0.99608 }, 0.01 },
+   { V(BC6H_UFLOAT_BLOCK), 16, F, { 0x00e73de3, 0x0039cf78 }, { 1, 0.5, 0, 1 }, 0.01 },
+   { V(BC6H_SFLOAT_BLOCK), 16, F, { 0x00739ee3, 0x001ce7b8 }, { 0.99, 0.508, 0, 1 }, 0.01 },
 };
 
 /* Escritura y borrado: el valor (bits de float, uint o int) y los bpp bytes que deben quedar */
@@ -114,7 +122,8 @@ p_lee(const struct lee *e)
    /* el texel (1,1) con el valor; los demás con basura, para ver si se lee otro */
    for (int i = 0; i < L * L; i++)
       memset((char *)sube.p + i * e->bpp, i == L + 1 ? 0 : 0xa5, e->bpp);
-   memcpy((char *)sube.p + (L + 1) * e->bpp, e->texel, e->bpp);
+   const bool bc = !strncmp(e->n, "BC", 2);   /* comprimido: la imagen de 4×4 es un solo bloque */
+   memcpy((char *)sube.p + (bc ? 0 : L + 1) * e->bpp, e->texel, e->bpp);
    memset(baja.p, 0x55, L * L * 16);
 
    VkSampler smp;
@@ -357,10 +366,80 @@ p_vertices(const struct lee *e)
    return mal;
 }
 
+/* bloque BC7 de modo 6 de un solo color (7 bits por canal + bit p = 0) */
+static void
+bc7_color(uint32_t b[4], uint32_t r, uint32_t g, uint32_t bl, uint32_t a)
+{
+   uint64_t lo = 1u << 6;
+   const uint32_t c[8] = { r, r, g, g, bl, bl, a, a };
+   for (int i = 0; i < 8; i++)
+      lo |= (uint64_t)(c[i] & 0x7f) << (7 + 7 * i);
+   b[0] = (uint32_t)lo;
+   b[1] = (uint32_t)(lo >> 32);
+   b[2] = b[3] = 0;
+}
+
+static int
+p_bloques(void)
+{
+   const VkFormat bc = VK_FORMAT_BC7_UNORM_BLOCK;
+   if (!soporta(bc, VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
+      printf("bloques MAL: BC7 sin BLIT_SRC\n");
+      return 1;
+   }
+   struct img t = imagen_wh(bc, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 12, 8);
+   struct img d = imagen_wh(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 12, 8);
+   /* buffer: filas de 4 bloques (16 texels), la imagen empieza en la fila de bloques 1; basura en lo demás */
+   struct buf sube = buffer(4 * 3 * 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   struct buf baja = buffer(12 * 8 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   memset(sube.p, 0xa5, 4 * 3 * 16);
+   uint32_t col[2][3];
+   for (int by = 0; by < 2; by++)
+      for (int bx = 0; bx < 3; bx++) {
+         const uint32_t r = 0x10 * (bx + 1), g = 0x20 * (by + 1), b = 0x7f - 0x10 * bx, a = 0x7f;
+         col[by][bx] = (r << 1) | (g << 1) << 8 | (b << 1) << 16 | (a << 1) << 24;
+         bc7_color((uint32_t *)sube.p + ((by + 1) * 4 + bx) * 4, r, g, b, a);
+      }
+   VkCommandBuffer cb = empezar();
+   barrera(cb, t.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   vkCmdCopyBufferToImage(cb, sube.b, t.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){
+                          .bufferOffset = 4 * 16, .bufferRowLength = 16,
+                          .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { 12, 8, 1 } });
+   barrera(cb, t.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   barrera(cb, d.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   vkCmdBlitImage(cb, t.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                  &(VkImageBlit){ .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                  .srcOffsets = { { 0, 0, 0 }, { 12, 8, 1 } },
+                                  .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                  .dstOffsets = { { 0, 0, 0 }, { 12, 8, 1 } } }, VK_FILTER_NEAREST);
+   barrera(cb, d.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   vkCmdCopyImageToBuffer(cb, d.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, baja.b, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { 12, 8, 1 } });
+   terminar(cb);
+   int mal = 0;
+   const uint32_t *px = baja.p;
+   for (int y = 0; y < 8 && !mal; y++)
+      for (int x = 0; x < 12; x++)
+         if (px[y * 12 + x] != col[y / 4][x / 4]) {
+            printf("bloques MAL: (%d,%d) = %08x, quería %08x\n", x, y, px[y * 12 + x], col[y / 4][x / 4]);
+            mal = 1;
+            break;
+         }
+   if (!mal)
+      printf("bloques bien\n");
+   buffer_fin(&sube);
+   buffer_fin(&baja);
+   imagen_fin(&t);
+   imagen_fin(&d);
+   return mal;
+}
+
 int
 main(int argc, char **argv)
 {
-   iniciar(NULL);
+   iniciar(&(VkPhysicalDeviceFeatures){ .textureCompressionBC = VK_TRUE });
 
    /* (aquí y no global: FL no es una constante) */
    const struct esc esc[] = {
@@ -426,6 +505,9 @@ main(int argc, char **argv)
    for (unsigned i = 0; i < sizeof(vtx) / sizeof(vtx[0]); i++)
       if ((!solo || !strcmp(solo, "vertices")) && (!fmt || !strcmp(fmt, vtx[i].n)))
          fallos += p_vertices(&vtx[i]);
+
+   if (!solo || !strcmp(solo, "bloques"))
+      fallos += p_bloques();
 
    acabar();
    printf("RESULTADO: %s (%d fallos)\n", fallos ? "hay fallos" : "todo bien", fallos);

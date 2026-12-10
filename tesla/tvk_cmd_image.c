@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
+#include "util/log.h"
 
 #include "util/u_math.h"
 #include "vk_format.h"
@@ -209,6 +210,38 @@ tvk_copia_zs_partido(struct tvk_cmd_buffer *cmd, struct tvk_image *img, const st
       tvk_m2mf_rect(cmd, &ir, &tr, 4, w, h);
 }
 
+/* BC6H/BC7 emulados: los bloques del buffer se descomprimen con la CPU al enviar (TVK_IND_DECODE, cuando la
+ * gráfica ya acabó lo anterior) en la memoria de subida, y de ahí van a la imagen como un formato sin comprimir */
+static void
+tvk_subir_emulado(struct tvk_cmd_buffer *cmd, struct tvk_image *img, const struct tvk_buffer *buf,
+                  const VkBufferImageCopy2 *region, uint32_t layer, uint32_t l)
+{
+   const uint32_t w = region->imageExtent.width, h = region->imageExtent.height;
+   const uint32_t bw = DIV_ROUND_UP(w, 4), bh = DIV_ROUND_UP(h, 4);
+   const uint32_t row = DIV_ROUND_UP(region->bufferRowLength ? region->bufferRowLength : w, 4);
+   const uint32_t rows = DIV_ROUND_UP(region->bufferImageHeight ? region->bufferImageHeight : h, 4);
+   const uint32_t cpp = img->fmt->bpp, dpitch = bw * 4 * cpp;
+   struct tvk_bo *bo;
+   uint32_t off;
+   void *map;
+   if (tvk_cmd_upload(cmd, dpitch * bh * 4, 256, &bo, &off, &map) != VK_SUCCESS)
+      return;
+   struct tvk_cmd_indirect ind = {
+      .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
+      .ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
+      .kind = TVK_IND_DECODE,
+      .bo = &buf->mem->bo,
+      .offset = buf->offset + region->bufferOffset + (uint64_t)row * rows * 16 * l,
+      .stride = row * 16,
+      .dec = { img->vk.format, bw, bh, map, dpitch },
+   };
+   util_dynarray_append(&cmd->indirect, ind);
+   struct tvk_rect src = { .base = bo->offset + off, .pitch = dpitch }, dst;
+   tvk_image_rect(img, region->imageSubresource.mipLevel, layer, region->imageOffset.x, region->imageOffset.y,
+                  &dst);
+   tvk_m2mf_rect(cmd, &dst, &src, cpp, w, h);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2 *pInfo)
 {
@@ -225,6 +258,10 @@ tvk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIma
       for (uint32_t l = 0; l < layers; l++) {
          if (tvk_zs_partido(img, sub->aspectMask)) {
             tvk_copia_zs_partido(cmd, img, buf, region, first + l, l, false);
+            continue;
+         }
+         if (img->fmt->flags & TVK_FMT_EMUL) {
+            tvk_subir_emulado(cmd, img, buf, region, first + l, l);
             continue;
          }
          struct tvk_rect src, dst;
@@ -247,6 +284,11 @@ tvk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuff
 
    tvk_cmd_ref_bo(cmd, &img->mem->bo, false);
    tvk_cmd_ref_bo(cmd, &buf->mem->bo, true);
+   if (img->fmt->flags & TVK_FMT_EMUL) {
+      /* habría que volver a comprimir: no se hace (y lo descomprimido no cabe en el buffer) */
+      mesa_logw_once("tesla: CopyImageToBuffer desde BC6H/BC7 (emulados) no se hace");
+      return;
+   }
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkBufferImageCopy2 *region = &pInfo->pRegions[r];
       const VkImageSubresourceLayers *sub = &region->imageSubresource;
@@ -284,6 +326,11 @@ tvk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
 
    tvk_cmd_ref_bo(cmd, &src->mem->bo, false);
    tvk_cmd_ref_bo(cmd, &dst->mem->bo, true);
+   if ((src->fmt->flags ^ dst->fmt->flags) & TVK_FMT_EMUL) {
+      /* bloques en bruto entre un BC6H/BC7 emulado (descomprimido) y un formato sin comprimir: no se puede */
+      mesa_logw_once("tesla: CopyImage entre BC6H/BC7 (emulados) y otro formato no se hace");
+      return;
+   }
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkImageCopy2 *region = &pInfo->pRegions[r];
       /* 3D ↔ 2D array: las rebanadas se corresponden con las capas */

@@ -110,6 +110,7 @@ struct tvk_mem_type {
 #define TVK_FMT_STENCIL (1 << 5)
 #define TVK_FMT_SRGB    (1 << 6)
 #define TVK_FMT_INT     (1 << 7)   /* UINT/SINT: sin filtro lineal ni mezcla */
+#define TVK_FMT_EMUL    (1 << 8)   /* BC6H/BC7: en memoria descomprimido; se descomprime al subir con la CPU */
 
 struct tvk_format {
    VkFormat vk;
@@ -664,6 +665,7 @@ enum tvk_indirect_kind {
    TVK_IND_DRAW,             /* draws o dispatch con argumentos en memoria */
    TVK_IND_XFB,              /* BeginTransformFeedback: desplazamientos de los contadores */
    TVK_IND_BYTE_COUNT,       /* DrawIndirectByteCount: vértices = (contador − count) / stride */
+   TVK_IND_DECODE,           /* BC6H/BC7 emulados: descomprimir bloques del buffer en la memoria de subida */
 };
 
 struct tvk_cmd_indirect {
@@ -681,6 +683,12 @@ struct tvk_cmd_indirect {
    uint32_t count, stride;   /* con count_bo, count es el máximo */
    struct tvk_bo *count_bo;  /* DrawIndirectCount: el número de draws está en memoria */
    uint64_t count_offset;
+   struct {                  /* TVK_IND_DECODE: bloques en bo + offset (paso entre filas de bloques: stride) */
+      VkFormat format;
+      uint32_t bw, bh;       /* bloques */
+      void *dst;             /* texels descomprimidos (paso dpitch) */
+      uint32_t dpitch;
+   } dec;
 };
 
 void tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d);

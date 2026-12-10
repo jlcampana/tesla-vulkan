@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
+
+#include "util/format/u_format_bptc.h"
+#include "util/half_float.h"
 #include "vk_pipeline_cache.h"
 
 #include <errno.h>
@@ -217,6 +220,43 @@ tvk_run_range(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struct t
    return ret;
 }
 
+/* BC6H/BC7 emulados: bloques → RGBA8 (BC7) o RGBA16F (BC6H, con alfa 1) */
+static void
+tvk_decodificar(const struct tvk_cmd_indirect *ind, const uint8_t *src)
+{
+   const uint32_t w = ind->dec.bw * 4, h = ind->dec.bh * 4;
+   switch (ind->dec.format) {
+   case VK_FORMAT_BC7_UNORM_BLOCK:
+   case VK_FORMAT_BC7_SRGB_BLOCK:
+      /* sRGB: los mismos bytes (la conversión la hace la textura) */
+      util_format_bptc_rgba_unorm_unpack_rgba_8unorm(ind->dec.dst, ind->dec.dpitch, src, ind->stride, w, h);
+      break;
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK: {
+      float *f = malloc((size_t)w * 4 * sizeof(float) * 4);   /* 4 filas de texels */
+      if (!f)
+         return;
+      for (uint32_t by = 0; by < ind->dec.bh; by++) {
+         if (ind->dec.format == VK_FORMAT_BC6H_SFLOAT_BLOCK)
+            util_format_bptc_rgb_float_unpack_rgba_float(f, w * 16, src + (size_t)by * ind->stride,
+                                                         ind->stride, w, 4);
+         else
+            util_format_bptc_rgb_ufloat_unpack_rgba_float(f, w * 16, src + (size_t)by * ind->stride,
+                                                          ind->stride, w, 4);
+         for (uint32_t y = 0; y < 4; y++) {
+            uint16_t *d = (uint16_t *)((uint8_t *)ind->dec.dst + (size_t)(by * 4 + y) * ind->dec.dpitch);
+            for (uint32_t i = 0; i < w * 4; i++)
+               d[i] = _mesa_float_to_half(f[y * w * 4 + i]);
+         }
+      }
+      free(f);
+      break;
+   }
+   default:
+      break;
+   }
+}
+
 /* Draw indirecto: la gráfica ya acabó lo anterior; se leen los argumentos y se mandan los draws */
 static int
 tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struct tvk_cmd_indirect *ind)
@@ -257,6 +297,11 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    bool mapped = bo->map != NULL;
    if (!mapped && (ret = tvk_bo_map(dev->fd, bo)))
       return ret;
+
+   if (ind->kind == TVK_IND_DECODE) {
+      tvk_decodificar(ind, (const uint8_t *)bo->map + ind->offset);
+      goto out;
+   }
 
    struct tvk_cmd_buffer *tmp = calloc(1, sizeof(*tmp));
    if (!tmp) {

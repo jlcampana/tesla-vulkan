@@ -159,6 +159,16 @@ static const struct tvk_format tvk_formats[] = {
    BC(BC5_UNORM_BLOCK, 16, DXN2, UNORM, R, G, ZERO, ONE_FLOAT, 0),
    BC(BC5_SNORM_BLOCK, 16, DXN2, SNORM, R, G, ZERO, ONE_FLOAT, 0),
 #undef BC
+   /* BC6H y BC7 (sin ellos no hay textureCompressionBC): emulados, descomprimidos en memoria (RGBA16F y RGBA8;
+    * el formato de superficie es para que el motor 2D los lea en BlitImage) */
+   { VK_FORMAT_BC7_UNORM_BLOCK, 4, 0x70, G80_SURFACE_FORMAT_RGBA8_UNORM, C(A8B8G8R8, UNORM, R, G, B, A), 0,
+     TX | TVK_FMT_EMUL, 0 },
+   { VK_FORMAT_BC7_SRGB_BLOCK, 4, 0x70, G80_SURFACE_FORMAT_RGBA8_SRGB, C(A8B8G8R8, UNORM, R, G, B, A), 0,
+     TX | TVK_FMT_SRGB | TVK_FMT_EMUL, 0 },
+   { VK_FORMAT_BC6H_UFLOAT_BLOCK, 8, 0x70, G80_SURFACE_FORMAT_RGBA16_FLOAT,
+     C(R16_G16_B16_A16, FLOAT, R, G, B, ONE_FLOAT), 0, TX | TVK_FMT_EMUL, 0 },
+   { VK_FORMAT_BC6H_SFLOAT_BLOCK, 8, 0x70, G80_SURFACE_FORMAT_RGBA16_FLOAT,
+     C(R16_G16_B16_A16, FLOAT, R, G, B, ONE_FLOAT), 0, TX | TVK_FMT_EMUL, 0 },
 
    /* profundidad: cada una con su tipo de memoria */
    { VK_FORMAT_D16_UNORM, 2, 0x6c, G80_ZETA_FORMAT_Z16_UNORM,
@@ -279,7 +289,7 @@ tvk_format_features(const struct tvk_format *f, bool linear)
    /* profundidad solo en mosaico; color lineal sí se puede dibujar (sin profundidad) */
    if ((f->flags & TVK_FMT_ZS) && !linear)
       feat |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
-   if (((f->flags & TVK_FMT_ZS) || f->blk) && linear)
+   if (((f->flags & (TVK_FMT_ZS | TVK_FMT_EMUL)) || f->blk) && linear)
       feat = 0;
    /* BlitImage con el motor 2D: en mosaico, formatos que entiende (los de profundidad, copia en bruto) */
    if (!linear && (f->flags & TVK_FMT_TEX) && !(f->flags & TVK_FMT_INT)) {
@@ -304,7 +314,7 @@ tvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
    VkFormatFeatureFlags2 opt = tvk_format_features(f, false);
    VkFormatFeatureFlags2 buf = (f && (f->flags & TVK_FMT_VTX)) ?
                                VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT : 0;
-   if (f && (f->flags & TVK_FMT_TEX) && !(f->flags & TVK_FMT_ZS) && !f->blk)
+   if (f && (f->flags & TVK_FMT_TEX) && !(f->flags & (TVK_FMT_ZS | TVK_FMT_EMUL)) && !f->blk)
       buf |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
    buf |= tvk_storage_features(f, false);
 

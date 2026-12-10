@@ -16,7 +16,7 @@ Vulkan 1.1 (anunciado; sin conformidad). Funciona `vkcube` (Wayland), unos 90 fo
 - **Probado**: memoria (VRAM, GART, mapeable por la BAR, un tipo por cada «kind» de mosaico), buffers, copias y
   rellenos (M2MF), shaders de cálculo, imágenes 2D en mosaico, texturas y samplers (también separados e
   inmutables), texel buffers uniformes, render passes, command buffers secundarios (también dentro de una consulta empezada en el primario), dibujado con y sin índices,
-  texturas 1D, 2D, arrays, cubos y 3D, texturas comprimidas BC1–BC5 (DXT; BC6H/BC7 no los tiene Tesla), instancias (con `firstInstance`, `gl_InstanceIndex`, `gl_VertexIndex`), draws indirectos (resueltos por la CPU, también `DrawIndirectCount`),
+  texturas 1D, 2D, arrays, cubos y 3D, texturas comprimidas BC1–BC5 (DXT) y BC6H/BC7 emulados (`textureCompressionBC`: Tesla no los tiene; se descomprimen con la CPU al subirlos y se guardan como RGBA16F o RGBA8), instancias (con `firstInstance`, `gl_InstanceIndex`, `gl_VertexIndex`), draws indirectos (resueltos por la CPU, también `DrawIndirectCount`),
   profundidad, plantilla (stencil), mezcla, eliminación de caras, UBO, constantes de empuje, consultas de oclusión
   y de tiempo, `BlitImage` (motor 2D, con escala, conversión de formato y espejo), `ClearColorImage`, eventos,
   `DispatchIndirect`, presentación en Wayland (copia a buffer lineal + dma-buf). Formatos: color de 8, 16 y 32 bits

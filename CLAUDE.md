@@ -73,8 +73,13 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   `tvk_emit_dispatch`); calculo.c `indirecto` con los argumentos escritos por la GPU. Pruebas mezcla, plantilla
   (D24S8) y consultas (oclusión = 1024 muestras exactas, marcas de tiempo crecientes).
   Comprimidos BC1–BC5 (`fmt->blk` = 4; bpp por bloque, kind 0x70): disposición, copias y subresource layout en
-  bloques (`tvk_fmt_blocks`); solo en mosaico. BC6H/BC7 son de Fermi (nv50_formats: uso `t` = 0 en nv50), así que
-  `textureCompressionBC` sigue apagado. Prueba bc1.
+  bloques (`tvk_fmt_blocks`); solo en mosaico. BC6H/BC7 son de Fermi (nv50_formats: uso `t` = 0 en nv50): van
+  emulados (`TVK_FMT_EMUL`, blk = 0): la imagen guarda RGBA8 (BC7, sRGB con TVK_FMT_SRGB) o RGBA16F (BC6H, alfa 1) y
+  CopyBufferToImage pone una parada `TVK_IND_DECODE` que descomprime con util/format/u_format_bptc en la memoria de
+  subida (tvk_decodificar en tvk_device.c) y luego M2MF a la imagen. Sin CopyImageToBuffer desde ellos ni CopyImage con
+  otro formato (aviso y nada); CopyImage entre dos emulados sí. Con eso `textureCompressionBC` está encendido (DXVK
+  1.10 lo exige). Pruebas bc1 (triangulo), formatos lee BC6H/BC7 y formatos bloques (3×2 bloques, rowLength y
+  offset, BlitImage a RGBA8).
   Tabla de formatos ampliada con nv50_formats.c (enteros sin filtro lineal, mezcla ni blit: `TVK_FMT_INT`; swizzle
   ONE → ONE_INT en enteros). `pruebas/formatos.c` (lee/escribe/borra/vertices, un formato por línea). A2B10G10R10_SNORM
   como textura sale UNORM en el hardware: solo vértice.
