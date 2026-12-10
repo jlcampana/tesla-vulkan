@@ -1267,6 +1267,27 @@ tvk_emit_xfb_offset(struct tvk_cmd_buffer *cmd, unsigned b, uint32_t offset)
    tvk_cmd_1(cmd, S3D, NVA0_3D_STRMOUT_OFFSET(b), offset);
 }
 
+/* VK_EXT_primitives_generated_query: el contador GENERATED_PRIMITIVES solo cuenta con STRMOUT_ENABLE, así que
+ * sin XFB activo se enciende con los 4 buffers de tamaño 0 (no se escribe nada) */
+void
+tvk_xfb_contar(struct tvk_cmd_buffer *cmd, bool on)
+{
+   cmd->gfx.xfb.contar = on;
+   if (cmd->gfx.xfb.active)
+      return;
+   tvk_cmd_1(cmd, S3D, NV50_3D_STRMOUT_ENABLE, 0);
+   if (!on)
+      return;
+   tvk_cmd_1(cmd, S3D, NV50_3D_STRMOUT_BUFFERS_CTRL,
+             NV50_3D_STRMOUT_BUFFERS_CTRL_INTERLEAVED | NVA0_3D_STRMOUT_BUFFERS_CTRL_LIMIT_MODE_OFFSET);
+   for (unsigned b = 0; b < 4; b++) {
+      uint32_t *p = tvk_cmd_mthd(cmd, S3D, NV50_3D_STRMOUT_ADDRESS_HIGH(b), 4);
+      p[0] = p[1] = p[2] = p[3] = 0;
+   }
+   tvk_cmd_1(cmd, S3D, NV50_3D_STRMOUT_PARAMS_LATCH, 1);
+   tvk_cmd_1(cmd, S3D, NV50_3D_STRMOUT_ENABLE, 1);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
                                  uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
@@ -1349,6 +1370,8 @@ tvk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCoun
    }
    tvk_cmd_1(cmd, S3D, NV50_3D_STRMOUT_ENABLE, 0);
    cmd->gfx.xfb.active = false;
+   if (cmd->gfx.xfb.contar)
+      tvk_xfb_contar(cmd, true);
    if (n) {
       tvk_cmd_serialize(cmd);
       for (unsigned i = 0; i < n; i++)

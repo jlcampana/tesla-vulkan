@@ -100,6 +100,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_host_query_reset = true,
+      .EXT_primitives_generated_query = true, /* xfb: generadas */
 #ifdef TVK_USE_WSI_PLATFORM
       .KHR_swapchain = true,
 #endif
@@ -152,6 +153,8 @@ tvk_get_device_features(struct vk_features *f)
       .samplerMirrorClampToEdge = true,   /* estado: espejo */
       .hostQueryReset = true,             /* reset */
       .indexTypeUint8 = true,             /* u8 */
+      .primitivesGeneratedQuery = true,   /* xfb: generadas */
+      .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */
       .vertexAttributeInstanceRateZeroDivisor = true, /* divisor: 0 → UINT32_MAX */
       .uniformBufferStandardLayout = true,

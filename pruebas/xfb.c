@@ -11,6 +11,7 @@
  *   geometria     captura desde un shader de geometría
  *   consulta      consultas de XFB (escritas, necesarias): sin límite y con el buffer de limite;
  *                 con GetQueryPoolResults y con CmdCopyQueryPoolResults
+ *   generadas     VK_EXT_primitives_generated_query: con descarte, dibujando, con GS y con una captura dentro
  * SPDX-License-Identifier: MIT
  */
 #define L 64
@@ -507,14 +508,96 @@ p_consulta(void)
    return resultado("consulta");
 }
 
+static int
+p_generadas(void)
+{
+   struct destino d = destino();
+   VkPipeline pd = tuberia_x(SPV(xfb_vert), NULL, 0, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, d.rp);
+   VkPipeline pr = tuberia_x(SPV(xfb_vert), NULL, 0, SPV(geo_frag), VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false,
+                             d.rp);
+   VkPipeline pg = tuberia_x(SPV(geo_vert), SPV(xfb_geom), NULL, 0, VK_PRIMITIVE_TOPOLOGY_POINT_LIST, true, d.rp);
+   const float pts[2][4] = { { 0.25f, -0.5f, 0, 0.3f }, { -0.75f, 0.5f, 0, 0.6f } };
+   struct buf vb = vertices(), vp = buffer(sizeof(pts), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT), x = xbuf(256);
+   memcpy(vp.p, pts, sizeof(pts));
+   struct buf cop = buffer(4 * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   struct buf img = buffer(L * L * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   memset(cop.p, 0xcd, 4 * 8);
+   VkQueryPool qp;
+   MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT, .queryCount = 4 }, NULL, &qp));
+   VkCommandBuffer cb = empezar();
+   vkCmdResetQueryPool(cb, qp, 0, 4);
+   empezar_rp(cb, &d);
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
+   /* 0: descarte, 2 triángulos */
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pd);
+   vkCmdBeginQuery(cb, qp, 0, 0);
+   vkCmdDraw(cb, 6, 1, 0, 0);
+   vkCmdEndQuery(cb, qp, 0);
+   /* 1: dibujando el triángulo de abajo a la izquierda (y tiene que pintarse) */
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr);
+   vkCmdBeginQuery(cb, qp, 1, 0);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdEndQuery(cb, qp, 1);
+   /* 2: GS que hace un triángulo de cada uno de 2 puntos */
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pg);
+   vkCmdBindVertexBuffers(cb, 0, 1, &vp.b, (VkDeviceSize[]){ 0 });
+   vkCmdBeginQuery(cb, qp, 2, 0);
+   vkCmdDraw(cb, 2, 1, 0, 0);
+   vkCmdEndQuery(cb, qp, 2);
+   /* 3: captura de verdad dentro de la consulta (2 triángulos) y después otro draw sin captura (1) */
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pd);
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
+   vkCmdBeginQuery(cb, qp, 3, 0);
+   bind_xfb(cb, 0, 1, &x.b, (VkDeviceSize[]){ 0 }, NULL);
+   begin_xfb(cb, 0, 0, NULL, NULL);
+   vkCmdDraw(cb, 6, 1, 0, 0);
+   end_xfb(cb, 0, 0, NULL, NULL);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdEndQuery(cb, qp, 3);
+   vkCmdEndRenderPass(cb);
+   copiar_a_buffer(cb, d.img.i, img.b);
+   vkCmdCopyQueryPoolResults(cb, qp, 0, 4, cop.b, 0, 8, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   terminar(cb);
+   uint64_t r[4];
+   MIRA(vkGetQueryPoolResults(dev, qp, 0, 4, sizeof(r), r, 8, VK_QUERY_RESULT_64_BIT));
+   const uint32_t *c = cop.p;
+   const uint64_t quiero[4] = { 2, 1, 2, 3 };
+   for (int q = 0; q < 4; q++)
+      if (r[q] != quiero[q] || c[2 * q] != quiero[q] || c[2 * q + 1] != 1)
+         FALLO("consulta %d: %llu (copia %u, lista %u), quería %llu", q, (unsigned long long)r[q], c[2 * q],
+               c[2 * q + 1], (unsigned long long)quiero[q]);
+   for (int i = 0; i < 6; i++)
+      mirar_vertice((const float *)x.p + 6 * i, i, "captura");
+   mirar_sentinela(&x, 6 * 24, 256);
+   const uint32_t *px = img.p;
+   if ((px[(L / 4) * L + L / 4] >> 24) != 0xff || px[(3 * L / 4) * L + 3 * L / 4] != 0)
+      FALLO("dibujo: dentro %08x, fuera %08x", px[(L / 4) * L + L / 4], px[(3 * L / 4) * L + 3 * L / 4]);
+   vkDestroyQueryPool(dev, qp, NULL);
+   vkDestroyPipeline(dev, pd, NULL);
+   vkDestroyPipeline(dev, pr, NULL);
+   vkDestroyPipeline(dev, pg, NULL);
+   buffer_fin(&cop);
+   buffer_fin(&img);
+   buffer_fin(&x);
+   buffer_fin(&vp);
+   buffer_fin(&vb);
+   destino_fin(&d);
+   return resultado("generadas");
+}
+
 int
 main(int argc, char **argv)
 {
-   static const char *const ext[] = { "VK_EXT_transform_feedback" };
+   static const char *const ext[] = { "VK_EXT_transform_feedback", "VK_EXT_primitives_generated_query" };
+   VkPhysicalDevicePrimitivesGeneratedQueryFeaturesEXT pg = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVES_GENERATED_QUERY_FEATURES_EXT,
+      .primitivesGeneratedQuery = VK_TRUE, .primitivesGeneratedQueryWithRasterizerDiscard = VK_TRUE };
    VkPhysicalDeviceTransformFeedbackFeaturesEXT xf = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT, .transformFeedback = VK_TRUE };
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT, .pNext = &pg,
+      .transformFeedback = VK_TRUE };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 1;
+   n_ext_dispositivo = 2;
    pnext_dispositivo = &xf;
    iniciar(&(VkPhysicalDeviceFeatures){ .geometryShader = VK_TRUE });
    bind_xfb = (PFN_vkCmdBindTransformFeedbackBuffersEXT)
@@ -540,6 +623,7 @@ main(int argc, char **argv)
    if (SI("con_raster")) fallos += p_con_raster();
    if (SI("geometria")) fallos += p_geometria();
    if (SI("consulta")) fallos += p_consulta();
+   if (SI("generadas")) fallos += p_generadas();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyPipelineLayout(dev, pl, NULL);
    acabar();

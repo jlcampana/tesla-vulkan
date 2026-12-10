@@ -6,6 +6,8 @@
  * con COUNTER_RESET y al terminar se escriben con la forma de 64 bits ({ valor de 64 bits, tiempo }) en +16 y
  * +32; luego una valla corta (solo la secuencia) en +0. Así el resultado es el valor final, sin restas, y
  * CmdCopyQueryPoolResults lo copia con M2MF.
+ * Primitivas generadas (VK_EXT_primitives_generated_query, 32 bytes): solo el contador GENERATED_PRIMITIVES en
+ * +16 (el mismo que la consulta de XFB: si las dos están activas a la vez, la que empieza después lo pone a 0).
  * Estadísticas del pipeline (160 bytes): igual, con los 8 contadores de nv50 en +16 + 16·i; las invocaciones de
  * cálculo (sin contador) en +144, copiadas al acabar desde un contador del command buffer (cmd->stat); la
  * teselación no existe y da 0.
@@ -65,6 +67,9 @@ query_values(const struct tvk_query_pool *pool, uint32_t *n, uint32_t off[11], b
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       *n = 2, off[0] = 16, off[1] = 32, *is64 = true;   /* escritas, necesarias */
       break;
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+      *n = 1, off[0] = 16, *is64 = true;
+      break;
    default:
       *n = 1, off[0] = 4, *is64 = false;
       break;
@@ -82,7 +87,8 @@ tvk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    if (pCreateInfo->queryType != VK_QUERY_TYPE_OCCLUSION &&
        pCreateInfo->queryType != VK_QUERY_TYPE_TIMESTAMP &&
        pCreateInfo->queryType != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT &&
-       pCreateInfo->queryType != VK_QUERY_TYPE_PIPELINE_STATISTICS)
+       pCreateInfo->queryType != VK_QUERY_TYPE_PIPELINE_STATISTICS &&
+       pCreateInfo->queryType != VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT)
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT, "tipo de consulta %d sin hacer",
                        pCreateInfo->queryType);
 
@@ -91,7 +97,8 @@ tvk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    pool->stride = pCreateInfo->queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 48 :
-                  pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS ? 160 : 16;
+                  pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS ? 160 :
+                  pCreateInfo->queryType == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ? 32 : 16;
    uint64_t size = align64((uint64_t)pCreateInfo->queryCount * pool->stride, 4096);
    if (tvk_bo_new(dev->fd, size, 0x1000, NOUVEAU_GEM_DOMAIN_GART, 0, 0, &pool->bo) ||
        tvk_bo_map(dev->fd, &pool->bo)) {
@@ -181,6 +188,9 @@ tvk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool
    } else if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
       tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, NV50_3D_COUNTER_RESET_TRANSFORM_FEEDBACK);
       tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, NV50_3D_COUNTER_RESET_GENERATED_PRIMITIVES);
+   } else if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) {
+      tvk_xfb_contar(cmd, true);
+      tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, NV50_3D_COUNTER_RESET_GENERATED_PRIMITIVES);
    } else if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
       for (unsigned i = 0; i < 8; i++)
          tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, stat_reset[i]);
@@ -209,6 +219,10 @@ tvk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, 
       query_get(cmd, pool, query, 16, 0x05805002);   /* primitivas escritas */
       query_get(cmd, pool, query, 32, 0x06805002);   /* primitivas generadas */
       query_get(cmd, pool, query, 0, 0x00005010);    /* valla: la secuencia */
+   } else if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) {
+      query_get(cmd, pool, query, 16, 0x06805002);
+      query_get(cmd, pool, query, 0, 0x00005010);
+      tvk_xfb_contar(cmd, false);
    } else if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
       if (cmd->stat.cell) {
          /* invocaciones de cálculo: lo de los directos, más lo que sumen los indirectos al enviar */

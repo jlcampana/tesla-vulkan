@@ -576,6 +576,7 @@ struct tvk_cmd_buffer {
       } rp;
       struct {
          bool active;
+         bool contar;   /* consulta de primitivas generadas activa (tvk_xfb_contar) */
          struct tvk_bo *bo[4];
          uint64_t addr[4];
          uint32_t size[4];
@@ -674,6 +675,7 @@ struct tvk_cmd_indirect {
 
 void tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d);
 void tvk_emit_xfb_offset(struct tvk_cmd_buffer *cmd, unsigned b, uint32_t offset);
+void tvk_xfb_contar(struct tvk_cmd_buffer *cmd, bool on);
 void tvk_emit_dispatch(struct tvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz);
 void tvk_emit_dispatch_base(struct tvk_cmd_buffer *cmd, uint32_t bx, uint32_t by, uint32_t bz,
                             uint32_t gx, uint32_t gy, uint32_t gz);

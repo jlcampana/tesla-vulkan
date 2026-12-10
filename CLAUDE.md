@@ -148,7 +148,10 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   enviar (`tvk_cmd_indirect.stat_cell`) en un u64 de la memoria de subida que el final copia con M2MF a +144;
   cada envío lo devuelve primero a la suma de los directos (`cmd->stat_cells`). Teselación: 0. Pruebas geometria
   `estadisticas` (todo exacto: FS = 1024 píxeles) y v11 `estadisticas` (directo + indirecto, enviado dos veces).
-  Sin varios flujos de XFB; límites por debajo de los mínimos de la especificación
+  primitives_generated_query (32 bytes): contador GENERATED_PRIMITIVES, que solo cuenta con STRMOUT_ENABLE; sin
+  XFB activo, `tvk_xfb_contar` lo enciende con los 4 buffers de tamaño 0 (y EndTransformFeedback lo deja así si
+  la consulta sigue). Comparte contador con la consulta de XFB. Prueba xfb `generadas` (descarte, dibujo, GS,
+  captura dentro). Sin varios flujos de XFB; límites por debajo de los mínimos de la especificación
   (paso 256: 64 atributos por buffer).
   Varios viewports (multiViewport, 16): VIEWPORT_*/DEPTH_RANGE/SCISSOR por índice; gl_ViewportIndex solo desde el GS
   (el VS no puede en nv50). Prueba geometria `viewports`.
