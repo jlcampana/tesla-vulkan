@@ -5,6 +5,8 @@
  *   depth_clamp     triángulo con z = 1.5: recortado sin clamp, dibujado con él
  *   depth_clip      VK_EXT_depth_clip_enable: el mismo triángulo sin recorte (con y sin clamp: dibujado) y con
  *                   clamp pero recorte encendido (recortado)
+ *   demote          VK_EXT_shader_demote_to_helper_invocation: las x impares pasan a ayudantes; en las pares, dFdx de
+ *                   helperInvocationEXT() y de gl_FragCoord.x dan 1
  *   provocador      VK_EXT_provoking_vertex: color plano del primer vértice y, con LAST_VERTEX, del último
  *   bias_clamp      depth bias que adelanta un cuadrado, anulado por depthBiasClamp
  *   lineas_anchas   línea horizontal de 5 píxeles de ancho
@@ -35,6 +37,7 @@
 #include "est_bucle_frag.spv.h"
 #include "est_plano_vert.spv.h"
 #include "est_plano_frag.spv.h"
+#include "est_demote_frag.spv.h"
 
 #define L 64
 
@@ -531,6 +534,22 @@ p_depth_clip(void)
 }
 
 static int
+p_demote(void)
+{
+   const struct vtx v[] = CUAD(0.5, 0, 0, 0, 1);
+   struct pasada p = { .c = { .top = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .pl = pl_vacio,
+                              .fs = est_demote_frag, .fs_tam = sizeof(est_demote_frag) }, .v = v, .nv = 3 };
+   dibujar(1, false, 1, negro, &p, 1, VK_NULL_HANDLE);
+   int malos = 0;
+   for (int y = 0; y < L; y++)
+      for (int x = 0; x < L; x++)
+         malos += px[0][y * L + x] != (x & 1 ? 0xff000000 : 0xff00ffff);
+   char d[96];
+   snprintf(d, sizeof(d), "%d píxeles mal; (0,0) = %08x (quería ff00ffff), (1,0) = %08x", malos, px[0][0], px[0][1]);
+   return resultado("demote", malos == 0, d);
+}
+
+static int
 p_provocador(void)
 {
    int mal = 0;
@@ -743,11 +762,15 @@ main(int argc, char **argv)
    };
    static const char *const ext[] = { "VK_KHR_sampler_mirror_clamp_to_edge", "VK_EXT_custom_border_color",
                                       "VK_EXT_depth_clip_enable", "VK_EXT_provoking_vertex",
-                                      "VK_KHR_line_rasterization" };
+                                      "VK_KHR_line_rasterization", "VK_EXT_shader_demote_to_helper_invocation" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 5;
+   n_ext_dispositivo = 6;
+   static VkPhysicalDeviceShaderDemoteToHelperInvocationFeaturesEXT f_de = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES_EXT,
+      .shaderDemoteToHelperInvocation = VK_TRUE };
    static VkPhysicalDeviceLineRasterizationFeaturesKHR f_lr = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR, .bresenhamLines = VK_TRUE,
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR, .pNext = &f_de,
+      .bresenhamLines = VK_TRUE,
       .smoothLines = VK_TRUE, .stippledBresenhamLines = VK_TRUE };
    static VkPhysicalDeviceProvokingVertexFeaturesEXT f_pv = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT, .pNext = &f_lr,
@@ -771,6 +794,7 @@ main(int argc, char **argv)
    if (SI("depth_clamp")) fallos += p_depth_clamp();
    if (SI("depth_clip")) fallos += p_depth_clip();
    if (SI("provocador")) fallos += p_provocador();
+   if (SI("demote")) fallos += p_demote();
    if (SI("bias_clamp")) fallos += p_bias_clamp();
    if (SI("lineas_anchas")) fallos += p_lineas_anchas();
    if (SI("punteado")) fallos += p_punteado();

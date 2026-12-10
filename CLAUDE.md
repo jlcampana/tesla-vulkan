@@ -264,3 +264,8 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   LINE_STIPPLE = patrón << 8 | (factor − 1), como gallium. Sin líneas rectangulares. Prueba estado `punteado`.
 - memory_budget: `pdev->heap_used[]` suma lo que reserva este proceso (no las importadas); presupuesto = el montón
   (el del sistema, como mucho lo usado más la RAM libre). Prueba extensiones `presupuesto`.
+- shader_demote_to_helper_invocation: el DISCARD de nv50 ya es demote (`discard_is_demote`; spirv_to_nir convierte
+  OpKill en demote). helperInvocationEXT con `nir_lower_is_helper_invocation` y load_helper_invocation = falso (nv50 no
+  distingue los ayudantes de verdad y el emisor no sabe leer SV_THREAD_KILL). Las salidas del FS van a temporales
+  (`nir_lower_io_vars_to_temporaries`): leer una salida daba load_output, que el codegen toma por leer el framebuffer
+  (LAYER/SAMPLE_INDEX, abortaba). Prueba estado `demote` (dFdx de helperInvocationEXT en los píxeles vecinos).

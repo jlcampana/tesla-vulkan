@@ -102,6 +102,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_provoking_vertex = true,
       .KHR_line_rasterization = true,
       .EXT_memory_budget = true,
+      .EXT_shader_demote_to_helper_invocation = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -193,6 +194,7 @@ tvk_get_device_features(struct vk_features *f)
       .smoothLines = true,                /* LINE_SMOOTH_ENABLE */
       .stippledBresenhamLines = true,     /* LINE_STIPPLE */
       .stippledSmoothLines = true,
+      .shaderDemoteToHelperInvocation = true,   /* DISCARD de nv50 ya es demote */
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */

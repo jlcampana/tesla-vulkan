@@ -934,9 +934,30 @@ tvk_lower_find_msb_instr(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+static bool
+tvk_lower_helper_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_helper_invocation)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_false(b));
+   return true;
+}
+
 static void
 tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
 {
+   /* demote: el hardware no sabe si un hilo es ayudante; se lleva en una variable, que empieza en falso (nv50 no
+    * distingue los ayudantes de verdad, como en GL; el emisor no sabe leer SV_THREAD_KILL) */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      /* leer una salida (o1 = o0) es válido, pero el codegen toma load_output en el FS por leer el framebuffer (pide
+       * LAYER y SAMPLE_INDEX, que nv50 no tiene): las salidas a temporales que se copian al final */
+      NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir), nir_var_shader_out);
+      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+      NIR_PASS(_, nir, nir_lower_var_copies);
+      NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_helper_instr, nir_metadata_control_flow, NULL);
+   }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_descriptors_instr,
             nir_metadata_control_flow, (void *)map);
    NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_tex_instr,
