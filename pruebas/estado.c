@@ -3,6 +3,9 @@
  *   lineas_poligono VK_POLYGON_MODE_LINE: solo el borde del triángulo
  *   puntos_poligono VK_POLYGON_MODE_POINT: solo los vértices
  *   depth_clamp     triángulo con z = 1.5: recortado sin clamp, dibujado con él
+ *   depth_clip      VK_EXT_depth_clip_enable: el mismo triángulo sin recorte (con y sin clamp: dibujado) y con
+ *                   clamp pero recorte encendido (recortado)
+ *   provocador      VK_EXT_provoking_vertex: color plano del primer vértice y, con LAST_VERTEX, del último
  *   bias_clamp      depth bias que adelanta un cuadrado, anulado por depthBiasClamp
  *   lineas_anchas   línea horizontal de 5 píxeles de ancho
  *   logic_op        XOR con lo que había
@@ -28,6 +31,8 @@
 #include "est_clip_vert.spv.h"
 #include "est_dual_frag.spv.h"
 #include "est_bucle_frag.spv.h"
+#include "est_plano_vert.spv.h"
+#include "est_plano_frag.spv.h"
 
 #define L 64
 
@@ -71,6 +76,8 @@ struct cfg {
    VkPolygonMode modo;
    float ancho;
    bool clamp;
+   int clip;          /* VK_EXT_depth_clip_enable: 0 sin la estructura, 1 recorte encendido, 2 apagado */
+   bool ultimo;       /* VK_EXT_provoking_vertex: LAST_VERTEX */
    bool bias;
    float bias_c, bias_clamp;
    bool logic;
@@ -97,6 +104,21 @@ tuberia_e(const struct cfg *c)
    for (int i = 0; i < 2; i++)
       if (!bl[i].colorWriteMask && !bl[i].blendEnable)
          bl[i].colorWriteMask = 0xf;
+   VkPipelineRasterizationDepthClipStateCreateInfoEXT clip = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT,
+      .depthClipEnable = c->clip == 1 };
+   VkPipelineRasterizationProvokingVertexStateCreateInfoEXT prov = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
+      .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT };
+   const void *rs_pnext = NULL;
+   if (c->clip) {
+      clip.pNext = rs_pnext;
+      rs_pnext = &clip;
+   }
+   if (c->ultimo) {
+      prov.pNext = rs_pnext;
+      rs_pnext = &prov;
+   }
    VkPipeline p;
    MIRA(vkCreateGraphicsPipelines(dev, cache_actual, 1, &(VkGraphicsPipelineCreateInfo){
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
@@ -120,7 +142,7 @@ tuberia_e(const struct cfg *c)
            .pViewports = &(VkViewport){ 0, 0, L, L, 0, 1 }, .scissorCount = 1,
            .pScissors = &(VkRect2D){ { 0, 0 }, { L, L } } },
         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
-           .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .pNext = rs_pnext,
            .depthClampEnable = c->clamp, .polygonMode = c->modo, .cullMode = VK_CULL_MODE_NONE,
            .depthBiasEnable = c->bias, .depthBiasConstantFactor = c->bias_c, .depthBiasClamp = c->bias_clamp,
            .lineWidth = c->ancho ? c->ancho : 1 },
@@ -446,6 +468,49 @@ muestrear(const uint32_t *datos, const VkSamplerCreateInfo *si, const struct vtx
 }
 
 static int
+p_depth_clip(void)
+{
+   int mal = 0;
+   /* {clamp, clip, ¿se dibuja?} */
+   const struct { bool clamp; int clip; bool sale; const char *n; } k[3] = {
+      { false, 2, true, "depth_clip_no" }, { true, 2, true, "depth_clip_no_clamp" },
+      { true, 1, false, "depth_clip_clamp" } };
+   for (int i = 0; i < 3; i++) {
+      const struct vtx v[] = CUAD(1.5, 0, 1, 0, 1);
+      struct pasada p = { .c = { .top = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .pl = pl_vacio, .clamp = k[i].clamp,
+                                 .clip = k[i].clip }, .v = v, .nv = 3 };
+      dibujar(1, false, 1, negro, &p, 1, VK_NULL_HANDLE);
+      int n = contar(0, 0xff000000);
+      char d[96];
+      snprintf(d, sizeof(d), "%d píxeles pintados (quería %d)", n, k[i].sale ? L * L : 0);
+      mal += resultado(k[i].n, n == (k[i].sale ? L * L : 0), d);
+   }
+   return mal;
+}
+
+static int
+p_provocador(void)
+{
+   int mal = 0;
+   for (int u = 0; u < 2; u++) {
+      /* rojo, verde, azul: plano → del primero (rojo) o del último (azul) */
+      const struct vtx v[] = { { -1, -1, 0.5, 1, 0, 0, 1 }, { 3, -1, 0.5, 0, 1, 0, 1 }, { -1, 3, 0.5, 0, 0, 1, 1 } };
+      struct pasada p = { .c = { .top = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .pl = pl_vacio, .ultimo = u,
+                                 .vs = est_plano_vert, .vs_tam = sizeof(est_plano_vert),
+                                 .fs = est_plano_frag, .fs_tam = sizeof(est_plano_frag) }, .v = v, .nv = 3 };
+      dibujar(1, false, 1, negro, &p, 1, VK_NULL_HANDLE);
+      const uint32_t q = u ? 0xffff0000 : 0xff0000ff;
+      int malos = 0;
+      for (int i = 0; i < L * L; i++)
+         malos += px[0][i] != q;
+      char d[96];
+      snprintf(d, sizeof(d), "%d píxeles distintos de %08x (p. ej. %08x)", malos, q, px[0][L * L / 2]);
+      mal += resultado(u ? "provocador_ultimo" : "provocador_primero", malos == 0, d);
+   }
+   return mal;
+}
+
+static int
 p_anisotropia(void)
 {
    uint32_t datos[16 * 16];
@@ -634,12 +699,18 @@ main(int argc, char **argv)
       .wideLines = true, .logicOp = true, .depthBounds = true, .samplerAnisotropy = true, .largePoints = true,
       .shaderClipDistance = true, .shaderCullDistance = true, .dualSrcBlend = true,
    };
-   static const char *const ext[] = { "VK_KHR_sampler_mirror_clamp_to_edge", "VK_EXT_custom_border_color" };
+   static const char *const ext[] = { "VK_KHR_sampler_mirror_clamp_to_edge", "VK_EXT_custom_border_color",
+                                      "VK_EXT_depth_clip_enable", "VK_EXT_provoking_vertex" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 2;
+   n_ext_dispositivo = 4;
+   static VkPhysicalDeviceProvokingVertexFeaturesEXT f_pv = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT, .provokingVertexLast = VK_TRUE };
+   static VkPhysicalDeviceDepthClipEnableFeaturesEXT f_dc = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT, .pNext = &f_pv,
+      .depthClipEnable = VK_TRUE };
    pnext_dispositivo = &(VkPhysicalDeviceCustomBorderColorFeaturesEXT){
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, .customBorderColors = VK_TRUE,
-      .customBorderColorWithoutFormat = VK_TRUE };
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, .pNext = &f_dc,
+      .customBorderColors = VK_TRUE, .customBorderColorWithoutFormat = VK_TRUE };
    iniciar(&f);
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl_vacio));
@@ -651,6 +722,8 @@ main(int argc, char **argv)
    if (SI("lineas_poligono")) fallos += p_poligono(false);
    if (SI("puntos_poligono")) fallos += p_poligono(true);
    if (SI("depth_clamp")) fallos += p_depth_clamp();
+   if (SI("depth_clip")) fallos += p_depth_clip();
+   if (SI("provocador")) fallos += p_provocador();
    if (SI("bias_clamp")) fallos += p_bias_clamp();
    if (SI("lineas_anchas")) fallos += p_lineas_anchas();
    if (SI("logic_op")) fallos += p_logic_op();

@@ -257,3 +257,6 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   (potencia de 2, hasta `TVK_TLS_MAX` = 4 KiB): BO nuevo en `dev->tls_nuevo` bajo `tls_lock`, y el siguiente envío
   (`tvk_tls_aplicar`, en el hilo de la cola con la gráfica parada) reprograma LOCAL_ADDRESS/SIZE del 3D y del
   cálculo y libera el viejo. Prueba v11 `local` (array de 2 KiB por hilo con índices dinámicos).
+- depth_clip_enable: nv50 no separa recorte y clamp de profundidad (gallium igual): DEPTH_CLAMP_NEAR/FAR si
+  `vk_rasterization_state_depth_clip_enable` es falso. provoking_vertex: PROVOKING_VERTEX_LAST ya salía del estado
+  (sin `transformFeedbackPreservesProvokingVertex`). Pruebas estado `depth_clip` y `provocador`.

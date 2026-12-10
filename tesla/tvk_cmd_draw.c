@@ -495,7 +495,9 @@ tvk_emit_raster(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphics_sta
    }
 
    uint32_t clip = NV50_3D_VIEW_VOLUME_CLIP_CTRL_UNK7 | NV50_3D_VIEW_VOLUME_CLIP_CTRL_UNK12_UNK1;
-   if (rs->depth_clamp_enable)
+   /* sin recorte de profundidad = fijarla (como nv50 en GL: el hardware no separa las dos cosas); con recorte, el
+    * clamp no cambia nada salvo con el depth bias */
+   if (!vk_rasterization_state_depth_clip_enable(rs))
       clip |= NV50_3D_VIEW_VOLUME_CLIP_CTRL_DEPTH_CLAMP_NEAR |
               NV50_3D_VIEW_VOLUME_CLIP_CTRL_DEPTH_CLAMP_FAR;
    tvk_cmd_1(cmd, S3D, NV50_3D_VIEW_VOLUME_CLIP_CTRL, clip);
