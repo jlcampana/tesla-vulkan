@@ -421,3 +421,7 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - GS con una sola invocación que lee gl_InvocationID: = 0 (el codegen no tiene sreg y abortaba). geometry.instanced
   pasan. Pendiente: invocaciones emuladas en bucle cuyo total pasa de 1024 componentes de salida
   (output_vary_by_*_instancing); haría falta repetir el draw por invocación.
+- Transform feedback: maxTransformFeedbackBufferDataSize/Stride = 512 (el mínimo de la especificación; el CTS
+  fallaba todos los simple.* por eso). Con un buffer (intercalado) el paso llega a 2048; con varios (separado) el
+  hardware solo da 64 atributos por buffer (256 bytes): limitación conocida. transform_feedback: 2 fallos en ~250.
+- Repetición de los 374 fallos de la pasada amplia (2026-12-10): 254 Pass, 117 Fail, 2 Crash (antes 183/175/11).
