@@ -974,6 +974,11 @@ tvk_rehacer_deref(nir_builder *b, nir_deref_instr *d, nir_variable *var)
 
 /* interpolateAtSample/AtOffset: from_nir usa PIXLD e interpolación con desplazamiento, que nv50 no tiene (abortaba o
  * daba basura). Valor en el centro + derivadas por el desplazamiento (la posición de la muestra está en AUX) */
+struct tvk_interp_at {
+   struct hash_table *copias;
+   bool por_muestra;
+};
+
 static bool
 tvk_lower_interp_at_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -994,8 +999,13 @@ tvk_lower_interp_at_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
     * con el modo explícito de su barycentric; tvk_compile_fs le da el mismo driver_location) */
    nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
    nir_variable *var = nir_deref_instr_get_variable(d);
+   struct tvk_interp_at *ia = data;
+   /* con minSampleShading las entradas se interpolan en la muestra actual (force_persample_interp): el
+    * desplazamiento se cuenta desde ella y no desde el centro */
+   if (ia->por_muestra)
+      off = nir_fsub(b, off, nir_fadd_imm(b, nir_load_sample_pos(b), -0.5f));
    if (var && (var->data.centroid || var->data.sample)) {
-      struct hash_table *copias = data;
+      struct hash_table *copias = ia->copias;
       struct hash_entry *he = _mesa_hash_table_search(copias, var);
       nir_variable *c;
       if (he) {
@@ -1430,9 +1440,12 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
          NIR_PASS(_, nir, nir_lower_halt_to_return);
          NIR_PASS(_, nir, nir_lower_returns);
       }
-      struct hash_table *copias = _mesa_pointer_hash_table_create(NULL);
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_interp_at_instr, nir_metadata_control_flow, copias);
-      _mesa_hash_table_destroy(copias, NULL);
+      struct tvk_interp_at ia = {
+         .copias = _mesa_pointer_hash_table_create(NULL),
+         .por_muestra = map->sh->gfx.min_sample_shading > 0.0f,
+      };
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_interp_at_instr, nir_metadata_control_flow, &ia);
+      _mesa_hash_table_destroy(ia.copias, NULL);
       NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir), nir_var_shader_out);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_lower_var_copies);
@@ -2056,12 +2069,13 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    if (result == VK_SUCCESS)
       result = tvk_alloc_code(dev, sh);
    if (result == VK_SUCCESS) {
-      /* saltos absolutos: se recolocan a la posición final; interpolación sin cambios (forzarla por muestra con
-       * minSampleShading arregla min_sample_shading pero rompe la emulación de interpolateAtSample: pendiente) */
+      /* saltos absolutos: se recolocan a la posición final; con minSampleShading las entradas se interpolan en la
+       * muestra (force_persample_interp de nv50; tvk_lower_interp_at_instr lo tiene en cuenta) */
       if (po.bin.relocData)
          nv50_ir_relocate_code(po.bin.relocData, sh->code, sh->code_base, 0, 0);
       if (po.bin.fixupData)
-         nv50_ir_apply_fixups(po.bin.fixupData, sh->code, false, false, 0xff, false);
+         nv50_ir_apply_fixups(po.bin.fixupData, sh->code, stage == MESA_SHADER_FRAGMENT && sh->gfx.min_sample_shading > 0.0f,
+                              false, 0xff, false);
       tvk_write_code(dev, sh);
    }
    /* la recolocación se guarda para la caché */

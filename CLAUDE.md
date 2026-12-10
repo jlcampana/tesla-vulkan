@@ -428,8 +428,8 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - interpolateAtSample/AtOffset: from_nir usa PIXLD e interpolación con desplazamiento (nv50 no los tiene: abortaba).
   `tvk_lower_interp_at_instr`: valor + ddx·dx + ddy·dy (posición de muestra de AUX SAMPLE_OFFSET; sin ffma, nv50
   no la tiene). Las entradas centroid/sample se leen de una copia sin centroid que comparte driver_location.
-  sample_interpolate_at_* y sample_interpolation_consistency: 18/18. Pendiente: min_sample_shading (12 fallos;
-  forzar per-sample en los fixups lo arregla pero rompe lo anterior: habría que restar la posición de la muestra
-  actual) y nonuniform_interpolant_indexing.
+  sample_interpolate_at_* y sample_interpolation_consistency: 18/18. Con minSampleShading > 0 los fixups fuerzan
+  la interpolación por muestra (force_persample_interp) y el desplazamiento se cuenta desde gl_SamplePosition.
+  multisample_interpolation + min_sample_shading: 75/77 (quedan nonuniform_interpolant_indexing.offset/sample).
 - DXVK con monitor (2026-12-10): `WINE_GRAFICOS=wayland pruebas/dxvk.sh` → 64 y 32 bits «todo bien», presentando
   por una swapchain Vulkan real de tesla en la sesión niri (R8G8B8A8_UNORM, MAILBOX y FIFO, 5 imágenes).
