@@ -12,7 +12,7 @@ scp -q fuentes/salida/libvulkan_tesla.min.so "$MAC":vk/tesla/libvulkan_tesla.so
 ssh "$MAC" 'cat > ~/vk/tesla/tesla_icd.json <<FIN
 {
     "ICD": {
-        "api_version": "1.2.0",
+        "api_version": "1.3.0",
         "library_path": "$HOME/vk/tesla/libvulkan_tesla.so"
     },
     "file_format_version": "1.0.0"

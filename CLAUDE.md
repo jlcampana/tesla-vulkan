@@ -304,3 +304,10 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   (`dev->bda`, sin repetir handles). Pruebas v11 `bda` (lista enlazada, escritura, atómico) y extensiones `bda` (FS).
 - compilar-pruebas.sh enseña los errores de glslang (antes iban a /dev/null y con set -e se paraba sin decir nada,
   dejando en el Mac los binarios viejos).
+- vulkanMemoryModel(+DeviceScope): solo anunciarlo; el codegen ya convierte las barreras con ámbito en MEMBAR CTA/GL.
+  Prueba v11 `modelo` (controlBarrier acquire/release, atomicStore/atomicLoad con semántica).
+- **Vulkan 1.3**: apiVersion 1.3 en el dispositivo, la instancia, meson.build (`--api-version`) y desplegar.sh.
+  Lo que faltaba: private_data y tooling_info (del runtime), texel_buffer_alignment (256, sin la variante de un
+  texel), subgroup_size_control (min=max=1, requiredSubgroupSizeStages=COMPUTE, maxComputeWorkgroupSubgroups=512)
+  y computeFullSubgroups. Prueba v11 `v13` (features obligatorias, propiedades, órdenes del núcleo, datos privados,
+  herramientas); v11 crea ahora la instancia con 1.3.

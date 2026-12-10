@@ -119,6 +119,11 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_inline_uniform_block = true,
       .EXT_image_robustness = true,
       .KHR_buffer_device_address = true,
+      .KHR_vulkan_memory_model = true,
+      .EXT_private_data = true,
+      .EXT_tooling_info = true,
+      .EXT_texel_buffer_alignment = true,
+      .EXT_subgroup_size_control = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -223,6 +228,12 @@ tvk_get_device_features(struct vk_features *f)
       .inlineUniformBlock = true,         /* un BO por conjunto, visto como un UBO */
       .robustImageAccess = true,
       .bufferDeviceAddress = true,        /* ranura g[] y textura que cubren las direcciones bajas */
+      .vulkanMemoryModel = true,          /* las barreras con ámbito ya las trata el codegen (MEMBAR CTA/GL) */
+      .vulkanMemoryModelDeviceScope = true,
+      .privateData = true,
+      .texelBufferAlignment = true,
+      .subgroupSizeControl = true,        /* un subgrupo = una invocación: el único tamaño es 1 */
+      .computeFullSubgroups = true,
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */
@@ -244,7 +255,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
    os_get_page_size(&page);
 
    *p = (struct vk_properties) {
-      .apiVersion = VK_MAKE_API_VERSION(0, 1, 2, VK_HEADER_VERSION),
+      .apiVersion = VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION),
       .driverVersion = vk_get_driver_version(),
       .vendorID = TVK_VENDOR_ID,
       .deviceID = pdev->pci_device,
@@ -405,6 +416,14 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .maxDescriptorSetInlineUniformBlocks = 4,
       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4,
       .maxInlineUniformTotalSize = 4 * 4096,
+      .minSubgroupSize = 1,
+      .maxSubgroupSize = 1,
+      .maxComputeWorkgroupSubgroups = 512,
+      .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
+      .storageTexelBufferOffsetAlignmentBytes = 256,
+      .storageTexelBufferOffsetSingleTexelAlignment = false,
+      .uniformTexelBufferOffsetAlignmentBytes = 256,
+      .uniformTexelBufferOffsetSingleTexelAlignment = false,
    };
 
    snprintf(p->deviceName, sizeof(p->deviceName), "NVIDIA %s (NV%02X, tesla)",

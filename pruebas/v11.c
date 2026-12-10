@@ -11,6 +11,8 @@
  *               mismo calculado en la CPU
  *   v12         apiVersion 1.2: features de Vulkan12Features obligatorias, órdenes del núcleo de 1.2 y un shader
  *               en SPIR-V 1.5
+ *   v13         apiVersion 1.3: features obligatorias (también bufferDeviceAddress y vulkanMemoryModel), propiedades,
+ *               órdenes del núcleo, datos privados y vkGetPhysicalDeviceToolProperties
  *   m4          VK_KHR_maintenance4: feature y maxBufferSize, GetDevice{Buffer,Image}MemoryRequirements igual que con
  *               el objeto, LocalSizeId con una constante de especialización y el pipeline layout (y el de juego)
  *               destruidos justo después de crear el pipeline
@@ -22,6 +24,8 @@
  *               dos trozos, copia desde otro conjunto y plantilla
  *   bda         bufferDeviceAddress: lista enlazada repartida en dos buffers que el shader no tiene en descriptores,
  *               escritura y atómico a través de un puntero
+ *   modelo      vulkanMemoryModel y DeviceScope: barrera de control con acquire/release, atomicStore/atomicLoad
+ *               con semántica y barrera de memoria de dispositivo
  *   retro       EXT_pipeline_creation_cache_control y _feedback: FAIL_ON_PIPELINE_COMPILE_REQUIRED con caché vacía
  *               no crea; tras compilar en ella, sale de la caché (CACHE_HIT)
  *   push        VK_KHR_push_descriptor: escrituras y plantilla; el segundo push solo cambia dos bindings
@@ -48,6 +52,7 @@
 #include "v12_punto.spv.h"
 #include "v11_inline.spv.h"
 #include "v12_bda.spv.h"
+#include "v12_modelo.spv.h"
 
 static bool
 pedida(int argc, char **argv, const char *n)
@@ -558,6 +563,78 @@ p_v12(void)
    return resultado("v12");
 }
 
+/* Vulkan 1.3: versión, features obligatorias (las de 1.3 y las de 1.2 que pasan a serlo), propiedades, órdenes del
+ * núcleo, datos privados y herramientas */
+static int
+p_v13(void)
+{
+   VkPhysicalDeviceProperties p;
+   vkGetPhysicalDeviceProperties(pd, &p);
+   igual("versión 1.3", VK_API_VERSION_MINOR(p.apiVersion) >= 3, 1);
+   VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+   VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                                            .pNext = &f13 };
+   vkGetPhysicalDeviceFeatures2(pd, &(VkPhysicalDeviceFeatures2){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12 });
+#define F(s, n) igual(#n, s.n, 1)
+   F(f13, robustImageAccess); F(f13, inlineUniformBlock); F(f13, pipelineCreationCacheControl);
+   F(f13, privateData); F(f13, shaderDemoteToHelperInvocation); F(f13, shaderTerminateInvocation);
+   F(f13, subgroupSizeControl); F(f13, computeFullSubgroups); F(f13, synchronization2);
+   F(f13, shaderZeroInitializeWorkgroupMemory); F(f13, dynamicRendering); F(f13, shaderIntegerDotProduct);
+   F(f13, maintenance4);
+   F(f12, bufferDeviceAddress); F(f12, vulkanMemoryModel); F(f12, vulkanMemoryModelDeviceScope);
+#undef F
+   VkPhysicalDeviceVulkan13Properties p13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES };
+   vkGetPhysicalDeviceProperties2(pd, &(VkPhysicalDeviceProperties2){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p13 });
+   igual("minSubgroupSize", p13.minSubgroupSize, 1);
+   igual("maxSubgroupSize", p13.maxSubgroupSize, 1);
+   igual("maxInlineUniformBlockSize >= 256", p13.maxInlineUniformBlockSize >= 256, 1);
+   igual("maxInlineUniformTotalSize >= 256", p13.maxInlineUniformTotalSize >= 256, 1);
+   igual("storageTexelBufferOffsetAlignmentBytes <= 256", p13.storageTexelBufferOffsetAlignmentBytes <= 256, 1);
+   igual("maxBufferSize >= 1 GiB", p13.maxBufferSize >= (1ull << 30), 1);
+   static const char *const ordenes[] = {
+      "vkCmdBeginRendering", "vkCmdEndRendering", "vkCmdPipelineBarrier2", "vkQueueSubmit2", "vkCmdCopyBuffer2",
+      "vkCmdBlitImage2", "vkCmdResolveImage2", "vkCmdSetEvent2", "vkCmdWriteTimestamp2", "vkCmdSetCullMode",
+      "vkCmdSetPrimitiveRestartEnable", "vkCmdSetDepthBiasEnable", "vkCmdSetRasterizerDiscardEnable",
+      "vkGetDeviceBufferMemoryRequirements", "vkGetDeviceImageMemoryRequirements", "vkCreatePrivateDataSlot",
+      "vkSetPrivateData", "vkGetPrivateData", "vkDestroyPrivateDataSlot",
+   };
+   for (unsigned i = 0; i < sizeof(ordenes) / sizeof(ordenes[0]); i++)
+      if (!vkGetDeviceProcAddr(dev, ordenes[i]))
+         FALLO("sin %s", ordenes[i]);
+   /* datos privados en el propio dispositivo y en un buffer */
+   PFN_vkCreatePrivateDataSlot crear = (PFN_vkCreatePrivateDataSlot)vkGetDeviceProcAddr(dev, "vkCreatePrivateDataSlot");
+   PFN_vkSetPrivateData poner = (PFN_vkSetPrivateData)vkGetDeviceProcAddr(dev, "vkSetPrivateData");
+   PFN_vkGetPrivateData leer = (PFN_vkGetPrivateData)vkGetDeviceProcAddr(dev, "vkGetPrivateData");
+   PFN_vkDestroyPrivateDataSlot borrar =
+      (PFN_vkDestroyPrivateDataSlot)vkGetDeviceProcAddr(dev, "vkDestroyPrivateDataSlot");
+   if (crear && poner && leer && borrar) {
+      VkPrivateDataSlot slot;
+      MIRA(crear(dev, &(VkPrivateDataSlotCreateInfo){ .sType = VK_STRUCTURE_TYPE_PRIVATE_DATA_SLOT_CREATE_INFO },
+                 NULL, &slot));
+      struct buf b = buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+      MIRA(poner(dev, VK_OBJECT_TYPE_DEVICE, (uint64_t)(uintptr_t)dev, slot, 42));
+      MIRA(poner(dev, VK_OBJECT_TYPE_BUFFER, (uint64_t)b.b, slot, 0x123456789ull));
+      uint64_t v1 = 0, v2 = 0;
+      leer(dev, VK_OBJECT_TYPE_DEVICE, (uint64_t)(uintptr_t)dev, slot, &v1);
+      leer(dev, VK_OBJECT_TYPE_BUFFER, (uint64_t)b.b, slot, &v2);
+      igual("dato privado del dispositivo", (uint32_t)v1, 42);
+      igual("dato privado del buffer", (uint32_t)(v2 >> 4), 0x12345678);
+      buffer_fin(&b);
+      borrar(dev, slot, NULL);
+   }
+   PFN_vkGetPhysicalDeviceToolProperties herr =
+      (PFN_vkGetPhysicalDeviceToolProperties)vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceToolProperties");
+   if (!herr) {
+      FALLO("sin vkGetPhysicalDeviceToolProperties");
+   } else {
+      uint32_t n = 99;
+      MIRA(herr(pd, &n, NULL));
+   }
+   return resultado("v13");
+}
+
 static int
 p_m4(void)
 {
@@ -1014,6 +1091,39 @@ p_bda(void)
    return resultado("bda");
 }
 
+/* vulkanMemoryModel: barreras con semántica, atomicStore/atomicLoad (release/acquire) en ámbito dispositivo */
+static int
+p_modelo(void)
+{
+   const VkDescriptorSetLayoutBinding b[2] = {
+      { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+   };
+   struct calc c = calc(v12_modelo, sizeof(v12_modelo), 2, b);
+   struct buf o = buffer(128 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), d = buffer(128 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   memset(o.p, 0xee, 128 * 4);
+   memset(d.p, 0, 128 * 4);
+   VkDescriptorSet ds = juego(&c);
+   escribir_ssbo(ds, 0, o.b);
+   escribir_ssbo(ds, 1, d.b);
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 1, &ds, 0, NULL);
+   vkCmdDispatch(cb, 2, 1, 1);
+   terminar(cb);
+   const uint32_t *v = o.p;
+   for (uint32_t g = 0; g < 128; g++) {
+      uint32_t i = g % 64, vec = (i + 1) & 63, base = g - i;
+      char que[16];
+      snprintf(que, sizeof(que), "o[%u]", g);
+      igual(que, v[g], vec * 3 + 1 + 1000 * (base + vec + 7));
+   }
+   buffer_fin(&o);
+   buffer_fin(&d);
+   calc_fin(&c);
+   return resultado("modelo");
+}
+
 static int
 p_int64(void)
 {
@@ -1071,15 +1181,23 @@ p_int64(void)
 int
 main(int argc, char **argv)
 {
-   api_version = VK_API_VERSION_1_2;
+   api_version = VK_API_VERSION_1_3;
    static const char *const ext[] = { "VK_KHR_push_descriptor", "VK_EXT_conditional_rendering",
                                       "VK_KHR_maintenance4", "VK_KHR_zero_initialize_workgroup_memory", "VK_KHR_shader_integer_dot_product",
                                       "VK_EXT_pipeline_creation_feedback", "VK_EXT_pipeline_creation_cache_control",
-                                      "VK_EXT_inline_uniform_block", "VK_KHR_buffer_device_address" };
+                                      "VK_EXT_inline_uniform_block", "VK_KHR_buffer_device_address",
+                                      "VK_KHR_vulkan_memory_model", "VK_EXT_private_data" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 9;
+   n_ext_dispositivo = 11;
+   static const VkPhysicalDevicePrivateDataFeaturesEXT f_pd = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES_EXT, .privateData = VK_TRUE };
+   static const VkPhysicalDeviceVulkanMemoryModelFeaturesKHR f_mm = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES_KHR, .pNext = (void *)&f_pd,
+      .vulkanMemoryModel = VK_TRUE,
+      .vulkanMemoryModelDeviceScope = VK_TRUE };
    static const VkPhysicalDeviceBufferDeviceAddressFeaturesKHR f_bda = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR, .bufferDeviceAddress = VK_TRUE };
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR, .pNext = (void *)&f_mm,
+      .bufferDeviceAddress = VK_TRUE };
    static const VkPhysicalDeviceInlineUniformBlockFeaturesEXT f_iu = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES_EXT, .pNext = (void *)&f_bda,
       .inlineUniformBlock = VK_TRUE };
@@ -1108,6 +1226,7 @@ main(int argc, char **argv)
    int fallos = 0;
    if (SI("version")) fallos += p_version();
    if (SI("v12")) fallos += p_v12();
+   if (SI("v13")) fallos += p_v13();
    if (SI("int64")) fallos += p_int64();
    if (SI("m4")) fallos += p_m4();
    if (SI("local")) fallos += p_local();
@@ -1116,6 +1235,7 @@ main(int argc, char **argv)
    if (SI("retro")) fallos += p_retro();
    if (SI("inline")) fallos += p_inline();
    if (SI("bda")) fallos += p_bda();
+   if (SI("modelo")) fallos += p_modelo();
    if (SI("base")) fallos += p_base();
    if (SI("subgrupo")) fallos += p_subgrupo();
    if (SI("plantilla")) fallos += p_plantilla();
