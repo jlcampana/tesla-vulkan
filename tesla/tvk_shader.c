@@ -202,6 +202,11 @@ tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
       NIR_PASS(_, nir, nir_lower_var_copies);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    }
+
+   /* entradas y salidas con índice dinámico (arrays recorridos en un bucle): el codegen no sabe leerlas (los
+    * atributos o varyings indirectos salían mal), así que se pasan a una cadena de accesos directos */
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
 }
 
 /* Lo que influye en la compilación además del SPIR-V: el sombreado por muestra del fragment shader */
@@ -1651,7 +1656,11 @@ tvk_fragprog_assign_slots(struct nv50_ir_prog_info_out *info)
       if (prog->bfc[i] < 0xff)
          prog->colors += tvk_bitcount4(prog->in[prog->bfc[i]].mask) << 16;
 
-   if (info->prop.fp.numColourResults > 1)
+   /* numColourResults cuenta variables (un array de salidas es una): se cuentan las salidas de color */
+   unsigned ncolor = 0;
+   for (i = 0; i < info->numOutputs; ++i)
+      ncolor += info->out[i].sn == TGSI_SEMANTIC_COLOR;
+   if (MAX2(ncolor, info->prop.fp.numColourResults) > 1)
       prog->fp_flags[0] |= NV50_3D_FP_CONTROL_MULTIPLE_RESULTS;
    for (i = 0; i < info->numOutputs && i < 16; ++i) {
       prog->out[i] = (struct tvk_varying) {
@@ -1975,6 +1984,14 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
               "%u B local, ssbo %u, ubo %u, tex %u\n", mesa_shader_stage_name(stage),
               sh->code_size, sh->code_base, sh->max_gpr, sh->gfx.max_out, sh->smem_size,
               sh->tls_space, sh->ssbo_count, sh->ubo_count, sh->tex_count);
+   if (getenv("TVK_DEBUG_SHADER") && stage != MESA_SHADER_COMPUTE) {
+      for (unsigned i = 0; i < sh->gfx.in_nr; i++)
+         fprintf(stderr, "tesla:   in[%u] id %u sn %u si %u mask %x hw %u\n", i, sh->gfx.in[i].id, sh->gfx.in[i].sn,
+                 sh->gfx.in[i].si, sh->gfx.in[i].mask, sh->gfx.in[i].hw);
+      for (unsigned i = 0; i < sh->gfx.out_nr; i++)
+         fprintf(stderr, "tesla:   out[%u] id %u sn %u si %u mask %x hw %u\n", i, sh->gfx.out[i].id,
+                 sh->gfx.out[i].sn, sh->gfx.out[i].si, sh->gfx.out[i].mask, sh->gfx.out[i].hw);
+   }
 
    *out = &sh->vk;
    return VK_SUCCESS;

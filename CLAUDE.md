@@ -411,3 +411,10 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
     write_after_read con payload compartido: pasan.
 - `TVK_BACKTRACE=1`: traza al abortar o en SIGSEGV; resolver aquí con
   `addr2line -f -C -e fuentes/salida/libvulkan_tesla.so 0x...` (en el Mac no hay gdb).
+- FP_CONTROL_MULTIPLE_RESULTS: numColourResults de from_nir cuenta variables (un array `out vec4 o[3]` es una) y
+  sin el bit el hardware repite el resultado 0 en todos los RT; se cuentan las salidas de color. output_location:
+  30/30. Entradas y salidas con índice dinámico → cadenas de accesos directos (preprocesado).
+- `TVK_DEBUG_SHADER` también imprime las tablas in/out (sn, si, máscara, hw) de los shaders gráficos.
+- Pendiente (raro en la práctica): imágenes de almacenamiento con capas en niveles > 0 y cubos con capa base
+  (shader_access storage_image *_base_mip / cube*_base_slice, 78 casos); descriptorset_random con 12 UBO + bloques
+  inline en 3-4 conjuntos (faltan ranuras: c0 son las constantes de empuje).
