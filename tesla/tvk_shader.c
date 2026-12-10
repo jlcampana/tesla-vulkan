@@ -1286,6 +1286,9 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_helper_instr, nir_metadata_control_flow, NULL);
    }
+   /* variables globales del shader (shader_temp): el codegen solo baja las locales (function_temp); en cálculo
+    * llegaban como store_deref y abortaba */
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_descriptors_instr,
             nir_metadata_control_flow, (void *)map);
    NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_tex_instr,

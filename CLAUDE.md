@@ -386,3 +386,6 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   la comparación y compara en el shader (referencia OP texel) con la operación del sampler, que el driver escribe en
   AUX `TVK_CB_AUX_CMP(etapa, unidad)` si el shader lo usa (`sh->gather_cmp`; `smp->cmp`). CTS glsl.texture_gather
   depth32f (1/6): 45 bien.
+- Variables globales del shader (shader_temp) → locales con nir_lower_global_vars_to_local en todas las etapas (antes
+  solo VS/GS/FS): el codegen solo baja function_temp y en cálculo abortaba con «couldn't get DataFile for op
+  store_deref» (27 caídas de robustness).
