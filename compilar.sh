@@ -4,6 +4,8 @@
 #   parches/*.patch los enganches en el meson de Mesa
 #   fuentes/mesa    Mesa (fuera de git); se compila en fuentes/obra
 # Resultado: fuentes/salida/libvulkan_tesla.so
+# RELEASE=1 ./compilar.sh: versión para publicar (sin asserts ni depuración, -march=core2 -msse4.1: el Core 2 Duo P8600 del Mac
+# mini 2010, SSE4.1 sin SSE4.2) en fuentes/obra-release → fuentes/salida/release/libvulkan_tesla.so
 set -euo pipefail
 cd "$(dirname "$0")"
 AQUI=$PWD
@@ -26,17 +28,26 @@ for p in parches/*.patch; do
 done
 rsync -a --delete tesla/ "$MESA/src/tesla/"
 
-mkdir -p fuentes/obra fuentes/salida
-podman run --rm -v "$AQUI/fuentes:/f:Z" "$IMAGEN" bash -euc '
+if [ "${RELEASE:-0}" = 1 ]; then
+  OBRA=obra-release SALIDA=salida/release
+  OPCIONES="--buildtype=release -Db_ndebug=true"
+  CPU="-march=core2 -msse4.1"
+else
+  OBRA=obra SALIDA=salida
+  OPCIONES="--buildtype=debugoptimized -Db_ndebug=false"
+  CPU=""
+fi
+mkdir -p fuentes/$OBRA fuentes/$SALIDA
+podman run --rm -e OBRA=$OBRA -e SALIDA=$SALIDA -e OPCIONES="$OPCIONES" -e CFLAGS="$CPU" -e CXXFLAGS="$CPU" -v "$AQUI/fuentes:/f:Z" "$IMAGEN" bash -euc '
   cd /f/mesa
-  if [ ! -f /f/obra/build.ninja ]; then
-    meson setup /f/obra --buildtype=debugoptimized -Db_ndebug=false \
+  if [ ! -f /f/$OBRA/build.ninja ]; then
+    meson setup /f/$OBRA $OPCIONES \
       -Dvulkan-drivers=tesla -Dgallium-drivers= -Dplatforms=wayland,x11 \
       -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dgbm=disabled -Dglx=disabled \
       -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
       -Dbuild-tests=false -Dvideo-codecs= -Dvulkan-layers= -Dtools= -Dxmlconfig=disabled -Dzstd=enabled
   fi
-  ninja -C /f/obra
-  cp /f/obra/src/tesla/libvulkan_tesla.so /f/salida/
+  ninja -C /f/$OBRA
+  cp /f/$OBRA/src/tesla/libvulkan_tesla.so /f/$SALIDA/
 '
-ls -la fuentes/salida/
+ls -la fuentes/$SALIDA/

@@ -442,3 +442,5 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   a_r_g_b/b_a_r_g/g_b_a_r: 63 fallos). nv50 hace la conversión sRGB en los canales RGB de salida, tras el swizzle.
 - Dynamic rendering suspendido/reanudado: con RESUMING no se aplican los loadOp y con SUSPENDING no se resuelve al
   acabar. dynamic_rendering basic: 15/15; random + basic de primario y secundarios: 415/415.
+- `RELEASE=1 ./compilar.sh`: buildtype release, NDEBUG, CFLAGS -march=core2 -msse4.1 (P8600; gcc 14 no tiene
+  -march=penryn y -Dc_args con coma no se separa) → fuentes/salida/release/. Suite propia entera con ella.
