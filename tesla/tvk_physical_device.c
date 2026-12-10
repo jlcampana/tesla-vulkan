@@ -81,6 +81,7 @@ tvk_get_device_features(struct vk_features *f)
       .robustBufferAccess = true,         /* robusto: ssbo, vertices */
       .sampleRateShading = true,          /* muestras: por_muestra */
       .geometryShader = true,             /* geometria */
+      .multiViewport = true,              /* geometria: viewports */
       .shaderTessellationAndGeometryPointSize = true, /* geometria: tam_punto */
       .fullDrawIndexUint32 = true,
       .multiDrawIndirect = true,          /* indirecto, inst_indices */
@@ -178,7 +179,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .maxDrawIndirectCount = UINT32_MAX,
       .maxSamplerLodBias = 15,
       .maxSamplerAnisotropy = 16,
-      .maxViewports = 1,
+      .maxViewports = 16,
       .maxViewportDimensions = { 8192, 8192 },
       .viewportBoundsRange = { -16384, 16384 },
       .viewportSubPixelBits = 8,

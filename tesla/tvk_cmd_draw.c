@@ -450,29 +450,34 @@ tvk_emit_raster(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphics_sta
 static void
 tvk_emit_viewport(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphics_state *dyn)
 {
-   const VkViewport *vp = &dyn->vp.viewports[0];
    uint32_t *p;
 
-   p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VIEWPORT_TRANSLATE_X(0), 3);
-   p[0] = fui(vp->x + vp->width * 0.5f);
-   p[1] = fui(vp->y + vp->height * 0.5f);
-   p[2] = fui(vp->minDepth);
-   p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VIEWPORT_SCALE_X(0), 3);
-   p[0] = fui(vp->width * 0.5f);
-   p[1] = fui(vp->height * 0.5f);
-   p[2] = fui(vp->maxDepth - vp->minDepth);
-   p = tvk_cmd_mthd(cmd, S3D, NV50_3D_DEPTH_RANGE_NEAR(0), 2);
-   p[0] = fui(MIN2(vp->minDepth, vp->maxDepth));
-   p[1] = fui(MAX2(vp->minDepth, vp->maxDepth));
+   /* varios viewports: el GS elige uno con gl_ViewportIndex (enlace: GP_VIEWPORT_ID_ENABLE) */
+   for (uint32_t i = 0; i < MAX2(dyn->vp.viewport_count, 1); i++) {
+      const VkViewport *vp = &dyn->vp.viewports[i];
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VIEWPORT_TRANSLATE_X(i), 3);
+      p[0] = fui(vp->x + vp->width * 0.5f);
+      p[1] = fui(vp->y + vp->height * 0.5f);
+      p[2] = fui(vp->minDepth);
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VIEWPORT_SCALE_X(i), 3);
+      p[0] = fui(vp->width * 0.5f);
+      p[1] = fui(vp->height * 0.5f);
+      p[2] = fui(vp->maxDepth - vp->minDepth);
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_DEPTH_RANGE_NEAR(i), 2);
+      p[0] = fui(MIN2(vp->minDepth, vp->maxDepth));
+      p[1] = fui(MAX2(vp->minDepth, vp->maxDepth));
+   }
 
-   const VkRect2D *s = &dyn->vp.scissors[0];
-   uint32_t minx = MIN2(MAX2(s->offset.x, 0), 8192);
-   uint32_t miny = MIN2(MAX2(s->offset.y, 0), 8192);
-   uint32_t maxx = MIN2((uint64_t)minx + s->extent.width, 8192);
-   uint32_t maxy = MIN2((uint64_t)miny + s->extent.height, 8192);
-   p = tvk_cmd_mthd(cmd, S3D, NV50_3D_SCISSOR_HORIZ(0), 2);
-   p[0] = (maxx << 16) | minx;
-   p[1] = (maxy << 16) | miny;
+   for (uint32_t i = 0; i < MAX2(dyn->vp.scissor_count, 1); i++) {
+      const VkRect2D *s = &dyn->vp.scissors[i];
+      uint32_t minx = MIN2(MAX2(s->offset.x, 0), 8192);
+      uint32_t miny = MIN2(MAX2(s->offset.y, 0), 8192);
+      uint32_t maxx = MIN2((uint64_t)minx + s->extent.width, 8192);
+      uint32_t maxy = MIN2((uint64_t)miny + s->extent.height, 8192);
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_SCISSOR_HORIZ(i), 2);
+      p[0] = (maxx << 16) | minx;
+      p[1] = (maxy << 16) | miny;
+   }
 }
 
 static void

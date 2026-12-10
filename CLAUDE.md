@@ -140,5 +140,6 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   CPU al enviar (`tvk_cmd_indirect.kind`), no con el FIFO. Pipelines sin FS → `tvk_fs_vacio`. Sin consultas de XFB
   (transformFeedbackQueries = false) ni varios flujos; límites por debajo de los mínimos de la especificación
   (paso 256: 64 atributos por buffer).
-  Falta: varios viewports.
+  Varios viewports (multiViewport, 16): VIEWPORT_*/DEPTH_RANGE/SCISSOR por índice; gl_ViewportIndex solo desde el GS
+  (el VS no puede en nv50). Prueba geometria `viewports`.
 

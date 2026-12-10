@@ -13,6 +13,7 @@
  *   empuje        constantes de empuje y UBO en el GS
  *   invocaciones  invocations = 4 (gl_InvocationID)
  *   sin_gs        el mismo command buffer dibuja con GS y luego sin él
+ *   viewports     gl_ViewportIndex con 4 viewports (uno por cuadrante) y scissor propio en el último
  * SPDX-License-Identifier: MIT
  */
 #define L 64
@@ -30,6 +31,7 @@
 #include "geo_empuje_geom.spv.h"
 #include "geo_invoc_geom.spv.h"
 #include "geo_tampunto_geom.spv.h"
+#include "geo_vp_geom.spv.h"
 
 #define RGBA8 VK_FORMAT_R8G8B8A8_UNORM
 #define SPV(n) n, sizeof(n)
@@ -45,6 +47,10 @@ pedida(int argc, char **argv, const char *n)
 
 static VkDescriptorSetLayout dsl;
 static VkPipelineLayout pl;
+/* viewports y scissors de las tuberías (uno que cubre todo, salvo en «viewports») */
+static uint32_t n_vp = 1;
+static VkViewport vps[4] = { { 0, 0, L, L, 0, 1 } };
+static VkRect2D scs[4] = { { { 0, 0 }, { L, L } } };
 
 static VkPipeline
 tuberia_g(const uint32_t *gs, size_t gs_tam, const uint32_t *fs, size_t fs_tam, VkPrimitiveTopology top,
@@ -73,9 +79,8 @@ tuberia_g(const uint32_t *gs, size_t gs_tam, const uint32_t *fs, size_t fs_tam, 
         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = top },
         .pViewportState = &(VkPipelineViewportStateCreateInfo){
-           .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
-           .pViewports = &(VkViewport){ 0, 0, L, L, 0, 1 }, .scissorCount = 1,
-           .pScissors = &(VkRect2D){ { 0, 0 }, { L, L } } },
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = n_vp,
+           .pViewports = vps, .scissorCount = n_vp, .pScissors = scs },
         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
            .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1 },
@@ -426,6 +431,32 @@ p_invocaciones(void)
    return resultado("invocaciones");
 }
 
+static int
+p_viewports(void)
+{
+   const int h = L / 2;
+   for (int i = 0; i < 4; i++) {
+      vps[i] = (VkViewport){ (i & 1) * h, (i >> 1) * h, h, h, 0, 1 };
+      scs[i] = (VkRect2D){ { (i & 1) * h, (i >> 1) * h }, { h, h } };
+   }
+   scs[3].extent = (VkExtent2D){ h / 2, h / 2 };   /* el último solo pinta su cuarto de arriba a la izquierda */
+   n_vp = 4;
+   struct buf b = dibujar(SPV(geo_vp_geom), SPV(geo_frag), VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 3, todo, 1,
+                          VK_NULL_HANDLE, NULL);
+   n_vp = 1;
+   vps[0] = (VkViewport){ 0, 0, L, L, 0, 1 };
+   scs[0] = (VkRect2D){ { 0, 0 }, { L, L } };
+   for (int i = 0; i < 4; i++) {
+      const int x0 = (i & 1) * h, y0 = (i >> 1) * h;
+      const uint32_t c = rgba((i + 1) * 0.2f, 0, 0, 1);
+      mirar(&b, 0, x0 + 2, y0 + 2, c);
+      mirar(&b, 0, x0 + 10, y0 + 12, c);
+      mirar(&b, 0, x0 + h - 3, y0 + h - 3, i == 3 ? 0 : c);
+   }
+   buffer_fin(&b);
+   return resultado("viewports");
+}
+
 /* el mismo command buffer: con GS (color girado) en la mitad izquierda y sin GS en la derecha */
 static int
 p_sin_gs(void)
@@ -462,7 +493,8 @@ p_sin_gs(void)
 int
 main(int argc, char **argv)
 {
-   iniciar(&(VkPhysicalDeviceFeatures){ .geometryShader = VK_TRUE, .shaderTessellationAndGeometryPointSize = VK_TRUE });
+   iniciar(&(VkPhysicalDeviceFeatures){ .geometryShader = VK_TRUE, .shaderTessellationAndGeometryPointSize = VK_TRUE,
+                                        .multiViewport = VK_TRUE });
    MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1,
         .pBindings = &(VkDescriptorSetLayoutBinding){ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
@@ -484,6 +516,7 @@ main(int argc, char **argv)
    if (SI("empuje")) fallos += p_empuje();
    if (SI("invocaciones")) fallos += p_invocaciones();
    if (SI("sin_gs")) fallos += p_sin_gs();
+   if (SI("viewports")) fallos += p_viewports();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyPipelineLayout(dev, pl, NULL);
    vkDestroyDescriptorSetLayout(dev, dsl, NULL);
