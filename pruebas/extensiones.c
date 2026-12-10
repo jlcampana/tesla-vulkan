@@ -10,6 +10,7 @@
  *   reset         VK_EXT_host_query_reset: oclusión, reset desde la CPU y VK_NOT_READY
  *   resolver_z    VK_KHR_depth_stencil_resolve: profundidad 4x (borrado + ClearAttachments) → 1x con SAMPLE_ZERO,
  *                 D32 y D24S8 (también el estarcido)
+ *   divisor       VK_EXT_vertex_attribute_divisor: color por instancia con divisor 2 y con divisor 0
  *   aspectos      D24S8: subir y leer la profundidad y el estarcido por separado (cada uno conserva el otro)
  * SPDX-License-Identifier: MIT
  */
@@ -18,6 +19,7 @@
 
 #include "geo_vert.spv.h"
 #include "geo_frag.spv.h"
+#include "div_vert.spv.h"
 
 #define RGBA8 VK_FORMAT_R8G8B8A8_UNORM
 
@@ -524,6 +526,89 @@ resolver_z(VkFormat f, bool estarcido)
    imagen_fin(&ms);
 }
 
+/* 4 instancias (una por cuadrante), color del binding 1 por instancia con el divisor dado */
+static void
+divisor(uint32_t div, const uint32_t quiero[4])
+{
+   struct img im = imagen(RGBA8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   VkShaderModule v = modulo(div_vert, sizeof(div_vert)), f = modulo(geo_frag, sizeof(geo_frag));
+   VkPipeline p;
+   MIRA(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &(VkPipelineRenderingCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1,
+           .pColorAttachmentFormats = (VkFormat[]){ RGBA8 } },
+        .stageCount = 2,
+        .pStages = (VkPipelineShaderStageCreateInfo[]){
+           { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+             .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = v, .pName = "main" },
+           { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+             .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = f, .pName = "main" } },
+        .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+           .pNext = &(VkPipelineVertexInputDivisorStateCreateInfoEXT){
+              .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
+              .vertexBindingDivisorCount = 1,
+              .pVertexBindingDivisors = &(VkVertexInputBindingDivisorDescriptionEXT){ 1, div } },
+           .vertexBindingDescriptionCount = 2,
+           .pVertexBindingDescriptions = (VkVertexInputBindingDescription[]){
+              { 0, 16, VK_VERTEX_INPUT_RATE_VERTEX }, { 1, 16, VK_VERTEX_INPUT_RATE_INSTANCE } },
+           .vertexAttributeDescriptionCount = 2,
+           .pVertexAttributeDescriptions = (VkVertexInputAttributeDescription[]){
+              { 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 }, { 1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0 } } },
+        .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+           .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST },
+        .pViewportState = &(VkPipelineViewportStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+           .viewportCount = 1, .pViewports = &(VkViewport){ 0, 0, L, L, 0, 1 },
+           .scissorCount = 1, .pScissors = &(VkRect2D){ { 0, 0 }, { L, L } } },
+        .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+           .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1 },
+        .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+           .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+        .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
+           .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xf } },
+        .layout = pl }, NULL, &p));
+   vkDestroyShaderModule(dev, v, NULL);
+   vkDestroyShaderModule(dev, f, NULL);
+   /* triángulo que cubre el cuadrante (en coordenadas de -1 a 1 antes de escalar) */
+   struct buf vb = buffer(3 * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   const float tri[3][4] = { { -1, -1, 0, 1 }, { 3, -1, 0, 1 }, { -1, 3, 0, 1 } };
+   memcpy(vb.p, tri, sizeof(tri));
+   struct buf cv = buffer(4 * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   const float col[4][4] = { { 1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, 0, 1, 1 }, { 1, 1, 1, 1 } };
+   memcpy(cv.p, col, sizeof(col));
+   VkCommandBuffer cb = empezar();
+   empezar_dinamico(cb, &im);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   vkCmdBindVertexBuffers(cb, 0, 2, (VkBuffer[]){ vb.b, cv.b }, (VkDeviceSize[]){ 0, 0 });
+   vkCmdDraw(cb, 3, 4, 0, 0);
+   struct buf b = acabar_dinamico(cb, &im);
+   terminar(cb);
+   for (int q = 0; q < 4; q++)
+      for (int y = 2; y < L / 2; y += 6)
+         for (int x = 2; x < L / 2; x += 6)
+            mirar(&b, (q & 1) * L / 2 + x, (q >> 1) * L / 2 + y, quiero[q]);
+   buffer_fin(&b);
+   buffer_fin(&cv);
+   buffer_fin(&vb);
+   vkDestroyPipeline(dev, p, NULL);
+   imagen_fin(&im);
+}
+
+static int
+p_divisor(void)
+{
+   const uint32_t rojo = rgba(1, 0, 0, 1), verde = rgba(0, 1, 0, 1);
+   divisor(2, (const uint32_t[4]){ rojo, rojo, verde, verde });
+   divisor(0, (const uint32_t[4]){ rojo, rojo, rojo, rojo });
+   return resultado("divisor");
+}
+
 static int
 p_aspectos(void)
 {
@@ -590,7 +675,7 @@ main(int argc, char **argv)
       "VK_KHR_create_renderpass2", "VK_KHR_depth_stencil_resolve", "VK_KHR_dynamic_rendering",
       "VK_KHR_imageless_framebuffer", "VK_KHR_image_format_list", "VK_KHR_index_type_uint8",
       "VK_KHR_timeline_semaphore", "VK_EXT_extended_dynamic_state", "VK_EXT_extended_dynamic_state2",
-      "VK_EXT_host_query_reset",
+      "VK_EXT_host_query_reset", "VK_EXT_vertex_attribute_divisor",
    };
    ext_dispositivo = ext;
    n_ext_dispositivo = sizeof(ext) / sizeof(ext[0]);
@@ -614,7 +699,10 @@ main(int argc, char **argv)
    VkPhysicalDeviceHostQueryResetFeatures f_hqr = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, .pNext = &f_eds2,
       .hostQueryReset = VK_TRUE };
-   pnext_dispositivo = &f_hqr;
+   VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT f_div = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, .pNext = &f_hqr,
+      .vertexAttributeInstanceRateDivisor = VK_TRUE, .vertexAttributeInstanceRateZeroDivisor = VK_TRUE };
+   pnext_dispositivo = &f_div;
    iniciar(&(VkPhysicalDeviceFeatures){ 0 });
 #define CARGA(v, n) v = (__typeof__(v))vkGetDeviceProcAddr(dev, n); if (!v) { fprintf(stderr, "sin %s\n", n); return 1; }
    CARGA(begin_rendering, "vkCmdBeginRenderingKHR");
@@ -640,6 +728,7 @@ main(int argc, char **argv)
    if (SI("reset")) fallos += p_reset();
    if (SI("resolver_z")) fallos += p_resolver_z();
    if (SI("aspectos")) fallos += p_aspectos();
+   if (SI("divisor")) fallos += p_divisor();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyPipelineLayout(dev, pl, NULL);
    acabar();

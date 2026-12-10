@@ -82,6 +82,9 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_variable_pointers = true,      /* sin las features: solo la extensión */
       /* sueltas, de 1.2 y 1.3 (pruebas/extensiones.c) */
       .KHR_create_renderpass2 = true,
+      .KHR_push_descriptor = true,        /* v11: push */
+      .KHR_vertex_attribute_divisor = true, /* extensiones: divisor */
+      .EXT_vertex_attribute_divisor = true,
       .KHR_depth_stencil_resolve = true,  /* extensiones: resolver_z (solo la muestra 0) */
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
@@ -145,6 +148,8 @@ tvk_get_device_features(struct vk_features *f)
       .timelineSemaphore = true,          /* timeline */
       .hostQueryReset = true,             /* reset */
       .indexTypeUint8 = true,             /* u8 */
+      .vertexAttributeInstanceRateDivisor = true,     /* divisor */
+      .vertexAttributeInstanceRateZeroDivisor = true, /* divisor: 0 → UINT32_MAX */
       .uniformBufferStandardLayout = true,
       .separateDepthStencilLayouts = true,
    };
@@ -302,6 +307,9 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
       .framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .maxPushDescriptors = 32,
+      .maxVertexAttribDivisor = UINT32_MAX,
+      .supportsNonZeroFirstInstance = true,
       .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
       .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
       .independentResolveNone = false,

@@ -660,7 +660,8 @@ tvk_emit_vertex_input(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphi
       /* el divisor se queda en el registro: hay que escribirlo siempre (como nv50 gallium) */
       if (inst) {
          p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VERTEX_ARRAY_FETCH(i), 4);
-         p[3] = vi->bindings[b].divisor;
+         /* divisor 0 (todas las instancias leen la de firstInstance): uno que no se alcanza */
+         p[3] = vi->bindings[b].divisor ? vi->bindings[b].divisor : UINT32_MAX;
       } else {
          p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VERTEX_ARRAY_FETCH(i), 3);
       }

@@ -509,6 +509,8 @@ struct tvk_desc_state {
 
 struct tvk_cmd_buffer {
    struct vk_command_buffer vk;
+   /* push descriptors (0 gráficos, 1 cálculo): los juegos se leen al grabar, así que basta uno mutable */
+   struct tvk_descriptor_set *push_set[2];
    struct util_dynarray cmds;    /* uint32_t: órdenes grabadas */
    struct util_dynarray refs;    /* struct tvk_submit_bo: BOs que usan las órdenes */
    struct util_dynarray owned;   /* struct tvk_bo *: BOs propios (temporales y el de órdenes) */
@@ -600,6 +602,8 @@ void tvk_cmd_serialize(struct tvk_cmd_buffer *cmd);
 const struct tvk_descriptor *tvk_cmd_slot_desc(const struct tvk_desc_state *ds,
                                                const struct tvk_slot *slot, uint64_t *addr);
 void tvk_cmd_ref_bo(struct tvk_cmd_buffer *cmd, struct tvk_bo *bo, bool write);
+struct tvk_descriptor_set *tvk_push_set_alloc(struct tvk_device *dev, struct tvk_descriptor_set_layout *layout);
+void tvk_push_set_free(struct tvk_device *dev, struct tvk_descriptor_set *set);
 VkResult tvk_cmd_upload(struct tvk_cmd_buffer *cmd, uint32_t size, uint32_t align,
                         struct tvk_bo **bo_out, uint32_t *offset_out, void **map_out);
 void tvk_cmd_m2mf_copy(struct tvk_cmd_buffer *cmd, uint64_t dst, uint64_t src, uint64_t size);

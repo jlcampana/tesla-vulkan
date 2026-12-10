@@ -133,6 +133,34 @@ tvk_descriptor_set_free(struct tvk_device *dev, struct tvk_descriptor_set *set)
    vk_object_free(&dev->vk, NULL, set);
 }
 
+/* Juegos de push descriptors: fuera de cualquier pool, del command buffer */
+struct tvk_descriptor_set *
+tvk_push_set_alloc(struct tvk_device *dev, struct tvk_descriptor_set_layout *layout)
+{
+   struct tvk_descriptor_set *set =
+      vk_object_zalloc(&dev->vk, NULL, sizeof(*set) + layout->desc_count * sizeof(set->desc[0]),
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   if (!set)
+      return NULL;
+   list_inithead(&set->link);
+   vk_descriptor_set_layout_ref(&layout->vk);
+   set->layout = layout;
+   for (uint32_t b = 0; b < layout->binding_count; b++) {
+      const struct tvk_descriptor_set_binding *bd = &layout->binding[b];
+      if (bd->imm_index < 0)
+         continue;
+      for (uint32_t j = 0; j < bd->count; j++)
+         set->desc[bd->desc_index + j].tsc = layout->imm[bd->imm_index + j];
+   }
+   return set;
+}
+
+void
+tvk_push_set_free(struct tvk_device *dev, struct tvk_descriptor_set *set)
+{
+   tvk_descriptor_set_free(dev, set);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 tvk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
                         VkDescriptorPoolResetFlags flags)

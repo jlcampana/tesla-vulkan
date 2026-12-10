@@ -6,6 +6,7 @@
  *   subgrupo    subgrupos de 1 invocación (tamaño, invocación, elect, gl_SubgroupID, gl_NumSubgroups)
  *   plantilla   vkUpdateDescriptorSetWithTemplate (SSBO, UBO y array de 2 SSBO con paso propio)
  *   version     apiVersion 1.1 y propiedades de multiview y subgrupos
+ *   push        VK_KHR_push_descriptor: escrituras y plantilla; el segundo push solo cambia dos bindings
  * SPDX-License-Identifier: MIT
  */
 #define L 16
@@ -218,6 +219,100 @@ p_plantilla(void)
 }
 
 static int
+p_push(void)
+{
+   const VkDescriptorSetLayoutBinding b[3] = {
+      { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+   };
+   struct calc c;
+   MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, .bindingCount = 3, .pBindings = b },
+        NULL, &c.dsl));
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &c.dsl },
+        NULL, &c.pl));
+   VkShaderModule m = modulo(v11_plantilla, sizeof(v11_plantilla));
+   MIRA(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main" },
+        .layout = c.pl }, NULL, &c.p));
+   vkDestroyShaderModule(dev, m, NULL);
+   PFN_vkCmdPushDescriptorSetKHR push =
+      (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR");
+   PFN_vkCmdPushDescriptorSetWithTemplateKHR push_t = (PFN_vkCmdPushDescriptorSetWithTemplateKHR)
+      vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetWithTemplateKHR");
+   if (!push || !push_t) {
+      FALLO("sin vkCmdPushDescriptorSet");
+      return resultado("push");
+   }
+
+   struct buf o1 = buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   struct buf o2 = buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   struct buf u1 = buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+   struct buf u2 = buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+   struct buf e0 = buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   struct buf e1 = buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   memset(o1.p, 0xcd, 256);
+   memset(o2.p, 0xcd, 256);
+   for (int i = 0; i < 4; i++) {
+      ((uint32_t *)u1.p)[i] = 0x100 + i;
+      ((uint32_t *)u2.p)[i] = 0x200 + i;
+   }
+   ((uint32_t *)e0.p)[0] = 0xe0;
+   ((uint32_t *)e1.p)[1] = 0xe1;
+
+   VkDescriptorBufferInfo bi[4] = { { o1.b, 0, VK_WHOLE_SIZE }, { u1.b, 0, 16 },
+                                    { e0.b, 0, VK_WHOLE_SIZE }, { e1.b, 0, VK_WHOLE_SIZE } };
+   const VkWriteDescriptorSet w[3] = {
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[0] },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi[1] },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 2,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[2] },
+   };
+   /* plantilla de push: solo la salida y el UBO */
+   struct { VkDescriptorBufferInfo o, u; } datos = { { o2.b, 0, VK_WHOLE_SIZE }, { u2.b, 0, 16 } };
+   const VkDescriptorUpdateTemplateEntry ent[2] = {
+      { 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0, 0 },
+      { 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, sizeof(VkDescriptorBufferInfo), 0 },
+   };
+   VkDescriptorUpdateTemplate t;
+   MIRA(vkCreateDescriptorUpdateTemplate(dev, &(VkDescriptorUpdateTemplateCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, .descriptorUpdateEntryCount = 2,
+        .pDescriptorUpdateEntries = ent,
+        .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR,
+        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_COMPUTE, .pipelineLayout = c.pl, .set = 0 }, NULL, &t));
+
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
+   push(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 3, w);
+   vkCmdDispatch(cb, 1, 1, 1);
+   push_t(cb, t, c.pl, 0, &datos);
+   vkCmdDispatch(cb, 1, 1, 1);
+   terminar(cb);
+   const uint32_t *a = o1.p, *z = o2.p;
+   for (int i = 0; i < 4; i++) {
+      igual("o1 ubo", a[i], 0x100 + i);
+      igual("o2 ubo", z[i], 0x200 + i);
+   }
+   igual("o1 en[0]", a[4], 0xe0);
+   igual("o1 en[1]", a[5], 0xe1);
+   igual("o2 en[0]", z[4], 0xe0);
+   igual("o2 en[1]", z[5], 0xe1);
+   vkDestroyDescriptorUpdateTemplate(dev, t, NULL);
+   struct buf *bs[] = { &o1, &o2, &u1, &u2, &e0, &e1 };
+   for (int i = 0; i < 6; i++)
+      buffer_fin(bs[i]);
+   calc_fin(&c);
+   return resultado("push");
+}
+
+static int
 p_version(void)
 {
    VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
@@ -241,6 +336,9 @@ int
 main(int argc, char **argv)
 {
    api_version = VK_API_VERSION_1_1;
+   static const char *const ext[] = { "VK_KHR_push_descriptor" };
+   ext_dispositivo = ext;
+   n_ext_dispositivo = 1;
    iniciar(&(VkPhysicalDeviceFeatures){ 0 });
    MIRA(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 16, .poolSizeCount = 2,
@@ -252,6 +350,7 @@ main(int argc, char **argv)
    if (SI("base")) fallos += p_base();
    if (SI("subgrupo")) fallos += p_subgrupo();
    if (SI("plantilla")) fallos += p_plantilla();
+   if (SI("push")) fallos += p_push();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyDescriptorPool(dev, dp, NULL);
    acabar();

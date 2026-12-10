@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
+#include "vk_descriptor_update_template.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,6 +92,11 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
       free(*bo);
    }
    util_dynarray_clear(&cmd->owned);
+   for (unsigned i = 0; i < 2; i++) {
+      if (cmd->push_set[i])
+         tvk_push_set_free(dev, cmd->push_set[i]);
+      cmd->push_set[i] = NULL;
+   }
    util_dynarray_clear(&cmd->cmds);
    util_dynarray_clear(&cmd->refs);
    util_dynarray_clear(&cmd->ibs);
@@ -316,6 +322,63 @@ tvk_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer,
          dyn += n;
       }
    }
+}
+
+/* el juego de push de un punto de enlace, con la disposición dada (si cambia, uno nuevo: lo anterior ya se leyó) */
+static struct tvk_descriptor_set *
+tvk_cmd_push_set(struct tvk_cmd_buffer *cmd, unsigned bp, VkPipelineLayout layout, uint32_t set)
+{
+   VK_FROM_HANDLE(vk_pipeline_layout, pl, layout);
+   struct tvk_device *dev = tvk_cmd_device(cmd);
+   if (!pl || set >= pl->set_count || !pl->set_layouts[set] || set >= TVK_MAX_SETS)
+      return NULL;
+   struct tvk_descriptor_set_layout *sl =
+      container_of(pl->set_layouts[set], struct tvk_descriptor_set_layout, vk);
+   struct tvk_descriptor_set *s = cmd->push_set[bp];
+   if (!s || s->layout != sl) {
+      struct tvk_descriptor_set *n = tvk_push_set_alloc(dev, sl);
+      if (!n) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return NULL;
+      }
+      if (s)
+         tvk_push_set_free(dev, s);
+      cmd->push_set[bp] = s = n;
+   }
+   (bp ? &cmd->cs.d : &cmd->gfx.d)->sets[set] = s;
+   return s;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdPushDescriptorSet2(VkCommandBuffer commandBuffer, const VkPushDescriptorSetInfo *pInfo)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   for (unsigned bp = 0; bp < 2; bp++) {
+      if (!(pInfo->stageFlags & (bp ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS)))
+         continue;
+      struct tvk_descriptor_set *s = tvk_cmd_push_set(cmd, bp, pInfo->layout, pInfo->set);
+      if (!s)
+         continue;
+      for (uint32_t w = 0; w < pInfo->descriptorWriteCount; w++) {
+         VkWriteDescriptorSet wr = pInfo->pDescriptorWrites[w];
+         wr.dstSet = tvk_descriptor_set_to_handle(s);
+         tvk_UpdateDescriptorSets(tvk_device_to_handle(tvk_cmd_device(cmd)), 1, &wr, 0, NULL);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdPushDescriptorSetWithTemplate2(VkCommandBuffer commandBuffer,
+                                      const VkPushDescriptorSetWithTemplateInfo *pInfo)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(vk_descriptor_update_template, tmpl, pInfo->descriptorUpdateTemplate);
+   const unsigned bp = tmpl->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0;
+   struct tvk_descriptor_set *s = tvk_cmd_push_set(cmd, bp, pInfo->layout, pInfo->set);
+   if (s)
+      tvk_UpdateDescriptorSetWithTemplate(tvk_device_to_handle(tvk_cmd_device(cmd)),
+                                          tvk_descriptor_set_to_handle(s), pInfo->descriptorUpdateTemplate,
+                                          pInfo->pData);
 }
 
 VKAPI_ATTR void VKAPI_CALL
