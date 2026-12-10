@@ -17,6 +17,7 @@
 #include "vk_graphics_state.h"
 
 #include "nv50/nv50_3d.xml.h"
+#include "pipe/p_shader_tokens.h"
 #include "nv50/nv50_3ddefs.xml.h"
 #include "nv_object.xml.h"
 
@@ -660,17 +661,48 @@ tvk_vec4_map(uint8_t *map, int mid, uint32_t lin[4],
    return mid;
 }
 
+/* Entradas del GP desde las salidas del VP (nv50_vp_gp_mapping) */
+static void
+tvk_emit_vp_gp_map(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp, const struct tvk_gfx_prog *gp)
+{
+   uint8_t map[64] = { 0 };
+   int m = 0;
+   for (int i = 0; i < gp->in_nr; ++i) {
+      uint8_t oid = 0, mv = 0, mg = gp->in[i].mask;
+      for (int j = 0; j < vp->out_nr; ++j)
+         if (vp->out[j].sn == gp->in[i].sn && vp->out[j].si == gp->in[i].si) {
+            mv = vp->out[j].mask;
+            oid = vp->out[j].hw;
+            break;
+         }
+      for (int c = 0; c < 4; ++c, mv >>= 1, mg >>= 1) {
+         if (mg & mv & 1)
+            map[m++] = oid;
+         else if (mg & 1)
+            map[m++] = c == 3 ? 0x41 : 0x40;
+         oid += mv & 1;
+      }
+   }
+   if (!m)
+      map[m++] = 0;
+   const int n = (m + 3) / 4;
+   tvk_cmd_1(cmd, S3D, NV50_3D_VP_RESULT_MAP_SIZE, m);
+   uint32_t *p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VP_RESULT_MAP(0), n);
+   memcpy(p, map, n * 4);
+}
+
+/* Salidas de la última etapa antes del rasterizado (VP o GP) → entradas del FP (nv50_fp_linkage_validate) */
 static void
 tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
-                 const struct tvk_gfx_prog *fp, bool points)
+                 const struct tvk_gfx_prog *fp, bool gp, bool points)
 {
    struct tvk_varying dummy = { 0 };
-   uint32_t interp = fp->interp, colors = fp->colors, psiz = 0, primid = 0;
+   uint32_t interp = fp->interp, colors = fp->colors, psiz = 0, primid = 0, layerid = 0, viewportid = 0;
    uint32_t lin[4] = { 0 }, pntc[8] = { 0 };
    uint8_t map[64];
    int m, n, i;
 
-   memset(map, 0x40, sizeof(map));
+   memset(map, gp ? 0x80 : 0x40, sizeof(map));
    dummy.mask = 0xf;   /* todas las componentes de la posición */
    m = tvk_vec4_map(map, 0, lin, &dummy, &vp->out[0]);
    /* distancias de recorte y eliminación, detrás de la posición (nv50_fp_linkage_validate) */
@@ -686,8 +718,12 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
       for (n = 0; n < vp->out_nr; ++n)
          if (vp->out[n].sn == fp->in[i].sn && vp->out[n].si == fp->in[i].si)
             break;
-      if (fp->in[i].sn == 9 /* TGSI_SEMANTIC_PRIMID */)
+      if (fp->in[i].sn == TGSI_SEMANTIC_PRIMID)
          primid = m;
+      else if (fp->in[i].sn == TGSI_SEMANTIC_LAYER)
+         layerid = m;
+      else if (fp->in[i].sn == TGSI_SEMANTIC_VIEWPORT_INDEX)
+         viewportid = m;
       if (fp->in[i].sn == 20 /* TGSI_SEMANTIC_PCOORD */ && points) {
          /* gl_PointCoord: el hardware sustituye esas componentes por la coordenada del sprite */
          int mm = m;
@@ -699,6 +735,15 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
       }
       m = tvk_vec4_map(map, m, lin, &fp->in[i], n < vp->out_nr ? &vp->out[n] : &dummy);
    }
+   /* gl_Layer / gl_ViewportIndex: el hardware los busca en el mapa aunque el FP no los lea */
+   if (vp->has_layer && !layerid) {
+      layerid = m;
+      map[m++] = vp->layerid;
+   }
+   if (vp->has_viewport && !viewportid) {
+      viewportid = m;
+      map[m++] = vp->viewportid;
+   }
    if (points && vp->psiz < 0x40) {
       psiz = (m << 4) | 1;
       map[m++] = vp->psiz;
@@ -706,23 +751,28 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
    n = (m + 3) / 4;
 
    uint32_t *p;
-   tvk_cmd_1(cmd, S3D, NV50_3D_VP_GP_BUILTIN_ATTR_EN, vp->attrs[2] | fp->attrs[2]);
-   tvk_cmd_1(cmd, S3D, NV50_3D_SEMANTIC_PRIM_ID, primid);
-   tvk_cmd_1(cmd, S3D, NV50_3D_VP_RESULT_MAP_SIZE, m);
-   p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VP_RESULT_MAP(0), n);
+   if (gp) {
+      tvk_cmd_1(cmd, S3D, NV50_3D_GP_RESULT_MAP_SIZE, m);
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_GP_RESULT_MAP(0), n);
+   } else {
+      tvk_cmd_1(cmd, S3D, NV50_3D_VP_GP_BUILTIN_ATTR_EN, vp->attrs[2] | fp->attrs[2]);
+      tvk_cmd_1(cmd, S3D, NV50_3D_SEMANTIC_PRIM_ID, primid);
+      tvk_cmd_1(cmd, S3D, NV50_3D_VP_RESULT_MAP_SIZE, m);
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VP_RESULT_MAP(0), n);
+   }
    memcpy(p, map, n * 4);
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_GP_VIEWPORT_ID_ENABLE, 5);
-   p[0] = 0;
+   p[0] = vp->has_viewport;
    p[1] = colors;
    p[2] = (clpd_nr << 8) | 4;
-   p[3] = 0;
+   p[3] = layerid;
    p[4] = psiz;
-   tvk_cmd_1(cmd, S3D, NV50_3D_SEMANTIC_VIEWPORT, 0);
-   tvk_cmd_1(cmd, S3D, NV50_3D_LAYER, 0);
+   tvk_cmd_1(cmd, S3D, NV50_3D_SEMANTIC_VIEWPORT, viewportid);
+   tvk_cmd_1(cmd, S3D, NV50_3D_LAYER, vp->has_layer << 16);
    tvk_cmd_1(cmd, S3D, NV50_3D_FP_INTERPOLANT_CTRL, interp);
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_NOPERSPECTIVE_BITMAP(0), 4);
    memcpy(p, lin, 16);
-   tvk_cmd_1(cmd, S3D, NV50_3D_GP_ENABLE, 0);
+   tvk_cmd_1(cmd, S3D, NV50_3D_GP_ENABLE, gp);
    tvk_cmd_1(cmd, S3D, NV50_3D_CLIP_DISTANCE_ENABLE, vp->clip_enable | vp->cull_enable);
    tvk_cmd_1(cmd, S3D, NV50_3D_CLIP_DISTANCE_MODE, vp->clip_mode);
    tvk_cmd_1(cmd, S3D, NV50_3D_POINT_SPRITE_ENABLE, points);
@@ -733,7 +783,7 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
 static void
 tvk_emit_programs(struct tvk_cmd_buffer *cmd, bool points)
 {
-   const struct tvk_shader *vs = cmd->gfx.vs, *fs = cmd->gfx.fs;
+   const struct tvk_shader *vs = cmd->gfx.vs, *gs = cmd->gfx.gs, *fs = cmd->gfx.fs;
    uint32_t *p;
 
    tvk_cmd_1(cmd, S3D, NV50_3D_CODE_CB_FLUSH, 0);
@@ -744,6 +794,16 @@ tvk_emit_programs(struct tvk_cmd_buffer *cmd, bool points)
    tvk_cmd_1(cmd, S3D, NV50_3D_VP_REG_ALLOC_RESULT, vs->gfx.max_out);
    tvk_cmd_1(cmd, S3D, NV50_3D_VP_REG_ALLOC_TEMP, vs->max_gpr);
    tvk_cmd_1(cmd, S3D, NV50_3D_VP_START_ID, vs->code_base);
+
+   if (gs) {
+      tvk_cmd_1(cmd, S3D, NV50_3D_GP_REG_ALLOC_TEMP, gs->max_gpr);
+      tvk_cmd_1(cmd, S3D, NV50_3D_GP_REG_ALLOC_RESULT, gs->gfx.max_out);
+      tvk_cmd_1(cmd, S3D, NV50_3D_GP_OUTPUT_PRIMITIVE_TYPE, gs->gfx.gp_prim);
+      tvk_cmd_1(cmd, S3D, NV50_3D_GP_VERTEX_OUTPUT_COUNT, gs->gfx.gp_vert_count);
+      tvk_cmd_1(cmd, S3D, NV50_3D_GP_START_ID, gs->code_base);
+      tvk_cmd_1(cmd, S3D, NV50_3D_VP_GP_BUILTIN_ATTR_EN, vs->gfx.attrs[2] | gs->gfx.attrs[2]);
+      tvk_emit_vp_gp_map(cmd, &vs->gfx, &gs->gfx);
+   }
 
    tvk_cmd_1(cmd, S3D, NV50_3D_FP_REG_ALLOC_TEMP, fs->max_gpr);
    tvk_cmd_1(cmd, S3D, NV50_3D_FP_RESULT_COUNT, fs->gfx.max_out);
@@ -765,7 +825,7 @@ tvk_emit_programs(struct tvk_cmd_buffer *cmd, bool points)
              NVA3_3D_FP_MULTISAMPLE_FORCE_PER_SAMPLE |
              ((fs->gfx.fp_ms & TVK_FP_SAMPLE_MASK) ? NVA3_3D_FP_MULTISAMPLE_EXPORT_SAMPLE_MASK : 0) : 0);
 
-   tvk_emit_linkage(cmd, &vs->gfx, &fs->gfx, points);
+   tvk_emit_linkage(cmd, gs ? &gs->gfx : &vs->gfx, &fs->gfx, gs != NULL, points);
 }
 
 /* UBO (buffers 64+j para vértices, 80+j para fragmentos), constantes de empuje y texturas */
@@ -784,10 +844,13 @@ tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsi
 {
    struct tvk_device *dev = container_of(cmd->vk.base.device, struct tvk_device, vk);
    const struct tvk_desc_state *ds = &cmd->gfx.d;
-   const uint32_t prog = stage == 0 ? NV50_3D_SET_PROGRAM_CB_PROGRAM_VERTEX
-                                    : NV50_3D_SET_PROGRAM_CB_PROGRAM_FRAGMENT;
-   const uint32_t ubo0 = stage == 0 ? TVK_CB_VS_UBO0 : TVK_CB_FS_UBO0;
-   const uint32_t pcb = stage == 0 ? TVK_CB_PVP : TVK_CB_PFP;
+   /* stage: etapa del hardware (0 VP, 1 GP, 2 FP) */
+   static const uint32_t progs[3] = { NV50_3D_SET_PROGRAM_CB_PROGRAM_VERTEX,
+                                      NV50_3D_SET_PROGRAM_CB_PROGRAM_GEOMETRY,
+                                      NV50_3D_SET_PROGRAM_CB_PROGRAM_FRAGMENT };
+   static const uint8_t ubo0s[3] = { TVK_CB_VS_UBO0, TVK_CB_GS_UBO0, TVK_CB_FS_UBO0 };
+   static const uint8_t pcbs[3] = { TVK_CB_PVP, TVK_CB_PGP, TVK_CB_PFP };
+   const uint32_t prog = progs[stage], ubo0 = ubo0s[stage], pcb = pcbs[stage];
    uint32_t *p;
 
    for (uint32_t j = 0; j < sh->ubo_count; j++) {
@@ -828,13 +891,13 @@ tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsi
    }
    if (hay_ms) {
       tvk_cmd_1(cmd, S3D, NV50_3D_CB_ADDR,
-                ((TVK_CB_AUX_TEX_MS_OFFSET + (stage ? 2 * 16 * 2 * 4 : 0)) << (8 - 2)) | TVK_CB_AUX);
+                ((TVK_CB_AUX_TEX_MS_OFFSET + stage * 16 * 2 * 4) << (8 - 2)) | TVK_CB_AUX);
       p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), 2 * sh->tex_count);
       memcpy(p, ms_info, 2 * sh->tex_count * sizeof(uint32_t));
    }
 
    /* texturas y samplers: la unidad u usa la entrada TIC o TSC del descriptor */
-   const unsigned tstage = stage == 0 ? 0 : 2;
+   const unsigned tstage = stage;
    for (uint32_t u = 0; u < sh->tex_count; u++) {
       const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->tex[u]);
       if (!d || !d->tic) {
@@ -866,13 +929,20 @@ tvk_flush_gfx(struct tvk_cmd_buffer *cmd)
       fprintf(stderr, "tesla: draw sin shader de vértices o de fragmentos (no admitido)\n");
       return false;
    }
-   const bool points = dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
-                       dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT;
+   const struct tvk_shader *gs = cmd->gfx.gs;
+   /* con geometría, lo que se rasteriza es lo que sale de ella */
+   const bool points = gs ? gs->gfx.gp_prim == NV50_3D_GP_OUTPUT_PRIMITIVE_TYPE_POINTS ||
+                            (gs->gfx.gp_prim == NV50_3D_GP_OUTPUT_PRIMITIVE_TYPE_TRIANGLE_STRIP &&
+                             dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT)
+                          : dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+                            dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT;
 
    tvk_emit_programs(cmd, points);
    tvk_emit_resources(cmd, cmd->gfx.vs, 0);
-   tvk_emit_resources(cmd, cmd->gfx.fs, 1);
-   if (cmd->gfx.vs->tex_count || cmd->gfx.fs->tex_count ||
+   if (gs)
+      tvk_emit_resources(cmd, gs, 1);
+   tvk_emit_resources(cmd, cmd->gfx.fs, 2);
+   if (cmd->gfx.vs->tex_count || cmd->gfx.fs->tex_count || (gs && (gs->tex_count || gs->smp_count)) ||
        cmd->gfx.vs->smp_count || cmd->gfx.fs->smp_count) {
       tvk_cmd_1(cmd, S3D, NV50_3D_TIC_FLUSH, 0);
       tvk_cmd_1(cmd, S3D, NV50_3D_TSC_FLUSH, 0);

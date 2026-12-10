@@ -120,5 +120,16 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   (ms_x, ms_y) por unidad de textura (TEX_MS + 0x100 en el FP), posiciones (SAMPLE_OFFSET). Sombreado por muestra:
   SAMPLE_SHADING (1 si no; 0 da INVALID_VALUE) y FP_MULTISAMPLE si el FS lee gl_SampleID/Position o hay
   minSampleShading (va en hash_state).
-  Falta: shaders de geometría.
+  Shaders de geometría (`pruebas/geometria.c`): segmento GP del código, slots como el VP (también gl_Layer y
+  gl_ViewportIndex), c0 de empuje en el buffer 124 y UBO en 48+j; el VP → GP con el mapa de nv50_vp_gp_mapping y el
+  GP → FP con GP_RESULT_MAP (mapa iniciado a 0x80). Recursos por etapa del hardware (0 VP, 1 GP, 2 FP). Invocaciones:
+  el hardware no las tiene; `tvk_lower_gs_invocations` mete el cuerpo en un bucle de N vueltas con EndPrimitive
+  (vertices_out × N, máximo 1024). gl_PrimitiveID y gl_Layer en el FS → entradas (como valor del sistema el codegen
+  lee la dirección del GS y no dibujaba nada).
+  **TLB del PFIFO**: el kernel no la descarga nunca (nv50_vmm_flush no incluye el FIFO), así que el FIFO no ve bien
+  los BOs nuevos (lee ceros o datos viejos). Los índices que se leían con una entrada IB desde el BO del usuario
+  fallaban de vez en cuando (consultas, inst_indices, plantilla: «no dibuja nada»; con una cuarentena de BOs que
+  obliga a direcciones nuevas, 19 de 20). Ahora `tvk_device_run` los copia al anillo con la CPU al enviar (salvo
+  si la GPU escribe ese BO en las mismas órdenes, o si no caben sin hacer crecer el anillo); vkmark igual (129).
+  Falta: transform feedback, varios viewports.
 

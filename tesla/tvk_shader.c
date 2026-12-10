@@ -15,6 +15,7 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_control_flow.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "codegen/nv50_ir_driver.h"
 #include "nv50/nv50_3d.xml.h"
@@ -52,6 +53,56 @@ tvk_get_spirv_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stag
    };
 }
 
+/* Invocaciones del GS: el hardware no las tiene. El cuerpo va en un bucle de N vueltas (gl_InvocationID = vuelta)
+ * con un EndPrimitive al final de cada una; así se conserva el orden (primitiva, invocación). */
+static bool
+tvk_lower_gs_invocations(nir_shader *nir)
+{
+   const unsigned n = nir->info.gs.invocations;
+   if (n <= 1)
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_variable *iv = nir_local_variable_create(impl, glsl_uint_type(), "invocacion");
+
+   /* gl_InvocationID → la variable del bucle */
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_invocation_id)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_def_replace(&intr->def, nir_load_var(&b, iv));
+      }
+   }
+
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+   b.cursor = nir_before_impl(impl);
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge_imm(&b, i, n));
+      nir_cf_reinsert(&body, b.cursor);
+      b.cursor = nir_after_cf_list(&loop->body);
+      nir_end_primitive(&b, .stream_id = 0);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, nir_load_var(&b, iv), 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+   nir_progress(true, impl, nir_metadata_none);
+
+   if (nir->info.gs.vertices_out * n > 1024)
+      mesa_logw("tesla: GS con %u invocaciones de %u vértices: pasa de los 1024 del hardware",
+                n, nir->info.gs.vertices_out);
+   nir->info.gs.vertices_out = MIN2(nir->info.gs.vertices_out * n, 1024);
+   nir->info.gs.invocations = 1;
+   BITSET_CLEAR(nir->info.system_values_read, SYSTEM_VALUE_INVOCATION_ID);
+   return true;
+}
+
 static void
 tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                    const struct vk_pipeline_robustness_state *rs)
@@ -63,10 +114,14 @@ tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
    NIR_PASS(_, nir, nir_lower_system_values);
+   if (nir->info.stage == MESA_SHADER_GEOMETRY)
+      NIR_PASS(_, nir, tvk_lower_gs_invocations);
 
-   /* gl_FragCoord y gl_PointCoord: el compilador nv50 los quiere como entradas (POSITION, PCOORD) */
+   /* gl_FragCoord, gl_PointCoord, gl_PrimitiveID y gl_Layer: el compilador nv50 los quiere como entradas
+    * (POSITION, PCOORD, PRIMID, LAYER); como valor del sistema lee gl_PrimitiveID donde está en el GS */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      const nir_lower_sysvals_to_varyings_options sv = { .frag_coord = true, .point_coord = true };
+      const nir_lower_sysvals_to_varyings_options sv = { .frag_coord = true, .point_coord = true,
+                                                         .primitive_id = true, .layer_id = true };
       NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sv);
    }
 
@@ -599,6 +654,14 @@ tvk_vertprog_assign_slots(struct nv50_ir_prog_info_out *info)
       case TGSI_SEMANTIC_BCOLOR:
          prog->bfc[info->out[i].si] = i;
          break;
+      case TGSI_SEMANTIC_LAYER:
+         prog->has_layer = true;
+         prog->layerid = n;
+         break;
+      case TGSI_SEMANTIC_VIEWPORT_INDEX:
+         prog->has_viewport = true;
+         prog->viewportid = n;
+         break;
       default:
          break;
       }
@@ -697,6 +760,7 @@ tvk_assign_slots(struct nv50_ir_prog_info_out *info)
 {
    switch (info->type) {
    case MESA_SHADER_VERTEX:
+   case MESA_SHADER_GEOMETRY:
       return tvk_vertprog_assign_slots(info);
    case MESA_SHADER_FRAGMENT:
       return tvk_fragprog_assign_slots(info);
@@ -761,7 +825,7 @@ tvk_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint32_t bin
    struct tvk_device *dev = container_of(vk_dev, struct tvk_device, vk);
    const mesa_shader_stage stage = blob_read_uint32(blob);
    if (blob->overrun || (stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT &&
-                         stage != MESA_SHADER_COMPUTE))
+                         stage != MESA_SHADER_GEOMETRY && stage != MESA_SHADER_COMPUTE))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    struct tvk_shader *sh = vk_shader_zalloc(&dev->vk, &tvk_shader_ops, stage, pAllocator, sizeof(*sh));
@@ -810,7 +874,8 @@ tvk_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint32_t bin
 static unsigned
 tvk_code_segment(mesa_shader_stage stage)
 {
-   return stage == MESA_SHADER_VERTEX ? TVK_CODE_SEG_VP : TVK_CODE_SEG_FP;
+   return stage == MESA_SHADER_VERTEX ? TVK_CODE_SEG_VP :
+          stage == MESA_SHADER_GEOMETRY ? TVK_CODE_SEG_GP : TVK_CODE_SEG_FP;
 }
 
 /* Reserva sitio en el segmento de su etapa (el cálculo va en el de FP) */
@@ -851,7 +916,7 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    mesa_shader_stage stage = nir->info.stage;
 
    if (stage != MESA_SHADER_COMPUTE && stage != MESA_SHADER_VERTEX &&
-       stage != MESA_SHADER_FRAGMENT) {
+       stage != MESA_SHADER_GEOMETRY && stage != MESA_SHADER_FRAGMENT) {
       ralloc_free(nir);
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT, "etapa de shader no admitida");
    }
@@ -944,6 +1009,11 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
       }
       if (po.prop.fp.usesDiscard)
          sh->gfx.fp_flags[0] |= NV50_3D_FP_CONTROL_USES_KIL;
+   } else if (stage == MESA_SHADER_GEOMETRY) {
+      sh->gfx.gp_prim = po.prop.gp.outputPrim == MESA_PRIM_LINE_STRIP ? NV50_3D_GP_OUTPUT_PRIMITIVE_TYPE_LINE_STRIP :
+                        po.prop.gp.outputPrim == MESA_PRIM_TRIANGLE_STRIP ?
+                        NV50_3D_GP_OUTPUT_PRIMITIVE_TYPE_TRIANGLE_STRIP : NV50_3D_GP_OUTPUT_PRIMITIVE_TYPE_POINTS;
+      sh->gfx.gp_vert_count = CLAMP(po.prop.gp.maxVertices, 1, 1024);
    }
 
    VkResult result = VK_SUCCESS;
@@ -1022,6 +1092,10 @@ tvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
          break;
       case MESA_SHADER_VERTEX:
          cmd->gfx.vs = sh;
+         cmd->gfx.dirty |= TVK_DIRTY_SHADERS;
+         break;
+      case MESA_SHADER_GEOMETRY:
+         cmd->gfx.gs = sh;
          cmd->gfx.dirty |= TVK_DIRTY_SHADERS;
          break;
       case MESA_SHADER_FRAGMENT:

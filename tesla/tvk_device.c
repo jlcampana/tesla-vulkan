@@ -62,7 +62,22 @@ tvk_device_wait_idle(struct tvk_device *dev)
    return ret;
 }
 
-/* Copia las órdenes al anillo y las manda (con los BOs del dispositivo); no espera */
+/* ¿Escribe la GPU en el BO en estas órdenes? (entonces sus datos no están listos al enviar) */
+static bool
+tvk_bo_written(const struct tvk_bo *bo, const struct tvk_submit_bo *bos, uint32_t bo_count)
+{
+   for (uint32_t i = 0; i < bo_count; i++)
+      if (bos[i].bo == bo && bos[i].write)
+         return true;
+   return false;
+}
+
+/* Copia las órdenes al anillo y las manda (con los BOs del dispositivo); no espera.
+ *
+ * Los índices (trozos IB) se copian también al anillo con la CPU: el FIFO no ve bien los BOs nuevos
+ * porque el kernel nunca descarga la TLB del PFIFO (nv50_vmm_flush no lo incluye) y lee ceros o lo que
+ * hubo antes en esa dirección. El anillo se reserva al principio y no cambia. Si la GPU escribe los
+ * índices en las mismas órdenes, se leen del BO como antes. */
 int
 tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
                const struct tvk_cmd_ib *ibs, uint32_t ib_count,
@@ -71,16 +86,24 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
    int ret;
    if (!bytes && !ib_count)
       return 0;
-   if (dev->ring_used + bytes > dev->ring.size) {
+   uint64_t extra = 0;
+   for (uint32_t i = 0; i < ib_count; i++)
+      if (!tvk_bo_written(ibs[i].bo, bos, bo_count))
+         extra += align(ibs[i].bytes, 64);
+   /* que el anillo no crezca por los índices: sería otro BO nuevo para el FIFO */
+   const bool copy = align(bytes, 64) + extra <= dev->ring.size;
+   const uint64_t total = align(bytes, 64) + (copy ? extra : 0);
+   if (dev->ring_used + total > dev->ring.size) {
       if ((ret = tvk_device_wait_idle(dev)))
          return ret;
-      if (bytes > dev->ring.size &&
-          (ret = tvk_ring_new(dev, util_next_power_of_two(bytes))))
+      if (total > dev->ring.size &&
+          (ret = tvk_ring_new(dev, util_next_power_of_two(total))))
          return ret;
    }
 
    uint32_t off = dev->ring_used;
    memcpy((char *)dev->ring.map + off, words, bytes);
+   uint32_t data = off + align(bytes, 64);
 
    /* trozos: anillo, IB, anillo, IB… */
    struct tvk_push_entry *push = malloc((2 * ib_count + 1) * sizeof(*push));
@@ -94,7 +117,21 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
    for (uint32_t i = 0; i < ib_count; i++) {
       if (ibs[i].at > at)
          push[np++] = (struct tvk_push_entry) { &dev->ring, off + at * 4, (ibs[i].at - at) * 4 };
-      push[np++] = (struct tvk_push_entry) { ibs[i].bo, ibs[i].offset, ibs[i].bytes };
+      struct tvk_bo *bo = ibs[i].bo;
+      bool copied = false;
+      if (copy && !tvk_bo_written(bo, bos, bo_count)) {
+         bool mapped = bo->map != NULL;
+         if (mapped || !tvk_bo_map(dev->fd, bo)) {
+            memcpy((char *)dev->ring.map + data, (const char *)bo->map + ibs[i].offset, ibs[i].bytes);
+            if (!mapped)
+               tvk_bo_unmap(bo);
+            push[np++] = (struct tvk_push_entry) { &dev->ring, data, ibs[i].bytes };
+            data += align(ibs[i].bytes, 64);
+            copied = true;
+         }
+      }
+      if (!copied)
+         push[np++] = (struct tvk_push_entry) { bo, ibs[i].offset, ibs[i].bytes };
       at = ibs[i].at;
    }
    if (bytes > at * 4)
@@ -114,7 +151,7 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
    free(push);
    free(all);
    if (!ret)
-      dev->ring_used = align(off + bytes, 64);
+      dev->ring_used = data;
    return ret;
 }
 
@@ -408,7 +445,7 @@ tvk_device_init_engines(struct tvk_device *dev)
    if (tvk_dev_bo(dev, (3u << TVK_CODE_SEG_LOG2) + 0x1000, true, &dev->code) ||
        tvk_dev_bo(dev, stack_size, false, &dev->stack) ||
        tvk_dev_bo(dev, tls_size, false, &dev->tls) ||
-       tvk_dev_bo(dev, 4 << 16, false, &dev->uniforms) ||
+       tvk_dev_bo(dev, 5 << 16, false, &dev->uniforms) ||
        tvk_dev_bo(dev, 3 << 16, true, &dev->txc)) {
       tvk_device_free_bos(dev);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "memoria del dispositivo");
@@ -427,6 +464,7 @@ tvk_device_init_engines(struct tvk_device *dev)
    const uint64_t pcp = dev->uniforms.offset, aux = dev->uniforms.offset + (1 << 16);
 
    const uint64_t pvp = dev->uniforms.offset + (2 << 16), pfp = dev->uniforms.offset + (3 << 16);
+   const uint64_t pgp = dev->uniforms.offset + (4 << 16);
    const uint64_t tls = dev->tls.offset, stack = dev->stack.offset, txc = dev->txc.offset;
 
    /* 2D: como nv50_screen_init_hwctx (para BlitImage) */
@@ -484,6 +522,8 @@ tvk_device_init_engines(struct tvk_device *dev)
    OUT(pvp >> 32); OUT(pvp); OUT((TVK_CB_PVP << 16) | 0x0000);
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_CB_DEF_ADDRESS_HIGH, 3);
    OUT(pfp >> 32); OUT(pfp); OUT((TVK_CB_PFP << 16) | 0x0000);
+   OUT_MTHD(TVK_SUBC_3D, NV50_3D_CB_DEF_ADDRESS_HIGH, 3);
+   OUT(pgp >> 32); OUT(pgp); OUT((TVK_CB_PGP << 16) | 0x0000);
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_CB_DEF_ADDRESS_HIGH, 3);
    OUT(aux >> 32); OUT(aux); OUT((TVK_CB_AUX << 16) | 0x0000);
    p[c++] = tvk_pkhdr_ni(TVK_SUBC_3D, NV50_3D_SET_PROGRAM_CB, 3);

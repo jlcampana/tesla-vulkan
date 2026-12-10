@@ -57,6 +57,7 @@
 #define TVK_CODE_SEG_LOG2 19
 #define TVK_CODE_SEG_VP   0
 #define TVK_CODE_SEG_FP   1
+#define TVK_CODE_SEG_GP   2
 
 /* Buffers de constantes del hardware (127 como máximo) y ranuras cX[] de los programas */
 #define TVK_CB_PCP   126   /* constantes de empuje del cálculo → c0 */
@@ -64,6 +65,8 @@
 #define TVK_CB_UBO0  96    /* UBO i del cálculo → buffer 96+i → c(1+i) */
 #define TVK_CB_PVP   123   /* constantes de empuje de los vértices → c0 */
 #define TVK_CB_PFP   125   /* constantes de empuje de los fragmentos → c0 */
+#define TVK_CB_PGP   124   /* constantes de empuje de la geometría → c0 */
+#define TVK_CB_GS_UBO0 48  /* UBO j de la geometría → buffer 48+j → c(1+j) */
 #define TVK_CB_VS_UBO0 64  /* UBO j de los vértices → buffer 64+j → c(1+j) */
 #define TVK_CB_FS_UBO0 80  /* UBO j de los fragmentos → buffer 80+j → c(1+j) */
 #define TVK_CB_AUX_TEX_MS_OFFSET 0x080
@@ -345,6 +348,11 @@ struct tvk_gfx_prog {
    float min_sample_shading; /* del pipeline (0 = sin sombreado por muestra) */
    uint32_t interp;          /* FP_INTERPOLANT_CTRL */
    uint32_t colors;          /* SEMANTIC_COLOR */
+   /* geometría */
+   uint8_t gp_prim;          /* GP_OUTPUT_PRIMITIVE_TYPE */
+   uint16_t gp_vert_count;   /* GP_VERTEX_OUTPUT_COUNT */
+   bool has_layer, has_viewport;
+   uint8_t layerid, viewportid;  /* registro de salida de gl_Layer / gl_ViewportIndex */
 };
 
 #define TVK_FP_PER_SAMPLE 1    /* lee gl_SampleID / gl_SamplePosition o interpola por muestra */
@@ -515,7 +523,7 @@ struct tvk_cmd_buffer {
    } cs;
 
    struct {
-      struct tvk_shader *vs, *fs;
+      struct tvk_shader *vs, *gs, *fs;
       uint32_t dirty;
       struct tvk_desc_state d;
       struct {

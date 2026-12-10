@@ -79,6 +79,8 @@ tvk_get_device_features(struct vk_features *f)
    *f = (struct vk_features) {
       .robustBufferAccess = true,         /* robusto: ssbo, vertices */
       .sampleRateShading = true,          /* muestras: por_muestra */
+      .geometryShader = true,             /* geometria */
+      .shaderTessellationAndGeometryPointSize = true, /* geometria: tam_punto */
       .fullDrawIndexUint32 = true,
       .multiDrawIndirect = true,          /* indirecto, inst_indices */
       .drawIndirectFirstInstance = true,  /* indirecto */
@@ -154,6 +156,11 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .maxVertexInputAttributeOffset = 2047,
       .maxVertexInputBindingStride = 2048,
       .maxVertexOutputComponents = 64,
+      .maxGeometryShaderInvocations = 32,         /* repetidas en un bucle dentro del shader */
+      .maxGeometryInputComponents = 64,
+      .maxGeometryOutputComponents = 64,
+      .maxGeometryOutputVertices = 256,
+      .maxGeometryTotalOutputComponents = 1024,
       .maxFragmentInputComponents = 64,
       .maxFragmentOutputAttachments = 8,
       .maxFragmentDualSrcAttachments = 1,
