@@ -12,6 +12,8 @@
  *   consulta      consultas de XFB (escritas, necesarias): sin límite y con el buffer de limite;
  *                 con GetQueryPoolResults y con CmdCopyQueryPoolResults
  *   generadas     VK_EXT_primitives_generated_query: con descarte, dibujando, con GS y con una captura dentro
+ *   anidadas      consulta de XFB y de primitivas generadas activas a la vez (comparten contador), en los dos
+ *                 órdenes
  * SPDX-License-Identifier: MIT
  */
 #define L 64
@@ -586,6 +588,79 @@ p_generadas(void)
    return resultado("generadas");
 }
 
+static int
+p_anidadas(void)
+{
+   struct destino d = destino();
+   VkPipeline p = tuberia_x(SPV(xfb_vert), NULL, 0, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, d.rp);
+   struct buf vb = vertices(), x0 = xbuf(256), x1 = xbuf(512);
+   struct buf cg = buffer(2 * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT), cx = buffer(2 * 12, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   memset(cg.p, 0xcd, 2 * 8);
+   memset(cx.p, 0xcd, 2 * 12);
+   VkQueryPool qg, qx;
+   MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT, .queryCount = 2 }, NULL, &qg));
+   MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT, .queryCount = 2 }, NULL, &qx));
+   VkCommandBuffer cb = empezar();
+   vkCmdResetQueryPool(cb, qg, 0, 2);
+   vkCmdResetQueryPool(cb, qx, 0, 2);
+   empezar_rp(cb, &d);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
+   /* A: generadas por fuera (1 triángulo antes); XFB dentro (captura de 2 triángulos); después 1 sin captura */
+   vkCmdBeginQuery(cb, qg, 0, 0);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   bind_xfb(cb, 0, 1, &x0.b, (VkDeviceSize[]){ 0 }, NULL);
+   vkCmdBeginQuery(cb, qx, 0, 0);
+   begin_xfb(cb, 0, 0, NULL, NULL);
+   vkCmdDraw(cb, 6, 1, 0, 0);
+   end_xfb(cb, 0, 0, NULL, NULL);
+   vkCmdEndQuery(cb, qx, 0);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdEndQuery(cb, qg, 0);
+   /* B: XFB por fuera (1 + 2 + 1 triángulos capturados); generadas solo alrededor de los 2 del medio */
+   bind_xfb(cb, 0, 1, &x1.b, (VkDeviceSize[]){ 0 }, NULL);
+   vkCmdBeginQuery(cb, qx, 1, 0);
+   begin_xfb(cb, 0, 0, NULL, NULL);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdBeginQuery(cb, qg, 1, 0);
+   vkCmdDraw(cb, 6, 1, 0, 0);
+   vkCmdEndQuery(cb, qg, 1);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   end_xfb(cb, 0, 0, NULL, NULL);
+   vkCmdEndQuery(cb, qx, 1);
+   vkCmdEndRenderPass(cb);
+   vkCmdCopyQueryPoolResults(cb, qg, 0, 2, cg.b, 0, 8, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   vkCmdCopyQueryPoolResults(cb, qx, 0, 2, cx.b, 0, 12, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   terminar(cb);
+   uint64_t rg[2], rx[2][2];
+   MIRA(vkGetQueryPoolResults(dev, qg, 0, 2, sizeof(rg), rg, 8, VK_QUERY_RESULT_64_BIT));
+   MIRA(vkGetQueryPoolResults(dev, qx, 0, 2, sizeof(rx), rx, 16, VK_QUERY_RESULT_64_BIT));
+   const uint64_t qgq[2] = { 4, 2 }, qxq[2][2] = { { 2, 2 }, { 4, 4 } };
+   const uint32_t *g = cg.p, *xx = cx.p;
+   for (int q = 0; q < 2; q++) {
+      if (rg[q] != qgq[q] || g[2 * q] != qgq[q] || g[2 * q + 1] != 1)
+         FALLO("%c: generadas %llu (copia %u, lista %u), quería %llu", 'A' + q, (unsigned long long)rg[q],
+               g[2 * q], g[2 * q + 1], (unsigned long long)qgq[q]);
+      if (rx[q][0] != qxq[q][0] || rx[q][1] != qxq[q][1] || xx[3 * q] != qxq[q][0] ||
+          xx[3 * q + 1] != qxq[q][1] || xx[3 * q + 2] != 1)
+         FALLO("%c: XFB %llu/%llu (copia %u/%u, lista %u), quería %llu/%llu", 'A' + q,
+               (unsigned long long)rx[q][0], (unsigned long long)rx[q][1], xx[3 * q], xx[3 * q + 1], xx[3 * q + 2],
+               (unsigned long long)qxq[q][0], (unsigned long long)qxq[q][1]);
+   }
+   vkDestroyQueryPool(dev, qg, NULL);
+   vkDestroyQueryPool(dev, qx, NULL);
+   vkDestroyPipeline(dev, p, NULL);
+   buffer_fin(&cg);
+   buffer_fin(&cx);
+   buffer_fin(&x0);
+   buffer_fin(&x1);
+   buffer_fin(&vb);
+   destino_fin(&d);
+   return resultado("anidadas");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -624,6 +699,7 @@ main(int argc, char **argv)
    if (SI("geometria")) fallos += p_geometria();
    if (SI("consulta")) fallos += p_consulta();
    if (SI("generadas")) fallos += p_generadas();
+   if (SI("anidadas")) fallos += p_anidadas();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyPipelineLayout(dev, pl, NULL);
    acabar();

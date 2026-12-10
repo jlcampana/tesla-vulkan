@@ -555,6 +555,12 @@ struct tvk_cmd_buffer {
    struct util_dynarray stat_cells; /* struct tvk_stat_cell */
    /* VK_EXT_conditional_rendering: COND_MODE del 3D y del cálculo sobre 32 bytes de la memoria de subida
     * { 0, valor, 0… } comparados con { 0, 0, 0… } (EQUAL / NOT_EQUAL) */
+   /* consultas que leen GENERATED_PRIMITIVES (XFB y primitivas generadas): la primera lo pone a cero; si ya había
+    * otra activa, la nueva no lo toca y resta una foto del principio (anidada[0] XFB, [1] generadas) */
+   struct {
+      uint8_t activas;
+      bool anidada[2];
+   } gen;
    struct {
       bool active;
       uint32_t mode;
@@ -686,6 +692,7 @@ enum tvk_indirect_kind {
    TVK_IND_BYTE_COUNT,       /* DrawIndirectByteCount: vértices = (contador − count) / stride */
    TVK_IND_DECODE,           /* BC6H/BC7 emulados: descomprimir bloques del buffer en la memoria de subida */
    TVK_IND_COND_STAT,        /* dispatch con renderizado condicional y estadísticas: invocations si pasa */
+   TVK_IND_QUERY_SUB,        /* consulta anidada: el valor de 64 bits en bo+offset menos el de bo+count_offset */
 };
 
 struct tvk_cmd_indirect {

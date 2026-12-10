@@ -105,6 +105,7 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->stat_cells);
    memset(&cmd->stat, 0, sizeof(cmd->stat));
    memset(&cmd->cond, 0, sizeof(cmd->cond));
+   memset(&cmd->gen, 0, sizeof(cmd->gen));
    cmd->upload = NULL;
    cmd->upload_used = 0;
    memset(&cmd->cs, 0, sizeof(cmd->cs));

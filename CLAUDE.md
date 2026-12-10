@@ -177,7 +177,7 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   el enlace; las salidas que el FP no lee se añaden al mapa). Contadores: al acabar, consulta 0x0d005002|b<<5 a la
   memoria de subida y M2MF de los 4 bytes (+4) al contador; al reanudar y en DrawIndirectByteCount se leen con la
   CPU al enviar (`tvk_cmd_indirect.kind`), no con el FIFO. Pipelines sin FS → `tvk_fs_vacio`. Consultas de XFB
-  (`tvk_query.c`, 48 bytes): COUNTER_RESET de TRANSFORM_FEEDBACK y GENERATED_PRIMITIVES al empezar, y al acabar
+  (`tvk_query.c`, 64 bytes): COUNTER_RESET de TRANSFORM_FEEDBACK y GENERATED_PRIMITIVES al empezar, y al acabar
   QUERY_GET 0x05805002 / 0x06805002 (forma de 64 bits: { valor u64, tiempo }) en +16/+32 y una valla corta
   0x00005010 en +0; el valor final es el resultado, así que CopyQueryPoolResults es una copia M2MF (prueba xfb
   `consulta`).
@@ -187,10 +187,12 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   enviar (`tvk_cmd_indirect.stat_cell`) en un u64 de la memoria de subida que el final copia con M2MF a +144;
   cada envío lo devuelve primero a la suma de los directos (`cmd->stat_cells`). Teselación: 0. Pruebas geometria
   `estadisticas` (todo exacto: FS = 1024 píxeles) y v11 `estadisticas` (directo + indirecto, enviado dos veces).
-  primitives_generated_query (32 bytes): contador GENERATED_PRIMITIVES, que solo cuenta con STRMOUT_ENABLE; sin
+  primitives_generated_query (48 bytes): contador GENERATED_PRIMITIVES, que solo cuenta con STRMOUT_ENABLE; sin
   XFB activo, `tvk_xfb_contar` lo enciende con los 4 buffers de tamaño 0 (y EndTransformFeedback lo deja así si
-  la consulta sigue). Comparte contador con la consulta de XFB. Prueba xfb `generadas` (descarte, dibujo, GS,
-  captura dentro). Sin varios flujos de XFB; límites por debajo de los mínimos de la especificación
+  la consulta sigue). Comparte contador con la consulta de XFB: la primera de las dos que empieza lo pone a 0; si
+  la otra ya estaba activa (`cmd->gen`, en el mismo command buffer por fuerza), no lo toca y guarda una foto (XFB
+  +48, generadas +32) que una parada `TVK_IND_QUERY_SUB` resta en la CPU antes de la valla. Pruebas xfb
+  `generadas` (descarte, dibujo, GS, captura dentro) y `anidadas` (los dos órdenes). Sin varios flujos de XFB; límites por debajo de los mínimos de la especificación
   (paso 256: 64 atributos por buffer).
   Varios viewports (multiViewport, 16): VIEWPORT_*/DEPTH_RANGE/SCISSOR por índice; gl_ViewportIndex solo desde el GS
   (el VS no puede en nv50). Prueba geometria `viewports`.

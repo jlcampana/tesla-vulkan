@@ -326,6 +326,11 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
       tvk_decodificar(ind, (const uint8_t *)bo->map + ind->offset);
       goto out;
    }
+   if (ind->kind == TVK_IND_QUERY_SUB) {
+      uint64_t *fin = (uint64_t *)((char *)bo->map + ind->offset);
+      *fin -= *(const uint64_t *)((const char *)bo->map + ind->count_offset);
+      goto out;
+   }
 
    struct tvk_cmd_buffer *tmp = calloc(1, sizeof(*tmp));
    if (!tmp) {

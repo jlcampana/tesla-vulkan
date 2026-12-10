@@ -6,8 +6,10 @@
  * con COUNTER_RESET y al terminar se escriben con la forma de 64 bits ({ valor de 64 bits, tiempo }) en +16 y
  * +32; luego una valla corta (solo la secuencia) en +0. Así el resultado es el valor final, sin restas, y
  * CmdCopyQueryPoolResults lo copia con M2MF.
- * Primitivas generadas (VK_EXT_primitives_generated_query, 32 bytes): solo el contador GENERATED_PRIMITIVES en
- * +16 (el mismo que la consulta de XFB: si las dos están activas a la vez, la que empieza después lo pone a 0).
+ * Primitivas generadas (VK_EXT_primitives_generated_query, 48 bytes): solo el contador GENERATED_PRIMITIVES en
+ * +16. Es el mismo que el de las necesarias de XFB: si las dos están activas a la vez, la que empieza después no lo
+ * pone a 0 sino que guarda una foto (XFB en +48, generadas en +32) y al acabar una parada al enviar la resta en la
+ * CPU antes de escribir la secuencia.
  * Estadísticas del pipeline (160 bytes): igual, con los 8 contadores de nv50 en +16 + 16·i; las invocaciones de
  * cálculo (sin contador) en +144, copiadas al acabar desde un contador del command buffer (cmd->stat); la
  * teselación no existe y da 0.
@@ -96,9 +98,9 @@ tvk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   pool->stride = pCreateInfo->queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 48 :
+   pool->stride = pCreateInfo->queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 64 :
                   pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS ? 160 :
-                  pCreateInfo->queryType == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ? 32 : 16;
+                  pCreateInfo->queryType == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ? 48 : 16;
    uint64_t size = align64((uint64_t)pCreateInfo->queryCount * pool->stride, 4096);
    if (tvk_bo_new(dev->fd, size, 0x1000, NOUVEAU_GEM_DOMAIN_GART, 0, 0, &pool->bo) ||
        tvk_bo_map(dev->fd, &pool->bo)) {
@@ -164,6 +166,43 @@ tvk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint
 }
 
 static void
+query_get(struct tvk_cmd_buffer *cmd, struct tvk_query_pool *pool, uint32_t query, uint32_t off, uint32_t get);
+
+/* Empieza una consulta que lee GENERATED_PRIMITIVES (i: 0 XFB, 1 generadas); foto: dónde guardarla si es anidada */
+static void
+gen_empezar(struct tvk_cmd_buffer *cmd, struct tvk_query_pool *pool, uint32_t query, unsigned i, uint32_t foto)
+{
+   cmd->gen.anidada[i] = cmd->gen.activas > 0;
+   cmd->gen.activas++;
+   if (cmd->gen.anidada[i])
+      query_get(cmd, pool, query, foto, 0x06805002);
+   else
+      tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, NV50_3D_COUNTER_RESET_GENERATED_PRIMITIVES);
+}
+
+/* Tras escribir el valor final en fin: si era anidada, la parada que le resta la foto */
+static void
+gen_acabar(struct tvk_cmd_buffer *cmd, struct tvk_query_pool *pool, uint32_t query, unsigned i, uint32_t fin,
+           uint32_t foto)
+{
+   if (cmd->gen.activas)
+      cmd->gen.activas--;
+   if (!cmd->gen.anidada[i])
+      return;
+   cmd->gen.anidada[i] = false;
+   const uint64_t base = (uint64_t)query * pool->stride;
+   struct tvk_cmd_indirect ind = {
+      .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
+      .ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
+      .kind = TVK_IND_QUERY_SUB,
+      .bo = &pool->bo,
+      .offset = base + fin,
+      .count_offset = base + foto,
+   };
+   util_dynarray_append(&cmd->indirect, ind);
+}
+
+static void
 query_get(struct tvk_cmd_buffer *cmd, struct tvk_query_pool *pool, uint32_t query, uint32_t off, uint32_t get)
 {
    uint64_t addr = pool->bo.offset + (uint64_t)query * pool->stride + off;
@@ -187,10 +226,10 @@ tvk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool
       tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_SAMPLECNT_ENABLE, 1);
    } else if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
       tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, NV50_3D_COUNTER_RESET_TRANSFORM_FEEDBACK);
-      tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, NV50_3D_COUNTER_RESET_GENERATED_PRIMITIVES);
+      gen_empezar(cmd, pool, query, 0, 48);
    } else if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) {
       tvk_xfb_contar(cmd, true);
-      tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, NV50_3D_COUNTER_RESET_GENERATED_PRIMITIVES);
+      gen_empezar(cmd, pool, query, 1, 32);
    } else if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
       for (unsigned i = 0; i < 8; i++)
          tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, stat_reset[i]);
@@ -218,9 +257,11 @@ tvk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, 
    } else if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
       query_get(cmd, pool, query, 16, 0x05805002);   /* primitivas escritas */
       query_get(cmd, pool, query, 32, 0x06805002);   /* primitivas generadas */
+      gen_acabar(cmd, pool, query, 0, 32, 48);
       query_get(cmd, pool, query, 0, 0x00005010);    /* valla: la secuencia */
    } else if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) {
       query_get(cmd, pool, query, 16, 0x06805002);
+      gen_acabar(cmd, pool, query, 1, 16, 32);
       query_get(cmd, pool, query, 0, 0x00005010);
       tvk_xfb_contar(cmd, false);
    } else if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
