@@ -19,7 +19,9 @@ Vulkan 1.0 parcial. Funciona `vkcube` (Wayland), unos 90 fotogramas por segundo 
   texturas 1D, 2D, arrays, cubos y 3D, texturas comprimidas BC1–BC5 (DXT; BC6H/BC7 no los tiene Tesla), instancias (con `firstInstance`, `gl_InstanceIndex`, `gl_VertexIndex`), draws indirectos (resueltos por la CPU),
   profundidad, plantilla (stencil), mezcla, eliminación de caras, UBO, constantes de empuje, consultas de oclusión
   y de tiempo, `BlitImage` (motor 2D, con escala, conversión de formato y espejo), `ClearColorImage`, eventos,
-  `DispatchIndirect`, presentación en Wayland (copia a buffer lineal + dma-buf).
+  `DispatchIndirect`, presentación en Wayland (copia a buffer lineal + dma-buf). Formatos: color de 8, 16 y 32 bits
+  por componente (UNORM, SNORM, UINT, SINT, SFLOAT, sRGB), empaquetados 10:10:10:2, 11:11:10, 9:9:9:5, 5:6:5,
+  1:5:5:5 y 4:4:4:4, y vértices también SCALED y de 3 componentes (`pruebas/formatos.c` los comprueba uno a uno).
 - **Escrito pero sin probar**: presentación en X11, importar memoria dma-buf, `ClearDepthStencilImage`.
 - **Falta**: imágenes de almacenamiento, multimuestreo, distancias de
   recorte, tamaño de punto, shaders de geometría, caché de shaders, `robustBufferAccess`.
@@ -50,7 +52,7 @@ En el equipo de pruebas (usuario en el grupo `render`):
 ```sh
 VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vulkaninfo --summary
 VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vkcube --wsi wayland
-cd ~/vk && VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo   # y ./calculo, ./copia, ./memoria
+cd ~/vk && VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo   # y ./formatos, ./calculo, ./copia, ./memoria
 ```
 
 Depuración: `TVK_DEBUG_SHADER=1` (código de los shaders), `TVK_DEBUG_PUSH=1` (órdenes enviadas),

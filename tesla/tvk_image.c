@@ -282,7 +282,13 @@ tvk_tic_source(uint32_t fmt_tic, VkComponentSwizzle sw, unsigned identity)
    };
    switch (sw) {
    case VK_COMPONENT_SWIZZLE_ZERO: return G80_TIC_SOURCE_ZERO;
-   case VK_COMPONENT_SWIZZLE_ONE: return G80_TIC_SOURCE_ONE_FLOAT;
+   case VK_COMPONENT_SWIZZLE_ONE: {
+      /* los enteros quieren el 1 entero (en los de profundidad el tipo de R puede ser UINT, el de G no) */
+      const uint32_t r = (fmt_tic & G80_TIC_0_R_DATA_TYPE__MASK) >> G80_TIC_0_R_DATA_TYPE__SHIFT;
+      const uint32_t g = (fmt_tic & G80_TIC_0_G_DATA_TYPE__MASK) >> G80_TIC_0_G_DATA_TYPE__SHIFT;
+      const bool entero = (r == G80_TIC_TYPE_UINT || r == G80_TIC_TYPE_SINT) && g == r;
+      return entero ? G80_TIC_SOURCE_ONE_INT : G80_TIC_SOURCE_ONE_FLOAT;
+   }
    case VK_COMPONENT_SWIZZLE_R: return (fmt_tic >> shift[0]) & 7;
    case VK_COMPONENT_SWIZZLE_G: return (fmt_tic >> shift[1]) & 7;
    case VK_COMPONENT_SWIZZLE_B: return (fmt_tic >> shift[2]) & 7;

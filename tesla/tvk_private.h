@@ -102,6 +102,7 @@ struct tvk_mem_type {
 #define TVK_FMT_ZS      (1 << 4)
 #define TVK_FMT_STENCIL (1 << 5)
 #define TVK_FMT_SRGB    (1 << 6)
+#define TVK_FMT_INT     (1 << 7)   /* UINT/SINT: sin filtro lineal ni mezcla */
 
 struct tvk_format {
    VkFormat vk;

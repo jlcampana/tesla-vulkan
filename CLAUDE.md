@@ -75,6 +75,9 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   Comprimidos BC1–BC5 (`fmt->blk` = 4; bpp por bloque, kind 0x70): disposición, copias y subresource layout en
   bloques (`tvk_fmt_blocks`); solo en mosaico. BC6H/BC7 son de Fermi (nv50_formats: uso `t` = 0 en nv50), así que
   `textureCompressionBC` sigue apagado. Prueba bc1.
+  Tabla de formatos ampliada con nv50_formats.c (enteros sin filtro lineal, mezcla ni blit: `TVK_FMT_INT`; swizzle
+  ONE → ONE_INT en enteros). `pruebas/formatos.c` (lee/escribe/borra/vertices, un formato por línea). A2B10G10R10_SNORM
+  como textura sale UNORM en el hardware: solo vértice.
   Falta: DrawIndirectCount, storage images,
   multimuestreo, distancias de recorte, tamaño de punto, caché de shaders.
 
