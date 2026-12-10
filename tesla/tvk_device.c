@@ -294,6 +294,8 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
       const uint32_t *a = (const uint32_t *)((const char *)bo->map + ind->offset + (uint64_t)k * ind->stride);
       if (ind->dispatch) {
          tvk_emit_dispatch(tmp, a[0], a[1], a[2]);
+         if (ind->stat_cell)
+            *ind->stat_cell += (uint64_t)a[0] * a[1] * a[2] * ind->threads;
          continue;
       }
       struct tvk_draw d = ind->draw;
@@ -327,6 +329,9 @@ tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
 {
    uint32_t from = 0, ib = 0;
    int ret;
+   /* invocaciones de cálculo de las estadísticas: lo de los directos; los indirectos suman al resolverse */
+   util_dynarray_foreach(&cmd->stat_cells, struct tvk_stat_cell, c)
+      *c->map = c->base;
    util_dynarray_foreach(&cmd->indirect, struct tvk_cmd_indirect, ind) {
       if ((ret = tvk_run_range(dev, cmd, cmd, from, ind->at, &ib, ind->ib_at)))
          return ret;

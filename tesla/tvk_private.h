@@ -507,6 +507,11 @@ struct tvk_desc_state {
 #define TVK_MAX_RTS 8
 #define TVK_MAX_VBS 16
 
+struct tvk_stat_cell {
+   uint64_t *map;
+   uint64_t base;
+};
+
 struct tvk_cmd_buffer {
    struct vk_command_buffer vk;
    /* push descriptors (0 gráficos, 1 cálculo): los juegos se leen al grabar, así que basta uno mutable */
@@ -518,6 +523,15 @@ struct tvk_cmd_buffer {
    struct util_dynarray indirect; /* struct tvk_cmd_indirect: draws que se completan al enviar */
    struct tvk_bo *upload;
    uint32_t upload_used;
+   /* estadísticas del pipeline: el hardware no cuenta las invocaciones de cálculo. Con una consulta activa,
+    * los dispatch directos suman al grabar y los indirectos suman al enviar en un contador de la memoria de
+    * subida que el final de la consulta copia; cada envío lo devuelve primero a lo de los directos */
+   struct {
+      uint64_t *cell;              /* contador de la consulta activa (NULL: ninguna) */
+      uint64_t addr;               /* su dirección en la GPU */
+      uint64_t sum;                /* lo de los dispatch directos */
+   } stat;
+   struct util_dynarray stat_cells; /* struct tvk_stat_cell */
    struct vk_vertex_input_state dyn_vi;
    struct vk_sample_locations_state dyn_sl;
 
@@ -646,6 +660,8 @@ struct tvk_cmd_indirect {
    uint32_t ib_at;           /* trozos IB grabados antes */
    uint8_t kind;             /* enum tvk_indirect_kind */
    bool dispatch;            /* DispatchIndirect: {x, y, z} */
+   uint64_t *stat_cell;      /* DispatchIndirect con estadísticas: suma x·y·z·threads aquí */
+   uint32_t threads;
    struct tvk_bo *xfb_bo[4]; /* TVK_IND_XFB: contador de cada buffer (o NULL) */
    uint64_t xfb_offset[4];
    struct tvk_draw draw;     /* plantilla: primitiva e índices */

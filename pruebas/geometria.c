@@ -15,6 +15,7 @@
  *   sin_gs        el mismo command buffer dibuja con GS y luego sin él
  *   viewports     gl_ViewportIndex con 4 viewports (uno por cuadrante) y scissor propio en el último
  *   multiview     render pass con viewMask 0b101 (sin GS): gl_ViewIndex en el VS, borrado y ClearAttachments
+ *   estadisticas  consulta de estadísticas del pipeline (las 11) alrededor de cuadros
  * SPDX-License-Identifier: MIT
  */
 #define L 64
@@ -236,6 +237,10 @@ resultado(const char *nombre)
    return r;
 }
 
+/* estadisticas: si hay pool, dibujar() pone el draw dentro de la consulta 0 y copia el resultado a est_copia */
+static VkQueryPool est_pool;
+static struct buf est_copia;
+
 /* Dibuja n vértices con el GS dado en un destino de «capas» capas y devuelve lo leído */
 static struct buf
 dibujar(const uint32_t *gs, size_t gs_tam, const uint32_t *fs, size_t fs_tam, VkPrimitiveTopology top,
@@ -245,6 +250,8 @@ dibujar(const uint32_t *gs, size_t gs_tam, const uint32_t *fs, size_t fs_tam, Vk
    VkPipeline p = tuberia_g(gs, gs_tam, fs, fs_tam, top, d.rp);
    struct buf vb = vertices(n, v);
    VkCommandBuffer cb = empezar();
+   if (est_pool)
+      vkCmdResetQueryPool(cb, est_pool, 0, 1);
    empezar_rp(cb, &d);
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
    vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
@@ -252,8 +259,14 @@ dibujar(const uint32_t *gs, size_t gs_tam, const uint32_t *fs, size_t fs_tam, Vk
       vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, NULL);
    if (empuje)
       vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_GEOMETRY_BIT, 0, 16, empuje);
+   if (est_pool)
+      vkCmdBeginQuery(cb, est_pool, 0, 0);
    vkCmdDraw(cb, n, 1, 0, 0);
+   if (est_pool)
+      vkCmdEndQuery(cb, est_pool, 0);
    struct buf b = leer(cb, &d);
+   if (est_pool)
+      vkCmdCopyQueryPoolResults(cb, est_pool, 0, 1, est_copia.b, 0, 48, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
    terminar(cb);
    vkDestroyPipeline(dev, p, NULL);
    buffer_fin(&vb);
@@ -515,6 +528,51 @@ p_multiview(void)
 }
 
 /* el mismo command buffer: con GS (color girado) en la mitad izquierda y sin GS en la derecha */
+/* 4 puntos → 4 cuadrados (2 triángulos cada uno) de 16×16 píxeles */
+static int
+p_estadisticas(void)
+{
+   MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS, .queryCount = 1, .pipelineStatistics = 0x7ff },
+        NULL, &est_pool));
+   est_copia = buffer(48, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   memset(est_copia.p, 0xcd, 48);
+   const float pts[4][4] = { { -0.5f, -0.5f, 0, 0.2f }, { 0.5f, -0.5f, 0, 0.4f },
+                             { -0.5f, 0.5f, 0, 0.6f }, { 0.5f, 0.5f, 0, 0.8f } };
+   struct buf b = dibujar(SPV(geo_cuadro_geom), SPV(geo_frag), VK_PRIMITIVE_TOPOLOGY_POINT_LIST, 4, pts, 1,
+                          VK_NULL_HANDLE, NULL);
+   buffer_fin(&b);
+   static const char *const nombre[11] = { "vértices", "primitivas", "VS", "GS", "prim. GS", "recorte",
+                                           "prim. recorte", "FS", "TCS", "TES", "CS" };
+   /* exactas salvo el FS, que puede contar de más (invocaciones auxiliares de los cuadros de 2×2) */
+   static const uint64_t quiero[11] = { 4, 4, 4, 4, 8, 8, 8, 4 * 16 * 16, 0, 0, 0 };
+   uint64_t r[12];
+   memset(r, 0xcd, sizeof(r));
+   VkResult res = vkGetQueryPoolResults(dev, est_pool, 0, 1, sizeof(r), r, sizeof(r),
+                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   if (res != VK_SUCCESS || r[11] != 1)
+      FALLO("vkGetQueryPoolResults = %d, lista %llu", res, (unsigned long long)r[11]);
+   const uint32_t *c = est_copia.p;
+   char todo_[200] = "";
+   for (int i = 0; i < 11; i++) {
+      char t[32];
+      snprintf(t, sizeof(t), " %s=%llu", nombre[i], (unsigned long long)r[i]);
+      strncat(todo_, t, sizeof(todo_) - strlen(todo_) - 1);
+      const bool ok = i == 7 ? r[i] >= quiero[i] && r[i] <= quiero[i] + 4 * 64 : r[i] == quiero[i];
+      if (!ok)
+         FALLO("%s = %llu, quería %llu", nombre[i], (unsigned long long)r[i], (unsigned long long)quiero[i]);
+      if (c[i] != (uint32_t)r[i])
+         FALLO("copia %s = %u, GetQueryPoolResults %llu", nombre[i], c[i], (unsigned long long)r[i]);
+   }
+   if (c[11] != 1)
+      FALLO("copia: disponibilidad %u", c[11]);
+   printf("  %s\n", todo_);
+   vkDestroyQueryPool(dev, est_pool, NULL);
+   est_pool = VK_NULL_HANDLE;
+   buffer_fin(&est_copia);
+   return resultado("estadisticas");
+}
+
 static int
 p_sin_gs(void)
 {
@@ -556,7 +614,7 @@ main(int argc, char **argv)
    pnext_dispositivo = &(VkPhysicalDeviceMultiviewFeatures){
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES, .multiview = VK_TRUE };
    iniciar(&(VkPhysicalDeviceFeatures){ .geometryShader = VK_TRUE, .shaderTessellationAndGeometryPointSize = VK_TRUE,
-                                        .multiViewport = VK_TRUE });
+                                        .multiViewport = VK_TRUE, .pipelineStatisticsQuery = VK_TRUE });
    MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1,
         .pBindings = &(VkDescriptorSetLayoutBinding){ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
@@ -568,6 +626,7 @@ main(int argc, char **argv)
 #define SI(n) (argc < 2 || pedida(argc, argv, n))
    int fallos = 0;
    if (SI("pasar")) fallos += p_pasar();
+   if (SI("estadisticas")) fallos += p_estadisticas();
    if (SI("cuadros")) fallos += p_cuadros();
    if (SI("lineas")) fallos += p_lineas();
    if (SI("primid")) fallos += p_primid();

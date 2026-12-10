@@ -101,6 +101,8 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->refs);
    util_dynarray_clear(&cmd->ibs);
    util_dynarray_clear(&cmd->indirect);
+   util_dynarray_clear(&cmd->stat_cells);
+   memset(&cmd->stat, 0, sizeof(cmd->stat));
    cmd->upload = NULL;
    cmd->upload_used = 0;
    memset(&cmd->cs, 0, sizeof(cmd->cs));
@@ -125,6 +127,7 @@ tvk_cmd_destroy(struct vk_command_buffer *vk_cmd)
    util_dynarray_fini(&cmd->refs);
    util_dynarray_fini(&cmd->ibs);
    util_dynarray_fini(&cmd->indirect);
+   util_dynarray_fini(&cmd->stat_cells);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&cmd->vk.pool->alloc, cmd);
 }
@@ -155,6 +158,7 @@ tvk_cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    util_dynarray_init(&cmd->owned, NULL);
    util_dynarray_init(&cmd->ibs, NULL);
    util_dynarray_init(&cmd->indirect, NULL);
+   util_dynarray_init(&cmd->stat_cells, NULL);
    cmd->vk.dynamic_graphics_state.vi = &cmd->dyn_vi;
    cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->dyn_sl;
 
@@ -548,8 +552,13 @@ tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t base
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    if (!gx || !gy || !gz)
       return;
-   if (tvk_flush_compute(cmd))
-      tvk_emit_dispatch_base(cmd, baseX, baseY, baseZ, gx, gy, gz);
+   if (!tvk_flush_compute(cmd))
+      return;
+   tvk_emit_dispatch_base(cmd, baseX, baseY, baseZ, gx, gy, gz);
+   if (cmd->stat.cell) {
+      const struct tvk_shader *sh = cmd->cs.shader;
+      cmd->stat.sum += (uint64_t)gx * gy * gz * sh->block[0] * sh->block[1] * sh->block[2];
+   }
 }
 
 /* Tesla no lee el tamaño del grid de memoria: se resuelve al enviar, como los draws indirectos */
@@ -564,6 +573,8 @@ tvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer, VkDevic
       .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
       .ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
       .dispatch = true,
+      .stat_cell = cmd->stat.cell,
+      .threads = cmd->cs.shader->block[0] * cmd->cs.shader->block[1] * cmd->cs.shader->block[2],
       .bo = &buf->mem->bo,
       .offset = buf->offset + offset,
       .count = 1,

@@ -6,10 +6,14 @@
  * con COUNTER_RESET y al terminar se escriben con la forma de 64 bits ({ valor de 64 bits, tiempo }) en +16 y
  * +32; luego una valla corta (solo la secuencia) en +0. Así el resultado es el valor final, sin restas, y
  * CmdCopyQueryPoolResults lo copia con M2MF.
+ * Estadísticas del pipeline (160 bytes): igual, con los 8 contadores de nv50 en +16 + 16·i; las invocaciones de
+ * cálculo (sin contador) en +144, copiadas al acabar desde un contador del command buffer (cmd->stat); la
+ * teselación no existe y da 0.
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
 
+#include "util/bitscan.h"
 #include "util/os_time.h"
 
 #include <string.h>
@@ -24,11 +28,37 @@ struct tvk_query_pool {
    uint32_t stride;   /* bytes por consulta */
 };
 
+/* Estadísticas: QUERY_GET (forma de 64 bits) y COUNTER_RESET de cada contador, en el orden de los bits de
+ * VkQueryPipelineStatisticFlagBits (como nv50_query_hw.c) */
+static const uint32_t stat_get[8] = {
+   0x00801002, /* VFETCH, VERTICES */
+   0x01801002, /* VFETCH, PRIMS */
+   0x02802002, /* VP, LAUNCHES */
+   0x03806002, /* GP, LAUNCHES */
+   0x04806002, /* GP, PRIMS_OUT */
+   0x07804002, /* RAST, PRIMS_IN */
+   0x08804002, /* RAST, PRIMS_OUT */
+   0x0980a002, /* ROP, PIXELS */
+};
+static const uint32_t stat_reset[8] = {
+   NV50_3D_COUNTER_RESET_VFETCH_VERTICES, NV50_3D_COUNTER_RESET_VFETCH_PRIMITIVES,
+   NV50_3D_COUNTER_RESET_VP_LAUNCHES, NV50_3D_COUNTER_RESET_GP_LAUNCHES,
+   NV50_3D_COUNTER_RESET_GP_PRIMITIVES_OUT, NV50_3D_COUNTER_RESET_RAST_PRIMITIVES_PRECLIP,
+   NV50_3D_COUNTER_RESET_RAST_PRIMITIVES_POSTCLIP, NV50_3D_COUNTER_RESET_FP_PIXELS,
+};
+#define STAT_CS_OFF 144
+#define SIN_VALOR UINT32_MAX   /* el valor es 0 (teselación) */
+
 /* Valores de una consulta: cuántos, dónde están y si son de 64 bits */
 static void
-query_values(const struct tvk_query_pool *pool, uint32_t *n, uint32_t off[2], bool *is64)
+query_values(const struct tvk_query_pool *pool, uint32_t *n, uint32_t off[11], bool *is64)
 {
    switch (pool->vk.query_type) {
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+      *n = 0, *is64 = true;
+      u_foreach_bit(b, pool->vk.pipeline_statistics)
+         off[(*n)++] = b < 8 ? 16 + 16 * b : b == 10 ? STAT_CS_OFF : SIN_VALOR;
+      break;
    case VK_QUERY_TYPE_TIMESTAMP:
       *n = 1, off[0] = 8, *is64 = true;
       break;
@@ -51,7 +81,8 @@ tvk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
 
    if (pCreateInfo->queryType != VK_QUERY_TYPE_OCCLUSION &&
        pCreateInfo->queryType != VK_QUERY_TYPE_TIMESTAMP &&
-       pCreateInfo->queryType != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)
+       pCreateInfo->queryType != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT &&
+       pCreateInfo->queryType != VK_QUERY_TYPE_PIPELINE_STATISTICS)
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT, "tipo de consulta %d sin hacer",
                        pCreateInfo->queryType);
 
@@ -59,7 +90,8 @@ tvk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   pool->stride = pCreateInfo->queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 48 : 16;
+   pool->stride = pCreateInfo->queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 48 :
+                  pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS ? 160 : 16;
    uint64_t size = align64((uint64_t)pCreateInfo->queryCount * pool->stride, 4096);
    if (tvk_bo_new(dev->fd, size, 0x1000, NOUVEAU_GEM_DOMAIN_GART, 0, 0, &pool->bo) ||
        tvk_bo_map(dev->fd, &pool->bo)) {
@@ -149,6 +181,17 @@ tvk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool
    } else if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
       tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, NV50_3D_COUNTER_RESET_TRANSFORM_FEEDBACK);
       tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, NV50_3D_COUNTER_RESET_GENERATED_PRIMITIVES);
+   } else if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      for (unsigned i = 0; i < 8; i++)
+         tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COUNTER_RESET, stat_reset[i]);
+      struct tvk_bo *bo;
+      uint32_t off;
+      void *map;
+      if (tvk_cmd_upload(cmd, 8, 8, &bo, &off, &map) != VK_SUCCESS)
+         return;
+      cmd->stat.cell = map;
+      cmd->stat.addr = bo->offset + off;
+      cmd->stat.sum = 0;
    }
 }
 
@@ -166,6 +209,20 @@ tvk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, 
       query_get(cmd, pool, query, 16, 0x05805002);   /* primitivas escritas */
       query_get(cmd, pool, query, 32, 0x06805002);   /* primitivas generadas */
       query_get(cmd, pool, query, 0, 0x00005010);    /* valla: la secuencia */
+   } else if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      if (cmd->stat.cell) {
+         /* invocaciones de cálculo: lo de los directos, más lo que sumen los indirectos al enviar */
+         struct tvk_stat_cell c = { cmd->stat.cell, cmd->stat.sum };
+         *c.map = c.base;
+         util_dynarray_append(&cmd->stat_cells, c);
+         tvk_cmd_ref_bo(cmd, &pool->bo, true);
+         tvk_cmd_m2mf_copy(cmd, pool->bo.offset + (uint64_t)query * pool->stride + STAT_CS_OFF,
+                           cmd->stat.addr, 8);
+         cmd->stat.cell = NULL;
+      }
+      for (unsigned i = 0; i < 8; i++)
+         query_get(cmd, pool, query, 16 + 16 * i, stat_get[i]);
+      query_get(cmd, pool, query, 0, 0x00005010);
    }
 }
 
@@ -192,7 +249,7 @@ tvk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool, uint32_t firstQu
    if (vk_device_is_lost(&dev->vk))
       return VK_ERROR_DEVICE_LOST;
 
-   uint32_t n, off[2];
+   uint32_t n, off[11];
    bool is64;
    query_values(pool, &n, off, &is64);
 
@@ -217,7 +274,8 @@ tvk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool, uint32_t firstQu
       char *dst = (char *)pData + i * stride;
       bool write = avail || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
       for (uint32_t k = 0; k < n; k++) {
-         uint64_t v = is64 ? *(const uint64_t *)(q + off[k]) : *(const uint32_t *)(q + off[k]);
+         uint64_t v = off[k] == SIN_VALOR ? 0 :
+                      is64 ? *(const uint64_t *)(q + off[k]) : *(const uint32_t *)(q + off[k]);
          if (!write)
             continue;
          if (flags & VK_QUERY_RESULT_64_BIT)
@@ -244,14 +302,12 @@ tvk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool
    VK_FROM_HANDLE(tvk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(tvk_buffer, dst, dstBuffer);
 
-   uint32_t n, off[2];
+   uint32_t n, off[11];
    bool is64;
    query_values(pool, &n, off, &is64);
    const bool r64 = flags & VK_QUERY_RESULT_64_BIT;
    const uint32_t elem = r64 ? 8 : 4;
-   uint64_t zeros = 0;
-   if (r64)
-      zeros = cmd_zeros(cmd, 16);
+   uint64_t zeros = cmd_zeros(cmd, 16);
 
    /* las consultas pueden venir de este mismo command buffer: que termine lo anterior */
    tvk_cmd_serialize(cmd);
@@ -262,7 +318,9 @@ tvk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool
       uint64_t d = dst->addr + dstOffset + i * stride;
       /* valores (de 64 bits a 32: la mitad baja) */
       for (uint32_t k = 0; k < n; k++) {
-         if (r64 && !is64) {
+         if (off[k] == SIN_VALOR) {
+            tvk_cmd_m2mf_copy(cmd, d + k * elem, zeros, elem);
+         } else if (r64 && !is64) {
             tvk_cmd_m2mf_copy(cmd, d + k * elem, src + off[k], 4);
             tvk_cmd_m2mf_copy(cmd, d + k * elem + 4, zeros, 4);
          } else {

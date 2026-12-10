@@ -141,7 +141,14 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   (`tvk_query.c`, 48 bytes): COUNTER_RESET de TRANSFORM_FEEDBACK y GENERATED_PRIMITIVES al empezar, y al acabar
   QUERY_GET 0x05805002 / 0x06805002 (forma de 64 bits: { valor u64, tiempo }) en +16/+32 y una valla corta
   0x00005010 en +0; el valor final es el resultado, así que CopyQueryPoolResults es una copia M2MF (prueba xfb
-  `consulta`). Sin varios flujos; límites por debajo de los mínimos de la especificación
+  `consulta`).
+  Estadísticas del pipeline (160 bytes por consulta): igual que XFB con los 8 contadores de nv50 (VFETCH vértices y
+  primitivas, VP, GP, GP prims, RAST pre/post recorte, ROP píxeles = FS) en +16 + 16·i. El cálculo no tiene
+  contador: con la consulta activa, los dispatch directos suman al grabar (`cmd->stat.sum`) y los indirectos al
+  enviar (`tvk_cmd_indirect.stat_cell`) en un u64 de la memoria de subida que el final copia con M2MF a +144;
+  cada envío lo devuelve primero a la suma de los directos (`cmd->stat_cells`). Teselación: 0. Pruebas geometria
+  `estadisticas` (todo exacto: FS = 1024 píxeles) y v11 `estadisticas` (directo + indirecto, enviado dos veces).
+  Sin varios flujos de XFB; límites por debajo de los mínimos de la especificación
   (paso 256: 64 atributos por buffer).
   Varios viewports (multiViewport, 16): VIEWPORT_*/DEPTH_RANGE/SCISSOR por índice; gl_ViewportIndex solo desde el GS
   (el VS no puede en nv50). Prueba geometria `viewports`.

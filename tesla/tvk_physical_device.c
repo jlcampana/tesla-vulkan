@@ -136,6 +136,7 @@ tvk_get_device_features(struct vk_features *f)
       .shaderImageGatherExtended = true,  /* triangulo: gather (desplazamiento calculado) */
       .shaderStorageImageExtendedFormats = true, /* imagenes: formatos */
       .occlusionQueryPrecise = true,      /* triangulo: consultas (cuenta exacta) */
+      .pipelineStatisticsQuery = true,    /* geometria y v11: estadisticas */
       .transformFeedback = true,          /* xfb */
 
       /* Vulkan 1.1 */

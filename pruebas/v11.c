@@ -7,6 +7,8 @@
  *   plantilla   vkUpdateDescriptorSetWithTemplate (SSBO, UBO y array de 2 SSBO con paso propio)
  *   version     apiVersion 1.1 y propiedades de multiview y subgrupos
  *   push        VK_KHR_push_descriptor: escrituras y plantilla; el segundo push solo cambia dos bindings
+ *   estadisticas  invocaciones de cálculo (pipelineStatisticsQuery, 1.0): dispatch directo e indirecto dentro
+ *                 de la consulta y uno fuera; el command buffer se envía dos veces
  * SPDX-License-Identifier: MIT
  */
 #define L 16
@@ -313,6 +315,59 @@ p_push(void)
 }
 
 static int
+p_estadisticas(void)
+{
+   struct calc c = calc(v11_base, sizeof(v11_base), 1, &un_ssbo);   /* local_size_x = 4 */
+   struct buf o = buffer(1024 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   struct buf ind = buffer(12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+   struct buf cop = buffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   ((uint32_t *)ind.p)[0] = 2, ((uint32_t *)ind.p)[1] = 3, ((uint32_t *)ind.p)[2] = 1;
+   VkDescriptorSet ds = juego(&c);
+   escribir_ssbo(ds, 0, o.b);
+   VkQueryPool qp;
+   MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS, .queryCount = 1,
+        .pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT }, NULL, &qp));
+   VkCommandBuffer cb;
+   MIRA(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 }, &cb));
+   MIRA(vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }));
+   vkCmdResetQueryPool(cb, qp, 0, 1);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 1, &ds, 0, NULL);
+   vkCmdDispatch(cb, 1, 1, 1);                  /* fuera: no cuenta */
+   vkCmdBeginQuery(cb, qp, 0, 0);
+   vkCmdDispatch(cb, 3, 2, 2);                  /* 48 */
+   vkCmdDispatchIndirect(cb, ind.b, 0);         /* 2·3·1·4 = 24 */
+   vkCmdEndQuery(cb, qp, 0);
+   vkCmdDispatch(cb, 2, 1, 1);                  /* fuera */
+   vkCmdCopyQueryPoolResults(cb, qp, 0, 1, cop.b, 0, 16,
+                             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   MIRA(vkEndCommandBuffer(cb));
+   for (int vez = 0; vez < 2; vez++) {
+      memset(cop.p, 0xcd, 16);
+      MIRA(vkQueueSubmit(q, 1, &(VkSubmitInfo){ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+           .commandBufferCount = 1, .pCommandBuffers = &cb }, VK_NULL_HANDLE));
+      MIRA(vkQueueWaitIdle(q));
+      uint64_t r[2] = { 0xcdcd, 0xcdcd };
+      MIRA(vkGetQueryPoolResults(dev, qp, 0, 1, sizeof(r), r, sizeof(r),
+                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+      const uint64_t *cp = cop.p;
+      if (r[0] != 72 || cp[0] != 72 || cp[1] != 1)
+         FALLO("envío %d: GetQueryPoolResults %llu, copia %llu (lista %llu); quería 72", vez + 1,
+               (unsigned long long)r[0], (unsigned long long)cp[0], (unsigned long long)cp[1]);
+   }
+   vkFreeCommandBuffers(dev, pool, 1, &cb);
+   vkDestroyQueryPool(dev, qp, NULL);
+   buffer_fin(&cop);
+   buffer_fin(&ind);
+   buffer_fin(&o);
+   calc_fin(&c);
+   return resultado("estadisticas");
+}
+
+static int
 p_version(void)
 {
    VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
@@ -339,7 +394,7 @@ main(int argc, char **argv)
    static const char *const ext[] = { "VK_KHR_push_descriptor" };
    ext_dispositivo = ext;
    n_ext_dispositivo = 1;
-   iniciar(&(VkPhysicalDeviceFeatures){ 0 });
+   iniciar(&(VkPhysicalDeviceFeatures){ .pipelineStatisticsQuery = VK_TRUE });
    MIRA(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 16, .poolSizeCount = 2,
         .pPoolSizes = (VkDescriptorPoolSize[]){ { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 },
@@ -351,6 +406,7 @@ main(int argc, char **argv)
    if (SI("subgrupo")) fallos += p_subgrupo();
    if (SI("plantilla")) fallos += p_plantilla();
    if (SI("push")) fallos += p_push();
+   if (SI("estadisticas")) fallos += p_estadisticas();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyDescriptorPool(dev, dp, NULL);
    acabar();
