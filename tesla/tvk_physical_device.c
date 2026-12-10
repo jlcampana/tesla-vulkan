@@ -350,8 +350,8 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .supportsNonZeroFirstInstance = true,
       .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
       .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-      .independentResolveNone = false,
-      .independentResolve = false,
+      .independentResolveNone = true,   /* el aspecto con NONE se guarda y se repone */
+      .independentResolve = true,       /* con un solo modo no hay más combinaciones que con NONE */
    };
 
    snprintf(p->deviceName, sizeof(p->deviceName), "NVIDIA %s (NV%02X, tesla)",

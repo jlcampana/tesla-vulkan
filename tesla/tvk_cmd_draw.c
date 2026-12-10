@@ -217,9 +217,17 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
    if (zs_att) {
       VK_FROM_HANDLE(tvk_image_view, view, zs_att->imageView);
       cmd->gfx.rp.zs = view;
-      /* sin resolución independiente: los dos aspectos llevan el mismo modo (SAMPLE_ZERO) */
-      if (zs_att->resolveMode != VK_RESOLVE_MODE_NONE && zs_att->resolveImageView)
-         cmd->gfx.rp.zs_resolve = tvk_image_view_from_handle(zs_att->resolveImageView);
+      /* SAMPLE_ZERO o NONE en cada aspecto (independentResolveNone): se resuelve la palabra entera y, si un aspecto
+       * con los dos en el formato lleva NONE, se conserva lo que tenía el destino */
+      const VkRenderingAttachmentInfo *za = pInfo->pDepthAttachment, *sa = pInfo->pStencilAttachment;
+      const bool rz = za && za->imageView && za->resolveMode != VK_RESOLVE_MODE_NONE && za->resolveImageView;
+      const bool rs = sa && sa->imageView && sa->resolveMode != VK_RESOLVE_MODE_NONE && sa->resolveImageView;
+      if (rz || rs) {
+         cmd->gfx.rp.zs_resolve = tvk_image_view_from_handle(rz ? za->resolveImageView : sa->resolveImageView);
+         const VkImageAspectFlags asp = tvk_view_image(cmd->gfx.rp.zs_resolve)->vk.aspects;
+         if ((asp & VK_IMAGE_ASPECT_DEPTH_BIT) && (asp & VK_IMAGE_ASPECT_STENCIL_BIT) && rz != rs)
+            cmd->gfx.rp.zs_resolve_keep = rz ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
       cmd->gfx.rp.ms_mode = tvk_view_image(view)->ms_mode;
       w = MIN2(w, view->vk.extent.width);
       h = MIN2(h, view->vk.extent.height);
@@ -292,10 +300,23 @@ tvk_CmdEndRendering(VkCommandBuffer commandBuffer)
    if (cmd->gfx.rp.zs && cmd->gfx.rp.zs_resolve) {
       struct tvk_image_view *s = cmd->gfx.rp.zs, *d = cmd->gfx.rp.zs_resolve;
       const VkRect2D *a = &cmd->gfx.rp.area;
+      const VkImageAspectFlags keep = cmd->gfx.rp.zs_resolve_keep;
       for (uint32_t l = 0; l < MAX2(cmd->gfx.rp.layers, 1); l++)
-         if (!cmd->gfx.rp.view_mask || (cmd->gfx.rp.view_mask & (1u << l)))
+         if (!cmd->gfx.rp.view_mask || (cmd->gfx.rp.view_mask & (1u << l))) {
+            struct tvk_image *di = tvk_view_image(d);
+            const uint32_t dl = d->vk.base_mip_level, dc = d->vk.base_array_layer + l;
+            uint64_t tmp = 0;
+            if (keep) {
+               tvk_cmd_serialize(cmd);
+               tmp = tvk_zs_guardar(cmd, di, dl, dc, a->offset, a->extent);
+            }
             tvk_resolve(cmd, tvk_view_image(s), s->vk.base_mip_level, s->vk.base_array_layer + l, a->offset,
-                        tvk_view_image(d), d->vk.base_mip_level, d->vk.base_array_layer + l, a->offset, a->extent);
+                        di, dl, dc, a->offset, a->extent);
+            if (keep) {
+               tvk_cmd_serialize(cmd);
+               tvk_zs_restaurar(cmd, di, dl, dc, a->offset, a->extent, keep, tmp);
+            }
+         }
       hubo = true;
    }
    if (hubo)

@@ -257,6 +257,10 @@ struct tvk_image;
 void tvk_resolve(struct tvk_cmd_buffer *cmd, struct tvk_image *src, uint32_t slevel, uint32_t slayer,
                  VkOffset2D so, struct tvk_image *dst, uint32_t dlevel, uint32_t dlayer, VkOffset2D dof,
                  VkExtent2D ext);
+uint64_t tvk_zs_guardar(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, uint32_t layer,
+                        VkOffset2D o, VkExtent2D e);
+void tvk_zs_restaurar(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, uint32_t layer,
+                      VkOffset2D o, VkExtent2D e, VkImageAspectFlags conservar, uint64_t tmp);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_device_memory, vk.base, VkDeviceMemory,
                                VK_OBJECT_TYPE_DEVICE_MEMORY)
@@ -591,6 +595,7 @@ struct tvk_cmd_buffer {
          struct tvk_image_view *zs;
          struct tvk_image_view *resolve[TVK_MAX_RTS];   /* destino de la resolución al terminar */
          struct tvk_image_view *zs_resolve;             /* profundidad/estarcido: muestra 0 */
+         VkImageAspectFlags zs_resolve_keep;            /* aspecto del destino sin resolver (modo NONE) */
          uint8_t ms_mode;
          VkRect2D area;
          uint32_t layers;

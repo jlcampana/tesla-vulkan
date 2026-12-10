@@ -241,3 +241,7 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   no guardan el layout (ranuras resueltas al compilar, layouts de juego con referencias del runtime). `maxBufferSize`
   2 GiB. Prueba v11 `m4`; el shader `v13_tam.comp` se compila para vulkan1.3 (`LocalSizeId` solo sale en SPIR-V 1.6) y
   la prueba baja la palabra de versión a 1.5 (OpExecutionModeId es de 1.2).
+- depth_stencil_resolve independiente: el motor 2D resuelve la palabra entera de D24S8; si un aspecto va con NONE, la
+  región del destino se guarda antes en un temporal lineal (`tvk_zs_guardar`) y ese aspecto se repone después con los
+  trozos de M2MF (`tvk_zs_restaurar`). independentResolve también (solo hay SAMPLE_ZERO). Prueba extensiones
+  `resolver_z`.

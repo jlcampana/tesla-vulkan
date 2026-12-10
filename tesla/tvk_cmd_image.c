@@ -231,6 +231,35 @@ tvk_copia_imagen_zs_partido(struct tvk_cmd_buffer *cmd, const struct tvk_rect *s
    tvk_m2mf_rect(cmd, dr, &b, 4, w, h);
 }
 
+/* Resolución de un solo aspecto en D24S8 (el otro con modo NONE): antes, la región del destino a un temporal lineal
+ * (devuelve su dirección, 0 si no hay); después de escribir la palabra entera, el aspecto conservar vuelve de él */
+uint64_t
+tvk_zs_guardar(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, uint32_t layer,
+               VkOffset2D o, VkExtent2D e)
+{
+   struct tvk_bo *bo;
+   uint32_t off;
+   void *map;
+   if (!e.width || !e.height || tvk_cmd_upload(cmd, e.width * e.height * 4, 256, &bo, &off, &map) != VK_SUCCESS)
+      return 0;
+   tvk_cmd_ref_bo(cmd, bo, true);
+   struct tvk_rect t = { .base = bo->offset + off, .pitch = e.width * 4 }, ir;
+   tvk_image_rect(img, level, layer, o.x, o.y, &ir);
+   tvk_m2mf_rect(cmd, &t, &ir, 4, e.width, e.height);
+   return t.base;
+}
+
+void
+tvk_zs_restaurar(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, uint32_t layer,
+                 VkOffset2D o, VkExtent2D e, VkImageAspectFlags conservar, uint64_t tmp)
+{
+   if (!tmp)
+      return;
+   struct tvk_rect t = { .base = tmp, .pitch = e.width * 4 }, ir;
+   tvk_image_rect(img, level, layer, o.x, o.y, &ir);
+   tvk_copia_imagen_zs_partido(cmd, &t, &ir, conservar, e.width, e.height);
+}
+
 /* BC6H/BC7 emulados: los bloques del buffer se descomprimen con la CPU al enviar (TVK_IND_DECODE, cuando la
  * gráfica ya acabó lo anterior) en la memoria de subida, y de ahí van a la imagen como un formato sin comprimir */
 static void

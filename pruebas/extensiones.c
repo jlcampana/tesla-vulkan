@@ -9,7 +9,7 @@
  *   timeline      VK_KHR_timeline_semaphore: señal desde la CPU y la cola, espera antes de la señal
  *   reset         VK_EXT_host_query_reset: oclusión, reset desde la CPU y VK_NOT_READY
  *   resolver_z    VK_KHR_depth_stencil_resolve: profundidad 4x (borrado + ClearAttachments) → 1x con SAMPLE_ZERO,
- *                 D32 y D24S8 (también el estarcido)
+ *                 D32 y D24S8 (también el estarcido), y D24S8 con un aspecto en NONE (independentResolveNone)
  *   divisor       VK_EXT_vertex_attribute_divisor: color por instancia con divisor 2 y con divisor 0
  *   aspectos      D24S8: subir y leer la profundidad y el estarcido por separado (cada uno conserva el otro), y
  *                 CopyImage de un solo aspecto entre dos D24S8
@@ -534,24 +534,37 @@ barrera_z(VkCommandBuffer cb, VkImage i, VkImageAspectFlags asp, VkImageLayout d
                            .subresourceRange = { asp, 0, 1, 0, 1 } });
 }
 
+/* solo: 0 los dos aspectos, 1 solo la profundidad (estarcido NONE), 2 solo el estarcido; con uno solo, el otro aspecto
+ * del destino conserva lo que tenía (0.5 y 0x33, de un borrado previo; independentResolveNone) */
 static void
-resolver_z(VkFormat f, bool estarcido)
+resolver_z(VkFormat f, bool estarcido, int solo)
 {
    const VkImageAspectFlags asp = VK_IMAGE_ASPECT_DEPTH_BIT | (estarcido ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
    struct img ms = imagen_z(f, VK_SAMPLE_COUNT_4_BIT, 0, asp);
-   struct img un = imagen_z(f, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, asp);
-   const VkRenderingAttachmentInfo za = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+   struct img un = imagen_z(f, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT, asp);
+   VkRenderingAttachmentInfo za = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = ms.v, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
       .resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, .resolveImageView = un.v,
       .resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
       .clearValue = { .depthStencil = { 0.25f, 0x11 } } };
+   VkRenderingAttachmentInfo sa = za;
+   if (solo == 1)
+      sa.resolveMode = VK_RESOLVE_MODE_NONE;
+   if (solo == 2)
+      za.resolveMode = VK_RESOLVE_MODE_NONE;
+   const bool rz = solo != 2, rs = solo != 1;
    VkCommandBuffer cb = empezar();
    barrera_z(cb, ms.i, asp, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-   barrera_z(cb, un.i, asp, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+   barrera_z(cb, un.i, asp, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   vkCmdClearDepthStencilImage(cb, un.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               &(VkClearDepthStencilValue){ 0.5f, 0x33 }, 1,
+                               &(VkImageSubresourceRange){ asp, 0, 1, 0, 1 });
+   barrera_z(cb, un.i, asp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
    begin_rendering(cb, &(VkRenderingInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea = { { 0, 0 }, { L, L } }, .layerCount = 1,
-        .pDepthAttachment = &za, .pStencilAttachment = estarcido ? &za : NULL });
+        .pDepthAttachment = &za, .pStencilAttachment = estarcido ? &sa : NULL });
    /* la esquina de arriba a la izquierda con otro valor */
    vkCmdClearAttachments(cb, 1, &(VkClearAttachment){ asp, 0, { .depthStencil = { 0.75f, 0x22 } } }, 1,
                          &(VkClearRect){ { { 0, 0 }, { 8, 8 } }, 0, 1 });
@@ -574,10 +587,12 @@ resolver_z(VkFormat f, bool estarcido)
          const uint32_t raw = ((uint32_t *)bz.p)[y * L + x];
          /* D32F: float; D24S8: 24 bits de profundidad (abajo) en la copia */
          const float z = f == VK_FORMAT_D32_SFLOAT ? *(const float *)&raw : (raw & 0xffffff) / 16777215.0f;
-         if (fabsf(z - (esq ? 0.75f : 0.25f)) > 0.001f)
-            FALLO("fmt %d z(%d,%d) = %f (%08x)", f, x, y, z, raw);
-         if (estarcido && ((uint8_t *)bs.p)[y * L + x] != (esq ? 0x22 : 0x11))
-            FALLO("fmt %d s(%d,%d) = %02x", f, x, y, ((uint8_t *)bs.p)[y * L + x]);
+         const float qz = !rz ? 0.5f : esq ? 0.75f : 0.25f;
+         const uint8_t qs = !rs ? 0x33 : esq ? 0x22 : 0x11;
+         if (fabsf(z - qz) > 0.001f)
+            FALLO("fmt %d solo %d z(%d,%d) = %f (%08x), quería %f", f, solo, x, y, z, raw, qz);
+         if (estarcido && ((uint8_t *)bs.p)[y * L + x] != qs)
+            FALLO("fmt %d solo %d s(%d,%d) = %02x, quería %02x", f, solo, x, y, ((uint8_t *)bs.p)[y * L + x], qs);
       }
    buffer_fin(&bs);
    buffer_fin(&bz);
@@ -973,8 +988,10 @@ p_dmabuf(void)
 static int
 p_resolver_z(void)
 {
-   resolver_z(VK_FORMAT_D32_SFLOAT, false);
-   resolver_z(VK_FORMAT_D24_UNORM_S8_UINT, true);
+   resolver_z(VK_FORMAT_D32_SFLOAT, false, 0);
+   resolver_z(VK_FORMAT_D24_UNORM_S8_UINT, true, 0);
+   resolver_z(VK_FORMAT_D24_UNORM_S8_UINT, true, 1);
+   resolver_z(VK_FORMAT_D24_UNORM_S8_UINT, true, 2);
    return resultado("resolver_z");
 }
 
