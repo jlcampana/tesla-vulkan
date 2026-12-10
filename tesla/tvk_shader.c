@@ -681,6 +681,9 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    sh->vk.scratch_size = po.bin.tlsSpace;
 
    sh->gfx.clip_enable = (1 << po.io.clipDistances) - 1;
+   sh->gfx.cull_enable = ((1 << po.io.cullDistances) - 1) << po.io.clipDistances;
+   for (unsigned i = 0; i < po.io.cullDistances; ++i)
+      sh->gfx.clip_mode |= 1u << ((po.io.clipDistances + i) * 4);
    if (stage == MESA_SHADER_FRAGMENT) {
       if (po.prop.fp.writesDepth) {
          sh->gfx.fp_flags[0] |= NV50_3D_FP_CONTROL_EXPORTS_Z;

@@ -88,6 +88,8 @@ tvk_get_device_features(struct vk_features *f)
       .depthBounds = true,                /* estado: depth_bounds */
       .samplerAnisotropy = true,          /* estado: anisotropia */
       .largePoints = true,                /* estado: puntos */
+      .shaderClipDistance = true,         /* estado: recorte */
+      .shaderCullDistance = true,         /* estado: eliminacion */
       .occlusionQueryPrecise = true,      /* triangulo: consultas (cuenta exacta) */
    };
 }
@@ -192,7 +194,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .timestampComputeAndGraphics = true,
       .timestampPeriod = 1.0f,
       .maxClipDistances = 8,
-      .maxCullDistances = 0,
+      .maxCullDistances = 8,
       .maxCombinedClipAndCullDistances = 8,
       .discreteQueuePriorities = 2,
       .pointSizeRange = { 1.0, 63.375 },

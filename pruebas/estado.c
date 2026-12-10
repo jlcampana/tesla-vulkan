@@ -9,6 +9,8 @@
  *   depth_bounds    la profundidad guardada (0.5) dentro o fuera de los límites
  *   anisotropia     sampler con anisotropía 16 sobre una textura de un color
  *   puntos          puntos de 8 píxeles (gl_PointSize) con gl_PointCoord
+ *   recorte         gl_ClipDistance quita la mitad izquierda
+ *   eliminacion     gl_CullDistance negativa en los tres vértices quita el triángulo
  * Uso: VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./estado [prueba] */
 #include <vulkan/vulkan.h>
 
@@ -17,6 +19,7 @@
 #include "est_tex_frag.spv.h"
 #include "est_pto_vert.spv.h"
 #include "est_pto_frag.spv.h"
+#include "est_clip_vert.spv.h"
 
 #define L 64
 
@@ -455,12 +458,30 @@ p_puntos(void)
                     cerca(c, 0xffff10ef, 2), d);
 }
 
+static int
+p_recorte(bool elimina)
+{
+   const struct vtx v[] = CUAD(0.5, 1, 1, 0, elimina ? 0 : 1);
+   struct pasada p = { .c = { .top = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .pl = pl_vacio,
+                              .vs = est_clip_vert, .vs_tam = sizeof(est_clip_vert) }, .v = v, .nv = 3 };
+   dibujar(1, false, 1, negro, &p, 1, VK_NULL_HANDLE);
+   int n = contar(0, 0xff000000);
+   char d[128];
+   snprintf(d, sizeof(d), "%d píxeles pintados (quería %d); (10,32)=%08x (50,32)=%08x", n, elimina ? 0 : L * L / 2,
+            px[0][32 * L + 10], px[0][32 * L + 50]);
+   if (elimina)
+      return resultado("eliminacion", n == 0, d);
+   return resultado("recorte", n == L * L / 2 && px[0][32 * L + 10] == 0xff000000 &&
+                    px[0][32 * L + 50] == 0xff00ffff, d);
+}
+
 int
 main(int argc, char **argv)
 {
    VkPhysicalDeviceFeatures f = {
       .independentBlend = true, .fillModeNonSolid = true, .depthClamp = true, .depthBiasClamp = true,
       .wideLines = true, .logicOp = true, .depthBounds = true, .samplerAnisotropy = true, .largePoints = true,
+      .shaderClipDistance = true, .shaderCullDistance = true,
    };
    iniciar(&f);
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
@@ -479,6 +500,8 @@ main(int argc, char **argv)
    if (SI("depth_bounds")) fallos += p_depth_bounds();
    if (SI("anisotropia")) fallos += p_anisotropia();
    if (SI("puntos")) fallos += p_puntos();
+   if (SI("recorte")) fallos += p_recorte(false);
+   if (SI("eliminacion")) fallos += p_recorte(true);
 
    vkDestroyPipelineLayout(dev, pl_vacio, NULL);
    acabar();

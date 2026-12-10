@@ -327,7 +327,9 @@ struct tvk_gfx_prog {
    uint8_t psiz;
    uint8_t bfc[2];
    uint8_t clpd[2];
-   uint8_t clip_enable;
+   uint8_t clip_enable;      /* gl_ClipDistance escritas */
+   uint8_t cull_enable;      /* gl_CullDistance (van detrás de las de recorte) */
+   uint32_t clip_mode;       /* CLIP_DISTANCE_MODE: 1 en cada una que solo elimina */
    uint32_t fp_flags[2];     /* FP_CONTROL, FP_CTRL_UNK196C */
    uint32_t interp;          /* FP_INTERPOLANT_CTRL */
    uint32_t colors;          /* SEMANTIC_COLOR */

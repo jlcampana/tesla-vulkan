@@ -632,6 +632,10 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
    memset(map, 0x40, sizeof(map));
    dummy.mask = 0xf;   /* todas las componentes de la posición */
    m = tvk_vec4_map(map, 0, lin, &dummy, &vp->out[0]);
+   /* distancias de recorte y eliminación, detrás de la posición (nv50_fp_linkage_validate) */
+   const uint32_t clpd_nr = util_last_bit(vp->clip_enable | vp->cull_enable);
+   for (uint32_t c = 0; c < clpd_nr; ++c)
+      map[m++] = vp->clpd[c / 4] + (c % 4);
    colors |= m << 8;   /* BFC0 */
    dummy.mask = 0;
    colors += m - 4;    /* FFC0 */
@@ -669,7 +673,7 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_GP_VIEWPORT_ID_ENABLE, 5);
    p[0] = 0;
    p[1] = colors;
-   p[2] = 4;          /* (clpd_nr << 8) | 4: sin distancias de recorte */
+   p[2] = (clpd_nr << 8) | 4;
    p[3] = 0;
    p[4] = psiz;
    tvk_cmd_1(cmd, S3D, NV50_3D_SEMANTIC_VIEWPORT, 0);
@@ -678,6 +682,8 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_NOPERSPECTIVE_BITMAP(0), 4);
    memcpy(p, lin, 16);
    tvk_cmd_1(cmd, S3D, NV50_3D_GP_ENABLE, 0);
+   tvk_cmd_1(cmd, S3D, NV50_3D_CLIP_DISTANCE_ENABLE, vp->clip_enable | vp->cull_enable);
+   tvk_cmd_1(cmd, S3D, NV50_3D_CLIP_DISTANCE_MODE, vp->clip_mode);
    tvk_cmd_1(cmd, S3D, NV50_3D_POINT_SPRITE_ENABLE, points);
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_POINT_COORD_REPLACE_MAP(0), 8);
    memcpy(p, pntc, 32);
