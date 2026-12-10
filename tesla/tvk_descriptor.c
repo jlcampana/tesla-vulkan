@@ -8,6 +8,7 @@
 
 #include <string.h>
 
+#include "drm-uapi/nouveau_drm.h"
 #include "util/mesa-blake3.h"
 #include "vk_alloc.h"
 #include "vk_descriptors.h"
@@ -71,6 +72,13 @@ tvk_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreate
       bd->type = b->descriptorType;
       bd->count = b->descriptorCount;
       bd->desc_index = desc;
+      if (b->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         /* descriptorCount son bytes; sin descriptor propio (el del BO es el del conjunto) */
+         bd->count = 0;
+         bd->inline_off = layout->inline_bytes;
+         bd->inline_size = b->descriptorCount;
+         layout->inline_bytes += align(b->descriptorCount, 256);
+      }
       if (tvk_descriptor_has_sampler(b->descriptorType) && b->pImmutableSamplers) {
          bd->imm_index = imm;
          for (uint32_t j = 0; j < b->descriptorCount; j++) {
@@ -78,7 +86,7 @@ tvk_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreate
             layout->imm[imm++] = smp->tsc;
          }
       }
-      desc += b->descriptorCount;
+      desc += bd->count;
       if (tvk_descriptor_is_dynamic(b->descriptorType)) {
          bd->dynamic_index = dyn;
          dyn += b->descriptorCount;
@@ -86,6 +94,8 @@ tvk_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreate
       _mesa_blake3_update(&h, &b->binding, sizeof(b->binding));
       _mesa_blake3_update(&h, bd, sizeof(*bd));
    }
+   if (layout->inline_bytes)
+      layout->inline_desc = desc++;
    layout->desc_count = desc;
    layout->vk.dynamic_descriptor_count = dyn;
    _mesa_blake3_final(&h, layout->vk.blake3);
@@ -129,6 +139,7 @@ static void
 tvk_descriptor_set_free(struct tvk_device *dev, struct tvk_descriptor_set *set)
 {
    list_del(&set->link);
+   tvk_bo_free(dev->fd, &set->inl);
    vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    vk_object_free(&dev->vk, NULL, set);
 }
@@ -206,6 +217,23 @@ tvk_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *p
       }
       vk_descriptor_set_layout_ref(&layout->vk);
       set->layout = layout;
+      list_addtail(&set->link, &pool->sets);
+      if (layout->inline_bytes) {
+         if (tvk_bo_new(dev->fd, align(layout->inline_bytes, 4096), 0x1000, NOUVEAU_GEM_DOMAIN_GART, 0, 0,
+                        &set->inl) ||
+             tvk_bo_map(dev->fd, &set->inl)) {
+            tvk_descriptor_set_free(dev, set);
+            for (uint32_t j = 0; j < i; j++) {
+               VK_FROM_HANDLE(tvk_descriptor_set, s, pDescriptorSets[j]);
+               tvk_descriptor_set_free(dev, s);
+               pDescriptorSets[j] = VK_NULL_HANDLE;
+            }
+            return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         }
+         memset(set->inl.map, 0, layout->inline_bytes);
+         set->desc[layout->inline_desc] = (struct tvk_descriptor) {
+            .addr = set->inl.offset, .range = layout->inline_bytes, .bo = &set->inl };
+      }
       /* los samplers inmutables ya están puestos y las escrituras no los cambian */
       for (uint32_t b = 0; b < layout->binding_count; b++) {
          const struct tvk_descriptor_set_binding *bd = &layout->binding[b];
@@ -214,7 +242,6 @@ tvk_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *p
          for (uint32_t j = 0; j < bd->count; j++)
             set->desc[bd->desc_index + j].tsc = layout->imm[bd->imm_index + j];
       }
-      list_addtail(&set->link, &pool->sets);
       pDescriptorSets[i] = tvk_descriptor_set_to_handle(set);
    }
    return VK_SUCCESS;
@@ -257,6 +284,19 @@ tvk_set_desc(struct tvk_descriptor_set *set, uint32_t binding, uint32_t elem)
    return tvk_set_desc_b(set, binding, elem, NULL);
 }
 
+/* Bytes [off, off + n) de un bloque inline */
+static void
+tvk_inline_write(struct tvk_descriptor_set *set, uint32_t binding, uint32_t off, const void *data, uint32_t n)
+{
+   const struct tvk_descriptor_set_layout *l = set->layout;
+   if (binding >= l->binding_count || !set->inl.map)
+      return;
+   const struct tvk_descriptor_set_binding *bd = &l->binding[binding];
+   if (bd->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK || off >= bd->inline_size)
+      return;
+   memcpy((char *)set->inl.map + bd->inline_off + off, data, MIN2(n, bd->inline_size - off));
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
                          const VkWriteDescriptorSet *pWrites, uint32_t copyCount,
@@ -266,6 +306,14 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
       const VkWriteDescriptorSet *wr = &pWrites[w];
       VK_FROM_HANDLE(tvk_descriptor_set, set, wr->dstSet);
       switch (wr->descriptorType) {
+      case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK: {
+         /* dstArrayElement y descriptorCount son bytes */
+         const VkWriteDescriptorSetInlineUniformBlock *ib =
+            vk_find_struct_const(wr->pNext, WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
+         if (ib)
+            tvk_inline_write(set, wr->dstBinding, wr->dstArrayElement, ib->pData, ib->dataSize);
+         break;
+      }
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
@@ -360,6 +408,13 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
       const VkCopyDescriptorSet *cp = &pCopies[c];
       VK_FROM_HANDLE(tvk_descriptor_set, src, cp->srcSet);
       VK_FROM_HANDLE(tvk_descriptor_set, dst, cp->dstSet);
+      if (cp->srcBinding < src->layout->binding_count &&
+          src->layout->binding[cp->srcBinding].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         const struct tvk_descriptor_set_binding *sb = &src->layout->binding[cp->srcBinding];
+         tvk_inline_write(dst, cp->dstBinding, cp->dstArrayElement,
+                          (const char *)src->inl.map + sb->inline_off + cp->srcArrayElement, cp->descriptorCount);
+         continue;
+      }
       for (uint32_t i = 0; i < cp->descriptorCount; i++) {
          struct tvk_descriptor *s = tvk_set_desc(src, cp->srcBinding, cp->srcArrayElement + i);
          struct tvk_descriptor *d = tvk_set_desc(dst, cp->dstBinding, cp->dstArrayElement + i);
@@ -377,6 +432,11 @@ tvk_UpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet descriptorS
    VK_FROM_HANDLE(vk_descriptor_update_template, tmpl, descriptorUpdateTemplate);
    for (uint32_t e = 0; e < tmpl->entry_count; e++) {
       const struct vk_descriptor_template_entry *en = &tmpl->entries[e];
+      if (en->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         VK_FROM_HANDLE(tvk_descriptor_set, set, descriptorSet);
+         tvk_inline_write(set, en->binding, en->array_element, (const char *)pData + en->offset, en->array_count);
+         continue;
+      }
       for (uint32_t j = 0; j < en->array_count; j++) {
          const void *src = (const char *)pData + en->offset + j * en->stride;
          VkWriteDescriptorSet wr = {

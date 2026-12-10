@@ -1,0 +1,16 @@
+#version 450
+// VK_EXT_inline_uniform_block: bindings 1 y 2 son bloques inline (comparten un UBO) y el 3 un UBO normal
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer O { uint o[]; };
+layout(set = 0, binding = 1) uniform A { uvec4 a[2]; };
+layout(set = 0, binding = 2) uniform B { uint b0; uint b1; };
+layout(set = 0, binding = 3) uniform U { uint u; };
+void main()
+{
+   o[0] = a[0].x;
+   o[1] = a[0].y;
+   o[2] = a[1].w;
+   o[3] = b0;
+   o[4] = b1;
+   o[5] = u;
+}

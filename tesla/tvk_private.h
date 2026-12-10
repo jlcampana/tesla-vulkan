@@ -303,6 +303,8 @@ struct tvk_descriptor_set_binding {
    uint32_t desc_index;    /* primer descriptor del conjunto */
    uint32_t dynamic_index; /* primer desplazamiento dinámico (si es _DYNAMIC) */
    int32_t imm_index;      /* primer sampler inmutable en layout->imm, o -1 */
+   uint32_t inline_off;    /* bloques uniformes inline: desplazamiento en el BO del conjunto y tamaño en bytes */
+   uint32_t inline_size;
 };
 
 struct tvk_descriptor_set_layout {
@@ -310,6 +312,10 @@ struct tvk_descriptor_set_layout {
    uint32_t desc_count;
    uint32_t binding_count;
    uint16_t *imm;          /* entradas TSC de los samplers inmutables (tras binding[]) */
+   /* bloques inline: todos en un BO por conjunto, que se ve como un UBO (el descriptor inline_desc); cada
+    * bloque va a su desplazamiento, alineado como los UBO */
+   uint32_t inline_bytes;
+   uint32_t inline_desc;
    struct tvk_descriptor_set_binding binding[];
 };
 
@@ -334,6 +340,7 @@ struct tvk_descriptor_set {
    struct vk_object_base base;
    struct list_head link;
    struct tvk_descriptor_set_layout *layout;
+   struct tvk_bo inl;      /* bloques uniformes inline (si el layout tiene) */
    struct tvk_descriptor desc[];
 };
 

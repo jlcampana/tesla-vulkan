@@ -198,6 +198,7 @@ struct tvk_slot_map {
    int16_t tex[TVK_MAX_SETS][64];
    int16_t smp[TVK_MAX_SETS][64];
    int16_t img[TVK_MAX_SETS][64];   /* almacenamiento: en cálculo índice en sh->img, en gráficos unidad TIC */
+   int32_t off[TVK_MAX_SETS][64];   /* bloques inline: desplazamiento en el UBO del conjunto (-1 si no) */
    struct tvk_shader *sh;   /* para añadir unidades de textureGather de otro componente */
 };
 
@@ -247,6 +248,20 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
                slots[(*count)++] = (struct tvk_slot) { .set = s, .desc_index = bd->desc_index + i };
             continue;
          }
+         if (bd->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            /* todos los bloques del conjunto comparten un UBO: la ranura se crea con el primero */
+            int slot = -1;
+            for (uint32_t b2 = 0; b2 < b; b2++)
+               if (l->binding[b2].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK && map->base[s][b2] >= 0)
+                  slot = map->base[s][b2];
+            if (slot < 0 && sh->ubo_count < TVK_MAX_UBOS) {
+               slot = sh->ubo_count + 1;
+               sh->ubo[sh->ubo_count++] = (struct tvk_slot) { .set = s, .desc_index = l->inline_desc };
+            }
+            map->base[s][b] = slot;
+            map->off[s][b] = bd->inline_off;
+            continue;
+         }
          if (!ssbo && !ubo)
             continue;
          uint8_t *count = ssbo ? &sh->ssbo_count : &sh->ubo_count;
@@ -283,9 +298,10 @@ tvk_lower_descriptors_instr(nir_builder *b, nir_intrinsic_instr *intr, void *dat
       uint32_t set = nir_intrinsic_desc_set(intr);
       uint32_t binding = nir_intrinsic_binding(intr);
       int base = (set < TVK_MAX_SETS && binding < 64) ? map->base[set][binding] : -1;
+      int off = (set < TVK_MAX_SETS && binding < 64) ? map->off[set][binding] : -1;
       b->cursor = nir_before_instr(&intr->instr);
       nir_def *idx = nir_iadd_imm(b, intr->src[0].ssa, base < 0 ? 0 : base);
-      nir_def *res = nir_vec2(b, idx, nir_imm_int(b, 0));
+      nir_def *res = nir_vec2(b, idx, nir_imm_int(b, off < 0 ? 0 : off));
       nir_def_rewrite_uses(&intr->def, res);
       nir_instr_remove(&intr->instr);
       return true;
@@ -778,6 +794,39 @@ tvk_robust_filter(const nir_intrinsic_instr *intr, const void *data)
    }
 }
 
+static bool
+tvk_robust_img_filter(const nir_intrinsic_instr *intr, const void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* nir_lower_robust_access compara la coordenada entera (4 componentes) con el tamaño (las que tenga, la última
+ * repetida): las componentes de relleno, indefinidas, pasan a 0 */
+static bool
+tvk_coord_ceros_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (!tvk_robust_img_filter(intr, NULL))
+      return false;
+   const unsigned n = nir_image_intrinsic_coord_components(intr);
+   nir_def *c = intr->src[1].ssa;
+   if (n >= c->num_components)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *comp[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < c->num_components; i++)
+      comp[i] = i < n ? nir_channel(b, c, i) : nir_imm_intN_t(b, 0, c->bit_size);
+   nir_src_rewrite(&intr->src[1], nir_vec(b, comp, c->num_components));
+   return true;
+}
+
 /* UBO y SSBO con índice de buffer calculado: la ranura c[] o g[] va en la instrucción */
 struct tvk_buf_dyn {
    nir_intrinsic_instr *intr;
@@ -945,8 +994,15 @@ tvk_lower_helper_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 static void
-tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
+tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo, bool robust_img)
 {
+   /* robustImageAccess: el hardware no comprueba los límites de las superficies (g[] o TIC); cada acceso a una
+    * imagen se compara con su tamaño (las lecturas de fuera dan 0, las escrituras se descartan) */
+   if (robust_img) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_coord_ceros_instr, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_lower_robust_access, tvk_robust_img_filter, NULL);
+   }
+
    /* demote: el hardware no sabe si un hilo es ayudante; se lleva en una variable, que empieza en falso (nv50 no
     * distingue los ayudantes de verdad, como en GL; el emisor no sabe leer SV_THREAD_KILL) */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -1452,7 +1508,9 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts);
    map.sh = sh;
    tvk_lower_nir(nir, &map, info->robustness &&
-                 info->robustness->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
+                 info->robustness->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+                 info->robustness &&
+                 info->robustness->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT);
 
    if (stage == MESA_SHADER_COMPUTE) {
       sh->block[0] = nir->info.workgroup_size[0];

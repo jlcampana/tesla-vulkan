@@ -116,6 +116,8 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_shader_integer_dot_product = true,
       .EXT_pipeline_creation_feedback = true,
       .EXT_pipeline_creation_cache_control = true,
+      .EXT_inline_uniform_block = true,
+      .EXT_image_robustness = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -217,6 +219,8 @@ tvk_get_device_features(struct vk_features *f)
       .colorWriteEnable = true,           /* COLOR_MASK se emite en cada draw */
       .shaderIntegerDotProduct = true,    /* nir lo baja a multiplicaciones y sumas */
       .pipelineCreationCacheControl = true,
+      .inlineUniformBlock = true,         /* un BO por conjunto, visto como un UBO */
+      .robustImageAccess = true,
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */
@@ -391,6 +395,14 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
       .independentResolveNone = true,   /* el aspecto con NONE se guarda y se repone */
       .independentResolve = true,       /* con un solo modo no hay más combinaciones que con NONE */
+
+      /* Vulkan 1.3: los bloques inline de un conjunto ocupan una sola ranura de UBO */
+      .maxInlineUniformBlockSize = 4096,
+      .maxPerStageDescriptorInlineUniformBlocks = 4,
+      .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4,
+      .maxDescriptorSetInlineUniformBlocks = 4,
+      .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4,
+      .maxInlineUniformTotalSize = 4 * 4096,
    };
 
    snprintf(p->deviceName, sizeof(p->deviceName), "NVIDIA %s (NV%02X, tesla)",

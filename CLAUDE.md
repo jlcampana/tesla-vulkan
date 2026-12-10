@@ -288,3 +288,10 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - pipeline_creation_feedback y cache_control: los da el runtime (vk_pipeline). La prueba v11 `retro` cambia una
   constante del SPIR-V por una al azar: si no, el shader sale de la caché de disco y FAIL_ON_PIPELINE_COMPILE_REQUIRED
   crea el pipeline (válido, pero la prueba no comprobaría nada).
+- inline_uniform_block: los bloques de un conjunto van a un BO GART propio (`set->inl`, cada bloque alineado a 256) que
+  se ve como **un solo UBO** (descriptor `layout->inline_desc`): vulkan_resource_index da (ranura, desplazamiento del
+  bloque). Así 12 UBO + 4 bloques caben en las 14 ranuras c[]. Escritura, copia y plantilla con `tvk_inline_write`.
+  Prueba v11 `inline`.
+- image_robustness: `nir_lower_robust_access` sobre image_deref_* (las superficies g[] no comprueban límites: imageLoad
+  fuera leía basura). El paso compara la coordenada de 4 componentes con el tamaño replicado (xyyy): antes se ponen a
+  0 las de relleno (`tvk_coord_ceros_instr`), que eran indefinidas. texelFetch fuera ya da 0. Prueba robusto `imagenes`.
