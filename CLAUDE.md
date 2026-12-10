@@ -430,7 +430,10 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   no la tiene). Las entradas centroid/sample se leen de una copia sin centroid que comparte driver_location.
   sample_interpolate_at_* y sample_interpolation_consistency: 18/18. Con minSampleShading > 0 los fixups fuerzan
   la interpolación por muestra (force_persample_interp) y el desplazamiento se cuenta desde gl_SamplePosition.
-  multisample_interpolation + min_sample_shading: 75/77 (quedan nonuniform_interpolant_indexing.offset/sample).
+  Índice no uniforme en el array de entradas (nonuniform_interpolant_indexing): se calcula cada elemento con sus
+  derivadas en todos los píxeles y se escoge con bcsel; por eso en el FS las entradas indirectas se bajan a if/else
+  después de esta pasada (en tvk_lower_nir) y no en el preproceso. multisample_interpolation + min_sample_shading:
+  77/77; glsl.indexing.varying_array: 64/64.
 - DXVK con monitor (2026-12-10): `WINE_GRAFICOS=wayland pruebas/dxvk.sh` → 64 y 32 bits «todo bien», presentando
   por una swapchain Vulkan real de tesla en la sesión niri (R8G8B8A8_UNORM, MAILBOX y FIFO, 5 imágenes).
 - Multiview y consultas: una consulta (o marca de tiempo) dentro de un render pass con N vistas ocupa N seguidas;

@@ -223,8 +223,11 @@ tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
 
    /* entradas y salidas con índice dinámico (arrays recorridos en un bucle): el codegen no sabe leerlas (los
     * atributos o varyings indirectos salían mal), así que se pasan a una cadena de accesos directos */
+   /* (en el fragment shader las entradas, después de emular interpolateAt*: tvk_lower_nir) */
    if (nir->info.stage != MESA_SHADER_COMPUTE)
-      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
+      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+               nir->info.stage == MESA_SHADER_FRAGMENT ? nir_var_shader_out : nir_var_shader_in | nir_var_shader_out,
+               UINT32_MAX);
 }
 
 /* Lo que influye en la compilación además del SPIR-V: el sombreado por muestra del fragment shader */
@@ -965,15 +968,27 @@ tvk_lower_final_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* Rehace el deref d sobre var; si ind no es NULL, ese paso (un índice dinámico) pasa a ser el elemento k */
 static nir_deref_instr *
-tvk_rehacer_deref(nir_builder *b, nir_deref_instr *d, nir_variable *var)
+tvk_rehacer_deref(nir_builder *b, nir_deref_instr *d, nir_variable *var, nir_deref_instr *ind, unsigned k)
 {
    if (d->deref_type == nir_deref_type_var)
       return nir_build_deref_var(b, var);
-   nir_deref_instr *p = tvk_rehacer_deref(b, nir_deref_instr_parent(d), var);
+   nir_deref_instr *p = tvk_rehacer_deref(b, nir_deref_instr_parent(d), var, ind, k);
    if (d->deref_type == nir_deref_type_struct)
       return nir_build_deref_struct(b, p, d->strct.index);
+   if (d == ind)
+      return nir_build_deref_array_imm(b, p, k);
    return nir_build_deref_array(b, p, d->arr.index.ssa);
+}
+
+/* valor en el centro + derivadas por el desplazamiento (sin ffma: nv50 no la tiene y from_nir aborta) */
+static nir_def *
+tvk_interp_desplazado(nir_builder *b, nir_deref_instr *d, nir_def *off)
+{
+   nir_def *v = nir_load_deref(b, d);
+   return nir_fadd(b, v, nir_fadd(b, nir_fmul(b, nir_ddx(b, v), nir_channel(b, off, 0)),
+                                  nir_fmul(b, nir_ddy(b, v), nir_channel(b, off, 1))));
 }
 
 /* interpolateAtSample/AtOffset: from_nir usa PIXLD e interpolación con desplazamiento, que nv50 no tiene (abortaba o
@@ -1008,6 +1023,7 @@ tvk_lower_interp_at_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
     * desplazamiento se cuenta desde ella y no desde el centro */
    if (ia->por_muestra)
       off = nir_fsub(b, off, nir_fadd_imm(b, nir_load_sample_pos(b), -0.5f));
+   nir_variable *lee = var;
    if (var && (var->data.centroid || var->data.sample)) {
       struct hash_table *copias = ia->copias;
       struct hash_entry *he = _mesa_hash_table_search(copias, var);
@@ -1020,12 +1036,28 @@ tvk_lower_interp_at_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          nir_shader_add_variable(b->shader, c);
          _mesa_hash_table_insert(copias, var, c);
       }
-      d = tvk_rehacer_deref(b, d, c);
+      lee = c;
    }
-   nir_def *v = nir_load_deref(b, d);
-   /* sin ffma: nv50 no la tiene (from_nir aborta) */
-   nir_def *r = nir_fadd(b, v, nir_fadd(b, nir_fmul(b, nir_ddx(b, v), nir_channel(b, off, 0)),
-                                        nir_fmul(b, nir_ddy(b, v), nir_channel(b, off, 1))));
+   /* un índice dinámico en el array de entradas puede variar dentro del quad (nonuniform): las derivadas se
+    * calculan para cada elemento en todos los píxeles y luego se escoge (en una rama de un if, como lo dejaría
+    * nir_lower_indirect_derefs_to_if_else_trees, faltarían los vecinos) */
+   nir_deref_instr *ind = NULL;
+   for (nir_deref_instr *e = d; e->deref_type != nir_deref_type_var; e = nir_deref_instr_parent(e))
+      if (e->deref_type == nir_deref_type_array && !nir_src_is_const(e->arr.index) &&
+          glsl_type_is_array(nir_deref_instr_parent(e)->type))
+         ind = e;
+   nir_def *r;
+   if (!lee) {
+      r = tvk_interp_desplazado(b, d, off);
+   } else if (!ind) {
+      r = tvk_interp_desplazado(b, tvk_rehacer_deref(b, d, lee, NULL, 0), off);
+   } else {
+      nir_def *i = ind->arr.index.ssa;
+      const unsigned n = glsl_get_length(nir_deref_instr_parent(ind)->type);
+      r = tvk_interp_desplazado(b, tvk_rehacer_deref(b, d, lee, ind, 0), off);
+      for (unsigned k = 1; k < n; k++)
+         r = nir_bcsel(b, nir_ieq_imm(b, i, k), tvk_interp_desplazado(b, tvk_rehacer_deref(b, d, lee, ind, k), off), r);
+   }
    nir_def_replace(&intr->def, r);
    return true;
 }
@@ -1450,6 +1482,7 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
       };
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_interp_at_instr, nir_metadata_control_flow, &ia);
       _mesa_hash_table_destroy(ia.copias, NULL);
+      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_shader_in, UINT32_MAX);
       /* EarlyFragmentTests: la profundidad ya está probada y escrita antes del shader, así que lo que escriba en
        * gl_FragDepth se ignora (si se exportara, el hardware haría el test tarde con ese valor) */
       if (nir->info.fs.early_fragment_tests) {
