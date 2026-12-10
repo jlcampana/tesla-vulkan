@@ -694,7 +694,7 @@ tvk_emit_vp_gp_map(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp, co
 /* Salidas de la última etapa antes del rasterizado (VP o GP) → entradas del FP (nv50_fp_linkage_validate) */
 static void
 tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
-                 const struct tvk_gfx_prog *fp, bool gp, bool points)
+                 const struct tvk_gfx_prog *fp, bool gp, bool points, bool xfb)
 {
    struct tvk_varying dummy = { 0 };
    uint32_t interp = fp->interp, colors = fp->colors, psiz = 0, primid = 0, layerid = 0, viewportid = 0;
@@ -748,6 +748,25 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
       psiz = (m << 4) | 1;
       map[m++] = vp->psiz;
    }
+   /* transform feedback: cada atributo i se saca de la posición c del mapa que lleva su registro
+    * (si el FP no lo usa, se añade) */
+   uint8_t so_map[128] = { 0 };
+   if (xfb && vp->so_ctrl) {
+      for (i = 0; i < vp->so_map_size; ++i) {
+         if (vp->so_map[i] == 0xff)
+            continue;
+         int c;
+         for (c = 0; c < m; ++c)
+            if (map[c] == vp->so_map[i] && !so_map[c])
+               break;
+         if (c == m) {
+            if (m == 64)
+               break;
+            map[m++] = vp->so_map[i];
+         }
+         so_map[c] = 0x80 | i;
+      }
+   }
    n = (m + 3) / 4;
 
    uint32_t *p;
@@ -773,6 +792,10 @@ tvk_emit_linkage(struct tvk_cmd_buffer *cmd, const struct tvk_gfx_prog *vp,
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_NOPERSPECTIVE_BITMAP(0), 4);
    memcpy(p, lin, 16);
    tvk_cmd_1(cmd, S3D, NV50_3D_GP_ENABLE, gp);
+   if (xfb && vp->so_ctrl) {
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_STRMOUT_MAP(0), n);
+      memcpy(p, so_map, n * 4);
+   }
    tvk_cmd_1(cmd, S3D, NV50_3D_CLIP_DISTANCE_ENABLE, vp->clip_enable | vp->cull_enable);
    tvk_cmd_1(cmd, S3D, NV50_3D_CLIP_DISTANCE_MODE, vp->clip_mode);
    tvk_cmd_1(cmd, S3D, NV50_3D_POINT_SPRITE_ENABLE, points);
@@ -825,7 +848,7 @@ tvk_emit_programs(struct tvk_cmd_buffer *cmd, bool points)
              NVA3_3D_FP_MULTISAMPLE_FORCE_PER_SAMPLE |
              ((fs->gfx.fp_ms & TVK_FP_SAMPLE_MASK) ? NVA3_3D_FP_MULTISAMPLE_EXPORT_SAMPLE_MASK : 0) : 0);
 
-   tvk_emit_linkage(cmd, gs ? &gs->gfx : &vs->gfx, &fs->gfx, gs != NULL, points);
+   tvk_emit_linkage(cmd, gs ? &gs->gfx : &vs->gfx, &fs->gfx, gs != NULL, points, cmd->gfx.xfb.active);
 }
 
 /* UBO (buffers 64+j para vértices, 80+j para fragmentos), constantes de empuje y texturas */
@@ -925,8 +948,10 @@ static bool
 tvk_flush_gfx(struct tvk_cmd_buffer *cmd)
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   if (!cmd->gfx.fs)
+      cmd->gfx.fs = tvk_fs_vacio(container_of(cmd->vk.base.device, struct tvk_device, vk));
    if (!cmd->gfx.vs || !cmd->gfx.fs) {
-      fprintf(stderr, "tesla: draw sin shader de vértices o de fragmentos (no admitido)\n");
+      fprintf(stderr, "tesla: draw sin shader de vértices\n");
       return false;
    }
    const struct tvk_shader *gs = cmd->gfx.gs;
@@ -1150,4 +1175,150 @@ tvk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, 
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    tvk_draw_indirect(cmd, buffer, offset, maxDrawCount, stride, true, countBuffer, countBufferOffset);
+}
+
+/* ---- Transform feedback ----
+ * El estado de los buffers se pone al empezar (con el pipeline ya enlazado: Vulkan no deja cambiarlo con el
+ * XFB activo) y cada draw solo pone el STRMOUT_MAP. Los contadores se leen con la CPU al enviar (como los
+ * indirectos: el FIFO no ve bien los BOs nuevos) y se escriben con la consulta STRMOUT_OFFSET. */
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer, uint32_t firstBinding,
+                                       uint32_t bindingCount, const VkBuffer *pBuffers,
+                                       const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      VK_FROM_HANDLE(tvk_buffer, buf, pBuffers[i]);
+      const uint32_t b = firstBinding + i;
+      if (b >= 4)
+         break;
+      if (!buf || !buf->mem) {
+         cmd->gfx.xfb.bo[b] = NULL;
+         continue;
+      }
+      cmd->gfx.xfb.bo[b] = &buf->mem->bo;
+      cmd->gfx.xfb.addr[b] = buf->addr + pOffsets[i];
+      cmd->gfx.xfb.size[b] = (!pSizes || pSizes[i] == VK_WHOLE_SIZE) ? buf->vk.size - pOffsets[i] : pSizes[i];
+   }
+}
+
+void
+tvk_emit_xfb_offset(struct tvk_cmd_buffer *cmd, unsigned b, uint32_t offset)
+{
+   tvk_cmd_1(cmd, S3D, NVA0_3D_STRMOUT_OFFSET(b), offset);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+                                 uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
+                                 const VkDeviceSize *pCounterBufferOffsets)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   const struct tvk_shader *last = cmd->gfx.gs ? cmd->gfx.gs : cmd->gfx.vs;
+   const struct tvk_gfx_prog *so = last ? &last->gfx : NULL;
+   uint32_t *p;
+
+   cmd->gfx.xfb.active = true;
+   tvk_cmd_1(cmd, S3D, NV50_3D_STRMOUT_ENABLE, 0);
+   tvk_cmd_1(cmd, S3D, NV50_3D_STRMOUT_BUFFERS_CTRL,
+             (so && so->so_ctrl ? so->so_ctrl : NV50_3D_STRMOUT_BUFFERS_CTRL_INTERLEAVED) |
+             NVA0_3D_STRMOUT_BUFFERS_CTRL_LIMIT_MODE_OFFSET);
+
+   struct tvk_cmd_indirect ind = { .kind = TVK_IND_XFB };
+   bool counters = false;
+   for (unsigned b = 0; b < 4; b++) {
+      p = tvk_cmd_mthd(cmd, S3D, NV50_3D_STRMOUT_ADDRESS_HIGH(b), 4);
+      if (!cmd->gfx.xfb.bo[b] || !so) {
+         p[0] = p[1] = p[2] = p[3] = 0;
+         continue;
+      }
+      tvk_cmd_ref_bo(cmd, cmd->gfx.xfb.bo[b], true);
+      p[0] = cmd->gfx.xfb.addr[b] >> 32;
+      p[1] = cmd->gfx.xfb.addr[b];
+      p[2] = so->so_num_attribs[b];
+      p[3] = cmd->gfx.xfb.size[b];
+      const uint32_t k = b - firstCounterBuffer;
+      VkBuffer cb = pCounterBuffers && b >= firstCounterBuffer && k < counterBufferCount ? pCounterBuffers[k]
+                                                                                       : VK_NULL_HANDLE;
+      VK_FROM_HANDLE(tvk_buffer, cbuf, cb);
+      if (cbuf && cbuf->mem) {
+         ind.xfb_bo[b] = &cbuf->mem->bo;
+         ind.xfb_offset[b] = cbuf->offset + (pCounterBufferOffsets ? pCounterBufferOffsets[k] : 0);
+         tvk_cmd_ref_bo(cmd, ind.xfb_bo[b], false);
+         counters = true;
+      } else {
+         tvk_emit_xfb_offset(cmd, b, 0);
+      }
+   }
+   if (counters) {
+      ind.at = util_dynarray_num_elements(&cmd->cmds, uint32_t);
+      ind.ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib);
+      util_dynarray_append(&cmd->indirect, ind);
+   }
+   tvk_cmd_1(cmd, S3D, NV50_3D_STRMOUT_PARAMS_LATCH, 1);
+   tvk_cmd_1(cmd, S3D, NV50_3D_STRMOUT_ENABLE, 1);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+                               uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
+                               const VkDeviceSize *pCounterBufferOffsets)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   struct { uint64_t src, dst; } copias[4];
+   unsigned n = 0;
+
+   tvk_cmd_serialize(cmd);
+   for (uint32_t k = 0; pCounterBuffers && k < counterBufferCount; k++) {
+      VK_FROM_HANDLE(tvk_buffer, cbuf, pCounterBuffers[k]);
+      const unsigned b = firstCounterBuffer + k;
+      struct tvk_bo *bo;
+      uint32_t off;
+      void *map;
+      if (!cbuf || !cbuf->mem || b >= 4 || tvk_cmd_upload(cmd, 16, 16, &bo, &off, &map) != VK_SUCCESS)
+         continue;
+      /* { secuencia, desplazamiento, marca de tiempo } */
+      const uint64_t q = bo->offset + off;
+      uint32_t *p = tvk_cmd_mthd(cmd, S3D, NV50_3D_QUERY_ADDRESS_HIGH, 4);
+      p[0] = q >> 32;
+      p[1] = q;
+      p[2] = 1;
+      p[3] = 0x0d005002 | (b << 5);
+      tvk_cmd_ref_bo(cmd, &cbuf->mem->bo, true);
+      copias[n].src = q + 4;
+      copias[n++].dst = cbuf->addr + (pCounterBufferOffsets ? pCounterBufferOffsets[k] : 0);
+   }
+   tvk_cmd_1(cmd, S3D, NV50_3D_STRMOUT_ENABLE, 0);
+   cmd->gfx.xfb.active = false;
+   if (n) {
+      tvk_cmd_serialize(cmd);
+      for (unsigned i = 0; i < n; i++)
+         tvk_cmd_m2mf_copy(cmd, copias[i].dst, copias[i].src, 4);
+      tvk_cmd_serialize(cmd);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t instanceCount, uint32_t firstInstance,
+                                VkBuffer counterBuffer, VkDeviceSize counterBufferOffset,
+                                uint32_t counterOffset, uint32_t vertexStride)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tvk_buffer, cbuf, counterBuffer);
+   if (!instanceCount || !vertexStride || !cbuf->mem || !tvk_flush_gfx(cmd))
+      return;
+   struct tvk_cmd_indirect ind = {
+      .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
+      .ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
+      .kind = TVK_IND_BYTE_COUNT,
+      .draw = { .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+                .instances = instanceCount, .first_instance = firstInstance },
+      .bo = &cbuf->mem->bo,
+      .offset = cbuf->offset + counterBufferOffset,
+      .count = counterOffset,
+      .stride = vertexStride,
+   };
+   tvk_cmd_ref_bo(cmd, ind.bo, false);
+   util_dynarray_append(&cmd->indirect, ind);
 }

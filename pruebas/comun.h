@@ -212,6 +212,10 @@ soporta(VkFormat f, VkFormatFeatureFlags quiero)
 }
 
 static VkInstance inst;
+/* extensiones y pNext del dispositivo (las pruebas que los necesiten los ponen antes de iniciar) */
+static const char *const *ext_dispositivo;
+static uint32_t n_ext_dispositivo;
+static const void *pnext_dispositivo;
 
 /* Crea instancia, dispositivo (con las features pedidas), cola y pool */
 static void
@@ -231,7 +235,8 @@ iniciar(const VkPhysicalDeviceFeatures *feat)
    MIRA(vkCreateDevice(pd, &(VkDeviceCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio },
-        .pEnabledFeatures = feat }, NULL, &dev));
+        .pEnabledFeatures = feat, .enabledExtensionCount = n_ext_dispositivo,
+        .ppEnabledExtensionNames = ext_dispositivo, .pNext = pnext_dispositivo }, NULL, &dev));
    vkGetDeviceQueue(dev, 0, 0, &q);
    MIRA(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO },
         NULL, &pool));

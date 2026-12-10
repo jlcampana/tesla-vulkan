@@ -66,6 +66,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_external_memory = true,
       .KHR_external_memory_fd = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_transform_feedback = true,     /* xfb */
 #ifdef TVK_USE_WSI_PLATFORM
       .KHR_swapchain = true,
 #endif
@@ -100,6 +101,7 @@ tvk_get_device_features(struct vk_features *f)
       .shaderImageGatherExtended = true,  /* triangulo: gather (desplazamiento calculado) */
       .shaderStorageImageExtendedFormats = true, /* imagenes: formatos */
       .occlusionQueryPrecise = true,      /* triangulo: consultas (cuenta exacta) */
+      .transformFeedback = true,          /* xfb */
    };
 }
 
@@ -217,6 +219,19 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .lineWidthGranularity = 0.125,
       .strictLines = false,
       .standardSampleLocations = true,
+
+      /* VK_EXT_transform_feedback: un flujo; con varios buffers el paso es num_attribs·4 (máximo 64
+       * atributos) y el mapa de STRMOUT tiene 128 */
+      .maxTransformFeedbackStreams = 1,
+      .maxTransformFeedbackBuffers = 4,
+      .maxTransformFeedbackBufferSize = UINT32_MAX,
+      .maxTransformFeedbackStreamDataSize = 512,
+      .maxTransformFeedbackBufferDataSize = 256,
+      .maxTransformFeedbackBufferDataStride = 256,
+      .transformFeedbackQueries = false,
+      .transformFeedbackStreamsLinesTriangles = false,
+      .transformFeedbackRasterizationStreamSelect = false,
+      .transformFeedbackDraw = true,
       .optimalBufferCopyOffsetAlignment = 1,
       .optimalBufferCopyRowPitchAlignment = 1,
       .nonCoherentAtomSize = 64,

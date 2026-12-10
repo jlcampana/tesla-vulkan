@@ -224,6 +224,35 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    int ret = tvk_device_wait_idle(dev);
    if (ret)
       return ret;
+
+   /* BeginTransformFeedback con contadores: desde dónde sigue cada buffer */
+   if (ind->kind == TVK_IND_XFB) {
+      struct tvk_cmd_buffer *tmp = calloc(1, sizeof(*tmp));
+      if (!tmp)
+         return -ENOMEM;
+      util_dynarray_init(&tmp->cmds, NULL);
+      util_dynarray_init(&tmp->ibs, NULL);
+      for (unsigned b = 0; b < 4; b++) {
+         struct tvk_bo *cbo = ind->xfb_bo[b];
+         if (!cbo)
+            continue;
+         bool cmapped = cbo->map != NULL;
+         uint32_t v = 0;
+         if (cmapped || !tvk_bo_map(dev->fd, cbo)) {
+            v = *(const uint32_t *)((const char *)cbo->map + ind->xfb_offset[b]);
+            if (!cmapped)
+               tvk_bo_unmap(cbo);
+         }
+         tvk_emit_xfb_offset(tmp, b, v);
+      }
+      uint32_t ib = 0;
+      ret = tvk_run_range(dev, tmp, cmd, 0, util_dynarray_num_elements(&tmp->cmds, uint32_t), &ib, 0);
+      util_dynarray_fini(&tmp->cmds);
+      util_dynarray_fini(&tmp->ibs);
+      free(tmp);
+      return ret;
+   }
+
    struct tvk_bo *bo = ind->bo;
    bool mapped = bo->map != NULL;
    if (!mapped && (ret = tvk_bo_map(dev->fd, bo)))
@@ -236,6 +265,19 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    }
    util_dynarray_init(&tmp->cmds, NULL);
    util_dynarray_init(&tmp->ibs, NULL);
+   if (ind->kind == TVK_IND_BYTE_COUNT) {
+      /* DrawIndirectByteCount: los vértices que escribió el transform feedback */
+      const uint32_t v = *(const uint32_t *)((const char *)bo->map + ind->offset);
+      struct tvk_draw d = ind->draw;
+      d.count = v > ind->count ? (v - ind->count) / ind->stride : 0;
+      tvk_emit_draw(tmp, &d);
+      uint32_t ib = 0;
+      ret = tvk_run_range(dev, tmp, cmd, 0, util_dynarray_num_elements(&tmp->cmds, uint32_t), &ib, 0);
+      util_dynarray_fini(&tmp->cmds);
+      util_dynarray_fini(&tmp->ibs);
+      free(tmp);
+      goto out;
+   }
    uint32_t count = ind->count;
    if (ind->count_bo) {
       struct tvk_bo *cbo = ind->count_bo;
@@ -755,6 +797,8 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (dev->queue.vk.base.device)
       tvk_queue_finish(dev, &dev->queue);
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
+   if (dev->fs_vacio)
+      dev->fs_vacio->vk.ops->destroy(&dev->vk, &dev->fs_vacio->vk, &dev->vk.alloc);
    tvk_device_free_bos(dev);
    tvk_device_free_rings(dev);
    simple_mtx_destroy(&dev->code_lock);

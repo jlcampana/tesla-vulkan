@@ -20,9 +20,12 @@
 #include "codegen/nv50_ir_driver.h"
 #include "nv50/nv50_3d.xml.h"
 #include "pipe/p_shader_tokens.h"
+#include "tgsi/tgsi_from_mesa.h"
+#include "compiler/nir/nir_xfb_info.h"
 #include "util/blob.h"
 #include "util/log.h"
 #include "util/mesa-blake3.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_nir.h"
@@ -590,6 +593,57 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
       nir_assign_io_var_locations(nir, nir_var_shader_out);
 }
 
+/* ---- Transform feedback ---- */
+
+/* El estado de STRMOUT del último paso antes del rasterizado, a partir de las salidas de XFB del SPIR-V.
+ * Con un solo buffer va intercalado (con el paso de Vulkan); con varios, separado: el hardware usa como
+ * paso num_attribs·4, así que num_attribs = paso/4 y los huecos quedan sin atributo. */
+static void
+tvk_xfb_state(struct tvk_gfx_prog *prog, const nir_xfb_info *xfb, const struct nv50_ir_prog_info_out *po)
+{
+   if (!xfb || !xfb->output_count)
+      return;
+   unsigned base[4] = { 0 }, nb = util_last_bit(xfb->buffers_written);
+   memset(prog->so_map, 0xff, sizeof(prog->so_map));
+   if (nb == 1) {
+      for (unsigned i = 0; i < xfb->output_count; i++) {
+         const nir_xfb_output_info *o = &xfb->outputs[i];
+         const unsigned end = o->offset / 4 - o->component_offset + util_last_bit(o->component_mask);
+         prog->so_num_attribs[0] = MAX2(prog->so_num_attribs[0], end);
+      }
+      prog->so_ctrl = NV50_3D_STRMOUT_BUFFERS_CTRL_INTERLEAVED |
+                      (MIN2(xfb->buffers[0].stride, NV50_3D_STRMOUT_BUFFERS_CTRL_STRIDE__MAX - 4)
+                       << NV50_3D_STRMOUT_BUFFERS_CTRL_STRIDE__SHIFT);
+   } else {
+      for (unsigned b = 0; b < nb; b++)
+         if (xfb->buffers_written & (1 << b))
+            prog->so_num_attribs[b] = MIN2(xfb->buffers[b].stride / 4, NV50_3D_STRMOUT_NUM_ATTRIBS__MAX);
+      prog->so_ctrl = nb << NV50_3D_STRMOUT_BUFFERS_CTRL_SEPARATE__SHIFT;
+   }
+   for (unsigned b = 1; b < 4; b++)
+      base[b] = align(base[b - 1] + prog->so_num_attribs[b - 1], 4);
+   prog->so_map_size = MIN2(base[3] + prog->so_num_attribs[3], sizeof(prog->so_map));
+
+   for (unsigned i = 0; i < xfb->output_count; i++) {
+      const nir_xfb_output_info *o = &xfb->outputs[i];
+      unsigned sn, si;
+      tgsi_get_gl_varying_semantic(o->location, true, &sn, &si);
+      unsigned r;
+      for (r = 0; r < po->numOutputs; r++)
+         if (po->out[r].sn == sn && po->out[r].si == si)
+            break;
+      if (r == po->numOutputs) {
+         mesa_logw("tesla: salida de XFB %u sin registro", o->location);
+         continue;
+      }
+      u_foreach_bit(c, o->component_mask) {
+         const unsigned at = base[o->buffer] + o->offset / 4 - o->component_offset + c;
+         if (at < prog->so_map_size && (po->out[r].mask & (1 << c)))
+            prog->so_map[at] = po->out[r].slot[c];
+      }
+   }
+}
+
 /* ---- Ranuras de varyings (nv50_program.c) ---- */
 
 static inline unsigned
@@ -983,8 +1037,19 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    if (getenv("TVK_DEBUG_SHADER"))
       nir_print_shader(nir, stderr);
 
+   /* las salidas de XFB: se miran después de compilar (hacen falta los registros) */
+   nir_xfb_info *xfb = NULL;
+   if ((stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY) && nir->xfb_info) {
+      const size_t xfb_size = nir_xfb_info_size(nir->xfb_info->output_count);
+      if ((xfb = malloc(xfb_size)))
+         memcpy(xfb, nir->xfb_info, xfb_size);
+   }
+
    int ret = nv50_ir_generate_code(&pi, &po);
    ralloc_free(nir);
+   if (!ret)
+      tvk_xfb_state(&sh->gfx, xfb, &po);
+   free(xfb);
    if (ret) {
       vk_shader_free(&dev->vk, pAllocator, &sh->vk);
       return vk_errorf(dev, VK_ERROR_UNKNOWN, "el compilador nv50 falló (%d)", ret);
@@ -1077,6 +1142,31 @@ tvk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
    }
    return result;
+}
+
+/* Fragment shader vacío para los pipelines que no tienen (rasterizer discard, solo transform feedback) */
+struct tvk_shader *
+tvk_fs_vacio(struct tvk_device *dev)
+{
+   struct tvk_shader *sh = p_atomic_read(&dev->fs_vacio);
+   if (sh)
+      return sh;
+   struct tvk_physical_device *pdev = tvk_device_physical(dev);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  tvk_get_nir_options(&pdev->vk, MESA_SHADER_FRAGMENT, NULL),
+                                                  "tvk_vacio");
+   nir_shader_gather_info(b.shader, b.impl);
+   struct vk_shader_compile_info info = { .stage = MESA_SHADER_FRAGMENT, .nir = b.shader };
+   struct vk_shader *out = NULL;
+   if (tvk_compile_shader(dev, &info, NULL, &dev->vk.alloc, &out) != VK_SUCCESS)
+      return NULL;
+   sh = container_of(out, struct tvk_shader, vk);
+   struct tvk_shader *old = p_atomic_cmpxchg(&dev->fs_vacio, NULL, sh);
+   if (old) {
+      tvk_shader_destroy(&dev->vk, &sh->vk, &dev->vk.alloc);
+      return old;
+   }
+   return sh;
 }
 
 static void

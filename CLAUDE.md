@@ -131,5 +131,14 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   fallaban de vez en cuando (consultas, inst_indices, plantilla: «no dibuja nada»; con una cuarentena de BOs que
   obliga a direcciones nuevas, 19 de 20). Ahora `tvk_device_run` los copia al anillo con la CPU al enviar (salvo
   si la GPU escribe ese BO en las mismas órdenes, o si no caben sin hacer crecer el anillo); vkmark igual (129).
-  Falta: transform feedback, varios viewports.
+  Transform feedback (`pruebas/xfb.c`): estado de STRMOUT en el shader a partir de `nir->xfb_info` (`tvk_xfb_state`,
+  como nv50_program_create_strmout_state: un buffer intercalado con el paso de Vulkan; varios, separados con
+  num_attribs = paso/4); el registro de cada salida sale de po.out[] por semántica TGSI (tgsi_get_gl_varying_semantic).
+  Buffers, desplazamientos (STRMOUT_OFFSET) y LIMIT_MODE_OFFSET al empezar; cada draw solo pone STRMOUT_MAP (en
+  el enlace; las salidas que el FP no lee se añaden al mapa). Contadores: al acabar, consulta 0x0d005002|b<<5 a la
+  memoria de subida y M2MF de los 4 bytes (+4) al contador; al reanudar y en DrawIndirectByteCount se leen con la
+  CPU al enviar (`tvk_cmd_indirect.kind`), no con el FIFO. Pipelines sin FS → `tvk_fs_vacio`. Sin consultas de XFB
+  (transformFeedbackQueries = false) ni varios flujos; límites por debajo de los mínimos de la especificación
+  (paso 256: 64 atributos por buffer).
+  Falta: varios viewports.
 

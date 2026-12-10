@@ -203,6 +203,7 @@ struct tvk_device {
    uint32_t code_used[3];    /* reparto simple de cada segmento VP/FP/GP (sin liberar todavía) */
    simple_mtx_t txc_lock;
    BITSET_DECLARE(tic_used, TVK_TIC_COUNT);
+   struct tvk_shader *fs_vacio;   /* para pipelines sin fragment shader (se compila la primera vez) */
    uint16_t null_tsc;   /* sampler por defecto (más cercano, recortar al borde) para unidades sin sampler */
    BITSET_DECLARE(tsc_used, TVK_TIC_COUNT);
 };
@@ -353,6 +354,12 @@ struct tvk_gfx_prog {
    uint16_t gp_vert_count;   /* GP_VERTEX_OUTPUT_COUNT */
    bool has_layer, has_viewport;
    uint8_t layerid, viewportid;  /* registro de salida de gl_Layer / gl_ViewportIndex */
+   /* transform feedback (nv50_program_create_strmout_state): so_map[i] = registro de salida que va
+    * al atributo i (0xff = ninguno); el buffer b empieza en el atributo so_base[b] */
+   uint32_t so_ctrl;         /* STRMOUT_BUFFERS_CTRL; 0 = el shader no tiene salidas de XFB */
+   uint8_t so_num_attribs[4];
+   uint8_t so_map_size;
+   uint8_t so_map[128];
 };
 
 #define TVK_FP_PER_SAMPLE 1    /* lee gl_SampleID / gl_SamplePosition o interpola por muestra */
@@ -384,6 +391,7 @@ struct tvk_shader {
 };
 
 extern const struct vk_device_shader_ops tvk_device_shader_ops;
+struct tvk_shader *tvk_fs_vacio(struct tvk_device *dev);
 
 /* ---- Imágenes ---- */
 
@@ -547,6 +555,12 @@ struct tvk_cmd_buffer {
          uint32_t layers;
          uint32_t width, height;
       } rp;
+      struct {
+         bool active;
+         struct tvk_bo *bo[4];
+         uint64_t addr[4];
+         uint32_t size[4];
+      } xfb;
    } gfx;
 };
 
@@ -613,10 +627,19 @@ struct tvk_draw {
 
 /* Draw indirecto: el hardware no lee los argumentos de memoria, así que el envío se para en «at», espera a
  * la gráfica, lee los argumentos con la CPU y genera los draws (el envío ya es síncrono) */
+enum tvk_indirect_kind {
+   TVK_IND_DRAW,             /* draws o dispatch con argumentos en memoria */
+   TVK_IND_XFB,              /* BeginTransformFeedback: desplazamientos de los contadores */
+   TVK_IND_BYTE_COUNT,       /* DrawIndirectByteCount: vértices = (contador − count) / stride */
+};
+
 struct tvk_cmd_indirect {
    uint32_t at;              /* palabra de cmds donde va */
    uint32_t ib_at;           /* trozos IB grabados antes */
+   uint8_t kind;             /* enum tvk_indirect_kind */
    bool dispatch;            /* DispatchIndirect: {x, y, z} */
+   struct tvk_bo *xfb_bo[4]; /* TVK_IND_XFB: contador de cada buffer (o NULL) */
+   uint64_t xfb_offset[4];
    struct tvk_draw draw;     /* plantilla: primitiva e índices */
    struct tvk_bo *bo;        /* argumentos */
    uint64_t offset;
@@ -626,6 +649,7 @@ struct tvk_cmd_indirect {
 };
 
 void tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d);
+void tvk_emit_xfb_offset(struct tvk_cmd_buffer *cmd, unsigned b, uint32_t offset);
 void tvk_emit_dispatch(struct tvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz);
 
 int tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,

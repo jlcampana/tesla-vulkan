@@ -27,7 +27,7 @@ Vulkan 1.0 parcial. Funciona `vkcube` (Wayland), unos 90 fotogramas por segundo 
   `gl_CullDistance` (`pruebas/estado.c`), caché de shaders (de pipelines y en disco), arrays de cubos y `textureGather` (cualquier componente, desplazamientos
   calculados). Imágenes y texel buffers de almacenamiento en los shaders de cálculo (`imageLoad`, `imageStore`,
   atómicos en r32, `imageSize`; 2D, mip, arrays, 3D, formatos extendidos) y lectura de imágenes de almacenamiento en
-  los gráficos (`pruebas/imagenes.c`). `robustBufferAccess` (`pruebas/robusto.c`). Multimuestreo 4x: render passes con resolución, `ResolveImage`, `sampler2DMS`, `gl_SampleID` y `gl_SamplePosition` (`sampleRateShading`), máscara de muestras, alpha to coverage, profundidad con muestras (`pruebas/muestras.c`). Shaders de geometría: amplificación, líneas y puntos, gl_Layer, gl_PrimitiveID, adyacencia, invocaciones, gl_PointSize (`pruebas/geometria.c`). `vkmark` completa todas las escenas (129 puntos, sin ventana).
+  los gráficos (`pruebas/imagenes.c`). `robustBufferAccess` (`pruebas/robusto.c`). Multimuestreo 4x: render passes con resolución, `ResolveImage`, `sampler2DMS`, `gl_SampleID` y `gl_SamplePosition` (`sampleRateShading`), máscara de muestras, alpha to coverage, profundidad con muestras (`pruebas/muestras.c`). Shaders de geometría: amplificación, líneas y puntos, gl_Layer, gl_PrimitiveID, adyacencia, invocaciones, gl_PointSize (`pruebas/geometria.c`). VK_EXT_transform_feedback: varios buffers, contadores para reanudar, `DrawIndirectByteCount`, desde el VS o el GS, con o sin rasterizado (`pruebas/xfb.c`; sin consultas de XFB ni varios flujos). `vkmark` completa todas las escenas (129 puntos, sin ventana).
 - **Escrito pero sin probar**: presentación en X11, importar memoria dma-buf, `ClearDepthStencilImage`.
 - **Falta**: escrituras y atómicos en shaders gráficos (Tesla solo tiene memoria global en cálculo), multimuestreo de 2 y 8 muestras (sus posiciones no son las estándar de Vulkan).
   El envío a la gráfica es síncrono (se espera a que termine cada envío).
@@ -57,7 +57,7 @@ En el equipo de pruebas (usuario en el grupo `render`):
 ```sh
 VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vulkaninfo --summary
 VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vkcube --wsi wayland
-cd ~/vk && VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo   # y ./formatos, ./estado, ./imagenes, ./robusto, ./muestras, ./geometria, ./calculo, ./copia, ./memoria
+cd ~/vk && VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo   # y ./formatos, ./estado, ./imagenes, ./robusto, ./muestras, ./geometria, ./xfb, ./calculo, ./copia, ./memoria
 ```
 
 Depuración: `TVK_DEBUG_SHADER=1` (código de los shaders), `TVK_DEBUG_PUSH=1` (órdenes enviadas), `TVK_DEBUG_CACHE=1` (shaders cargados de la caché),
