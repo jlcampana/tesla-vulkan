@@ -8,6 +8,8 @@
  *   provocador      VK_EXT_provoking_vertex: color plano del primer vértice y, con LAST_VERTEX, del último
  *   bias_clamp      depth bias que adelanta un cuadrado, anulado por depthBiasClamp
  *   lineas_anchas   línea horizontal de 5 píxeles de ancho
+ *   punteado        VK_KHR_line_rasterization: línea Bresenham con patrón 0x00ff y factor 2 (tramos de 16 píxeles), y
+ *                   una línea suave
  *   logic_op        XOR con lo que había
  *   depth_bounds    la profundidad guardada (0.5) dentro o fuera de los límites
  *   anisotropia     sampler con anisotropía 16 sobre una textura de un color
@@ -78,6 +80,9 @@ struct cfg {
    bool clamp;
    int clip;          /* VK_EXT_depth_clip_enable: 0 sin la estructura, 1 recorte encendido, 2 apagado */
    bool ultimo;       /* VK_EXT_provoking_vertex: LAST_VERTEX */
+   VkLineRasterizationModeKHR linea;   /* VK_KHR_line_rasterization (0: sin la estructura) */
+   uint16_t patron;   /* con factor: punteado */
+   uint32_t factor;
    bool bias;
    float bias_c, bias_clamp;
    bool logic;
@@ -119,6 +124,12 @@ tuberia_e(const struct cfg *c)
       prov.pNext = rs_pnext;
       rs_pnext = &prov;
    }
+   VkPipelineRasterizationLineStateCreateInfoKHR lin = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR, .pNext = rs_pnext,
+      .lineRasterizationMode = c->linea, .stippledLineEnable = c->factor != 0, .lineStippleFactor = c->factor,
+      .lineStipplePattern = c->patron };
+   if (c->linea)
+      rs_pnext = &lin;
    VkPipeline p;
    MIRA(vkCreateGraphicsPipelines(dev, cache_actual, 1, &(VkGraphicsPipelineCreateInfo){
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
@@ -376,6 +387,37 @@ p_lineas_anchas(void)
    char d[64];
    snprintf(d, sizeof(d), "%d filas pintadas en la columna 32, quería 5", filas);
    return resultado("lineas_anchas", filas == 5, d);
+}
+
+static int
+p_punteado(void)
+{
+   int mal = 0;
+   const struct vtx v[] = { { -1, 0.0625, 0.5, 1, 1, 1, 1 }, { 1, 0.0625, 0.5, 1, 1, 1, 1 } };
+   struct pasada p = { .c = { .top = VK_PRIMITIVE_TOPOLOGY_LINE_LIST, .pl = pl_vacio,
+                              .linea = VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR, .patron = 0x00ff, .factor = 2 },
+                       .v = v, .nv = 2 };
+   dibujar(1, false, 1, negro, &p, 1, VK_NULL_HANDLE);
+   int n = contar(0, 0xff000000), malos = 0, fila = -1;
+   for (int y = 0; y < L && fila < 0; y++)
+      if (px[0][y * L + 4] != 0xff000000)
+         fila = y;
+   if (fila >= 0)
+      for (int x = 0; x < L; x++) {
+         if (x % 16 == 0 || x % 16 == 15)
+            continue;   /* bordes de los tramos */
+         malos += (px[0][fila * L + x] != 0xff000000) != ((x / 16) % 2 == 0);
+      }
+   char d[96];
+   snprintf(d, sizeof(d), "%d píxeles pintados (quería ~32), fila %d, %d fuera del patrón", n, fila, malos);
+   mal += resultado("punteado", fila >= 0 && n >= 30 && n <= 34 && malos == 0, d);
+   p.c.linea = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR;
+   p.c.factor = 0;
+   dibujar(1, false, 1, negro, &p, 1, VK_NULL_HANDLE);
+   n = contar(0, 0xff000000);
+   snprintf(d, sizeof(d), "%d píxeles pintados (quería al menos 60)", n);
+   mal += resultado("linea_suave", n >= 60, d);
+   return mal;
 }
 
 static int
@@ -700,11 +742,16 @@ main(int argc, char **argv)
       .shaderClipDistance = true, .shaderCullDistance = true, .dualSrcBlend = true,
    };
    static const char *const ext[] = { "VK_KHR_sampler_mirror_clamp_to_edge", "VK_EXT_custom_border_color",
-                                      "VK_EXT_depth_clip_enable", "VK_EXT_provoking_vertex" };
+                                      "VK_EXT_depth_clip_enable", "VK_EXT_provoking_vertex",
+                                      "VK_KHR_line_rasterization" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 4;
+   n_ext_dispositivo = 5;
+   static VkPhysicalDeviceLineRasterizationFeaturesKHR f_lr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR, .bresenhamLines = VK_TRUE,
+      .smoothLines = VK_TRUE, .stippledBresenhamLines = VK_TRUE };
    static VkPhysicalDeviceProvokingVertexFeaturesEXT f_pv = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT, .provokingVertexLast = VK_TRUE };
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT, .pNext = &f_lr,
+      .provokingVertexLast = VK_TRUE };
    static VkPhysicalDeviceDepthClipEnableFeaturesEXT f_dc = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT, .pNext = &f_pv,
       .depthClipEnable = VK_TRUE };
@@ -726,6 +773,7 @@ main(int argc, char **argv)
    if (SI("provocador")) fallos += p_provocador();
    if (SI("bias_clamp")) fallos += p_bias_clamp();
    if (SI("lineas_anchas")) fallos += p_lineas_anchas();
+   if (SI("punteado")) fallos += p_punteado();
    if (SI("logic_op")) fallos += p_logic_op();
    if (SI("depth_bounds")) fallos += p_depth_bounds();
    if (SI("anisotropia")) fallos += p_anisotropia();

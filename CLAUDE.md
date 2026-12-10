@@ -260,3 +260,5 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - depth_clip_enable: nv50 no separa recorte y clamp de profundidad (gallium igual): DEPTH_CLAMP_NEAR/FAR si
   `vk_rasterization_state_depth_clip_enable` es falso. provoking_vertex: PROVOKING_VERTEX_LAST ya salía del estado
   (sin `transformFeedbackPreservesProvokingVertex`). Pruebas estado `depth_clip` y `provocador`.
+- line_rasterization (KHR y EXT): Bresenham es lo normal de nv50; RECTANGULAR_SMOOTH → LINE_SMOOTH_ENABLE; punteado
+  LINE_STIPPLE = patrón << 8 | (factor − 1), como gallium. Sin líneas rectangulares. Prueba estado `punteado`.

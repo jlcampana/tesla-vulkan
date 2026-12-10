@@ -485,6 +485,14 @@ tvk_emit_raster(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphics_sta
    tvk_cmd_1(cmd, S3D, NV50_3D_PROVOKING_VERTEX_LAST,
              rs->provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
    tvk_cmd_1(cmd, S3D, NV50_3D_LINE_WIDTH, fui(rs->line.width));
+   /* line_rasterization: Bresenham es lo normal de nv50 (sin suavizado); suave con LINE_SMOOTH; punteado como GL
+    * (el registro lleva el factor menos uno) */
+   tvk_cmd_1(cmd, S3D, NV50_3D_LINE_SMOOTH_ENABLE,
+             rs->line.mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_KHR);
+   tvk_cmd_1(cmd, S3D, NV50_3D_LINE_STIPPLE_ENABLE, rs->line.stipple.enable);
+   if (rs->line.stipple.enable)
+      tvk_cmd_1(cmd, S3D, NV50_3D_LINE_STIPPLE,
+                ((uint32_t)rs->line.stipple.pattern << 8) | (CLAMP(rs->line.stipple.factor, 1, 256) - 1));
 
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_POLYGON_OFFSET_POINT_ENABLE, 3);
    p[0] = p[1] = p[2] = rs->depth_bias.enable;

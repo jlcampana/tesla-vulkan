@@ -98,6 +98,8 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_custom_border_color = true,
       .EXT_depth_clip_enable = true,
       .EXT_provoking_vertex = true,
+      .KHR_line_rasterization = true,
+      .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
       /* de 1.2 que solo declaran (el compilador ya acepta SPIR-V 1.4+ y sus modos; subgrupos de 1 invocación) */
@@ -184,6 +186,10 @@ tvk_get_device_features(struct vk_features *f)
       .maintenance4 = true,               /* los pipelines no guardan el layout */
       .depthClipEnable = true,            /* depth_clip_enable: sin recorte = DEPTH_CLAMP */
       .provokingVertexLast = true,        /* provoking_vertex: PROVOKING_VERTEX_LAST */
+      .bresenhamLines = true,             /* line_rasterization: lo normal de nv50 */
+      .smoothLines = true,                /* LINE_SMOOTH_ENABLE */
+      .stippledBresenhamLines = true,     /* LINE_STIPPLE */
+      .stippledSmoothLines = true,
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */
@@ -228,6 +234,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .maxCustomBorderColorSamplers = 4000,
       .maxBufferSize = 1ull << 31,       /* maintenance4 */
       .provokingVertexModePerPipeline = true,
+      .lineSubPixelPrecisionBits = 8,
       .bufferImageGranularity = 0x10000,
       .sparseAddressSpaceSize = 0,
       .maxBoundDescriptorSets = 4,
