@@ -13,6 +13,8 @@
  *   divisor       VK_EXT_vertex_attribute_divisor: color por instancia con divisor 2 y con divisor 0
  *   aspectos      D24S8: subir y leer la profundidad y el estarcido por separado (cada uno conserva el otro), y
  *                 CopyImage de un solo aspecto entre dos D24S8
+ *   borra_zs      vkCmdClearDepthStencilImage: D24S8 solo la profundidad y solo el estarcido (el otro se conserva),
+ *                 D32F y D16 enteras
  *   condicional   VK_EXT_conditional_rendering: draws y ClearAttachments con valores 7, 0, 0 invertido y
  *                 0x80000000; consulta de oclusión dentro de una condición falsa; el borrado del loadOp y
  *                 ClearColorImage no se condicionan
@@ -765,6 +767,106 @@ p_aspectos(void)
    return resultado("aspectos");
 }
 
+/* sube profundidad (como X8_D24, D32F o D16 según bpp) y estarcido a una imagen de profundidad */
+static void
+subir_zs(VkCommandBuffer cb, VkImage i, const struct buf *z, const struct buf *st)
+{
+   vkCmdCopyBufferToImage(cb, z->b, i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .imageExtent = { L, L, 1 } });
+   if (st)
+      vkCmdCopyBufferToImage(cb, st->b, i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){
+                             .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 },
+                             .imageExtent = { L, L, 1 } });
+}
+
+static void
+bajar_zs(VkCommandBuffer cb, VkImage i, const struct buf *z, const struct buf *st)
+{
+   vkCmdCopyImageToBuffer(cb, i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, z->b, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .imageExtent = { L, L, 1 } });
+   if (st)
+      vkCmdCopyImageToBuffer(cb, i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, st->b, 1, &(VkBufferImageCopy){
+                             .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 },
+                             .imageExtent = { L, L, 1 } });
+}
+
+static int
+p_borra_zs(void)
+{
+   const VkImageAspectFlags zs = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   const VkImageUsageFlags uso = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   struct buf z = buffer(L * L * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   struct buf st = buffer(L * L, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   uint32_t *zv = z.p;
+   uint8_t *sv = st.p;
+
+   /* D24S8: tres copias de la imagen; a la 1 se le borra la profundidad, a la 2 el estarcido, a la 3 todo */
+   for (int caso = 0; caso < 3; caso++) {
+      struct img im = imagen_z(VK_FORMAT_D24_UNORM_S8_UINT, VK_SAMPLE_COUNT_1_BIT, uso, zs);
+      for (int i = 0; i < L * L; i++) {
+         zv[i] = (i * 4099u) & 0xffffff;
+         sv[i] = (uint8_t)(i * 7 + 1);
+      }
+      const VkImageAspectFlags a = caso == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT :
+                                   caso == 1 ? VK_IMAGE_ASPECT_STENCIL_BIT : zs;
+      VkCommandBuffer cb = empezar();
+      barrera_z(cb, im.i, zs, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      subir_zs(cb, im.i, &z, &st);
+      vkCmdClearDepthStencilImage(cb, im.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  &(VkClearDepthStencilValue){ 0.25f, 0x5a }, 1,
+                                  &(VkImageSubresourceRange){ a, 0, 1, 0, 1 });
+      barrera_z(cb, im.i, zs, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      terminar(cb);
+      uint32_t z0[L * L];
+      uint8_t s0[L * L];
+      memcpy(z0, zv, sizeof(z0));
+      memcpy(s0, sv, sizeof(s0));
+      memset(zv, 0xcd, L * L * 4);
+      memset(sv, 0xcd, L * L);
+      cb = empezar();
+      bajar_zs(cb, im.i, &z, &st);
+      terminar(cb);
+      const uint32_t qz = (uint32_t)(0.25 * 0xffffff + 0.5);
+      for (int i = 0; i < L * L; i += 3) {
+         const uint32_t ez = (a & VK_IMAGE_ASPECT_DEPTH_BIT) ? qz : z0[i];
+         const uint8_t es = (a & VK_IMAGE_ASPECT_STENCIL_BIT) ? 0x5a : s0[i];
+         if ((zv[i] & 0xffffff) != ez && !((a & VK_IMAGE_ASPECT_DEPTH_BIT) && abs((int)(zv[i] & 0xffffff) - (int)ez) <= 1))
+            FALLO("D24S8 caso %d z[%d] = %06x, quería %06x", caso, i, zv[i] & 0xffffff, ez);
+         if (sv[i] != es)
+            FALLO("D24S8 caso %d s[%d] = %02x, quería %02x", caso, i, sv[i], es);
+      }
+      imagen_fin(&im);
+   }
+
+   /* D32F y D16, enteras */
+   const VkFormat fz[2] = { VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM };
+   for (int k = 0; k < 2; k++) {
+      struct img im = imagen_z(fz[k], VK_SAMPLE_COUNT_1_BIT, uso, VK_IMAGE_ASPECT_DEPTH_BIT);
+      memset(zv, 0x33, L * L * 4);
+      VkCommandBuffer cb = empezar();
+      barrera_z(cb, im.i, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      subir_zs(cb, im.i, &z, NULL);
+      vkCmdClearDepthStencilImage(cb, im.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  &(VkClearDepthStencilValue){ 0.75f, 0 }, 1,
+                                  &(VkImageSubresourceRange){ VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 });
+      barrera_z(cb, im.i, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      bajar_zs(cb, im.i, &z, NULL);
+      terminar(cb);
+      for (int i = 0; i < L * L; i += 3) {
+         if (k == 0 && ((float *)zv)[i] != 0.75f)
+            FALLO("D32F z[%d] = %g", i, ((float *)zv)[i]);
+         if (k == 1 && abs((int)((uint16_t *)zv)[i] - 49151) > 1)
+            FALLO("D16 z[%d] = %u", i, ((uint16_t *)zv)[i]);
+      }
+      imagen_fin(&im);
+   }
+   buffer_fin(&st);
+   buffer_fin(&z);
+   return resultado("borra_zs");
+}
+
 static int
 p_resolver_z(void)
 {
@@ -947,6 +1049,7 @@ main(int argc, char **argv)
    if (SI("reset")) fallos += p_reset();
    if (SI("resolver_z")) fallos += p_resolver_z();
    if (SI("aspectos")) fallos += p_aspectos();
+   if (SI("borra_zs")) fallos += p_borra_zs();
    if (SI("divisor")) fallos += p_divisor();
    if (SI("condicional")) fallos += p_condicional();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);

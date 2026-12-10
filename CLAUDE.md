@@ -213,7 +213,7 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   escribir, temporal → imagen (el otro aspecto se conserva). Lento en imágenes grandes (2047 texels por lanzamiento).
   CopyImage de un solo aspecto entre D24S8: las dos a temporales, los bytes del aspecto de uno a otro con M2MF (trozos
   de 3 o 1 bytes con paso 4) y el segundo al destino (`tvk_copia_imagen_zs_partido`). Pruebas extensiones
-  `resolver_z`, `aspectos`.
+  `resolver_z`, `aspectos`, `borra_zs` (ClearDepthStencilImage: D24S8 por aspectos, D32F y D16).
   push_descriptor: un juego mutable por punto de enlace en el command buffer (`cmd->push_set`, fuera de los pools;
   los juegos se leen al grabar, así que reescribirlo no cambia los draws anteriores); prueba v11 `push`.
   vertex_attribute_divisor: el divisor ya venía del runtime; el 0 se escribe como UINT32_MAX (prueba extensiones
