@@ -262,3 +262,5 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   (sin `transformFeedbackPreservesProvokingVertex`). Pruebas estado `depth_clip` y `provocador`.
 - line_rasterization (KHR y EXT): Bresenham es lo normal de nv50; RECTANGULAR_SMOOTH → LINE_SMOOTH_ENABLE; punteado
   LINE_STIPPLE = patrón << 8 | (factor − 1), como gallium. Sin líneas rectangulares. Prueba estado `punteado`.
+- memory_budget: `pdev->heap_used[]` suma lo que reserva este proceso (no las importadas); presupuesto = el montón
+  (el del sistema, como mucho lo usado más la RAM libre). Prueba extensiones `presupuesto`.

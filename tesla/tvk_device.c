@@ -6,6 +6,7 @@
 
 #include "util/format/u_format_bptc.h"
 #include "util/half_float.h"
+#include "util/u_atomic.h"
 #include "nv50/g80_texture.xml.h"
 #include "vk_pipeline_cache.h"
 
@@ -1065,6 +1066,9 @@ tvk_AllocateMemory(VkDevice device,
                        "GEM_NEW de %" PRIu64 " bytes: %s", size, strerror(-ret));
    }
 
+   mem->heap = pdev->types[pAllocateInfo->memoryTypeIndex].heapIndex;
+   mem->contada = size;
+   p_atomic_add(&pdev->heap_used[mem->heap], size);
    *pMem = tvk_device_memory_to_handle(mem);
    return VK_SUCCESS;
 }
@@ -1135,6 +1139,8 @@ tvk_FreeMemory(VkDevice device, VkDeviceMemory _mem, const VkAllocationCallbacks
       return;
 
    tvk_txc_free(dev, false, mem->ssbo_tic);
+   if (mem->contada)
+      p_atomic_add(&tvk_device_physical(dev)->heap_used[mem->heap], -(int64_t)mem->contada);
    if (!tvk_bo_unref(dev, mem->bo.handle)) {
       tvk_bo_unmap(&mem->bo);   /* otra memoria sigue con el BO */
       mem->bo.handle = 0;

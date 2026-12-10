@@ -5,6 +5,8 @@
  */
 #include "tvk_private.h"
 
+#include "util/u_atomic.h"
+
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -99,6 +101,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_depth_clip_enable = true,
       .EXT_provoking_vertex = true,
       .KHR_line_rasterization = true,
+      .EXT_memory_budget = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -574,8 +577,31 @@ tvk_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
    for (uint32_t i = 0; i < pdev->type_count; i++)
       p->memoryTypes[i] = pdev->types[i];
 
-   vk_foreach_struct(stype, ext, pMemoryProperties->pNext)
-      vk_debug_ignored_stype(stype);
+   vk_foreach_struct(stype, ext, pMemoryProperties->pNext) {
+      switch (stype) {
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
+         /* uso: lo que ha asignado este proceso; presupuesto: el montón (el del sistema, como mucho lo usado más
+          * lo libre en la RAM) */
+         VkPhysicalDeviceMemoryBudgetPropertiesEXT *b = (void *)ext;
+         uint64_t libre = 0;
+         os_get_available_system_memory(&libre);
+         for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; i++) {
+            if (i >= pdev->heap_count) {
+               b->heapBudget[i] = b->heapUsage[i] = 0;
+               continue;
+            }
+            const uint64_t usado = p_atomic_read(&pdev->heap_used[i]);
+            b->heapUsage[i] = usado;
+            b->heapBudget[i] = pdev->heaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? pdev->heaps[i].size :
+                               MIN2(pdev->heaps[i].size, usado + libre);
+         }
+         break;
+      }
+      default:
+         vk_debug_ignored_stype(stype);
+         break;
+      }
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

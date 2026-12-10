@@ -15,6 +15,7 @@
  *                 CopyImage de un solo aspecto entre dos D24S8
  *   dmabuf        VK_EXT_external_memory_dma_buf: exportar, importar en el mismo dispositivo (el mismo BO de GEM),
  *                 liberar la importada y seguir usando la original; importar en otro dispositivo y leer
+ *   presupuesto   VK_EXT_memory_budget: el uso del montón sube 16 MiB al reservarlos y vuelve al liberarlos
  *   borra_zs      vkCmdClearDepthStencilImage: D24S8 solo la profundidad y solo el estarcido (el otro se conserva),
  *                 D32F y D16 enteras
  *   condicional   VK_EXT_conditional_rendering: draws y ClearAttachments con valores 7, 0, 0 invertido y
@@ -985,6 +986,42 @@ p_dmabuf(void)
    return resultado("dmabuf");
 }
 
+static void
+presupuesto(VkPhysicalDeviceMemoryBudgetPropertiesEXT *b)
+{
+   *b = (VkPhysicalDeviceMemoryBudgetPropertiesEXT){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+   vkGetPhysicalDeviceMemoryProperties2(pd, &(VkPhysicalDeviceMemoryProperties2){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = b });
+}
+
+static int
+p_presupuesto(void)
+{
+   const uint64_t T = 16u << 20;
+   const uint32_t t = tipo_memoria(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+   const uint32_t h = mp.memoryTypes[t].heapIndex;
+   VkPhysicalDeviceMemoryBudgetPropertiesEXT b0, b1, b2;
+   presupuesto(&b0);
+   VkDeviceMemory m;
+   MIRA(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = T, .memoryTypeIndex = t }, NULL, &m));
+   presupuesto(&b1);
+   vkFreeMemory(dev, m, NULL);
+   presupuesto(&b2);
+   for (uint32_t i = 0; i < mp.memoryHeapCount; i++)
+      if (!b0.heapBudget[i] || b0.heapBudget[i] > mp.memoryHeaps[i].size)
+         FALLO("montón %u: presupuesto %llu (tamaño %llu)", i, (unsigned long long)b0.heapBudget[i],
+               (unsigned long long)mp.memoryHeaps[i].size);
+   if (b1.heapUsage[h] < b0.heapUsage[h] + T)
+      FALLO("uso tras reservar: %llu, antes %llu", (unsigned long long)b1.heapUsage[h],
+            (unsigned long long)b0.heapUsage[h]);
+   if (b2.heapUsage[h] != b0.heapUsage[h])
+      FALLO("uso tras liberar: %llu, antes %llu", (unsigned long long)b2.heapUsage[h],
+            (unsigned long long)b0.heapUsage[h]);
+   return resultado("presupuesto");
+}
+
 static int
 p_resolver_z(void)
 {
@@ -1110,7 +1147,7 @@ main(int argc, char **argv)
       "VK_KHR_imageless_framebuffer", "VK_KHR_image_format_list", "VK_KHR_index_type_uint8",
       "VK_KHR_timeline_semaphore", "VK_EXT_extended_dynamic_state", "VK_EXT_extended_dynamic_state2",
       "VK_EXT_host_query_reset", "VK_EXT_vertex_attribute_divisor", "VK_EXT_conditional_rendering",
-      "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
+      "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_memory_budget",
    };
    ext_dispositivo = ext;
    n_ext_dispositivo = sizeof(ext) / sizeof(ext[0]);
@@ -1172,6 +1209,7 @@ main(int argc, char **argv)
    if (SI("aspectos")) fallos += p_aspectos();
    if (SI("borra_zs")) fallos += p_borra_zs();
    if (SI("dmabuf")) fallos += p_dmabuf();
+   if (SI("presupuesto")) fallos += p_presupuesto();
    if (SI("divisor")) fallos += p_divisor();
    if (SI("condicional")) fallos += p_condicional();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);

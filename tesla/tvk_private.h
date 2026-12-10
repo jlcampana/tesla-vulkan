@@ -160,6 +160,7 @@ struct tvk_physical_device {
 
    uint32_t heap_count;
    VkMemoryHeap heaps[TVK_MAX_MEMORY_HEAPS];
+   uint64_t heap_used[TVK_MAX_MEMORY_HEAPS];   /* memory_budget: lo asignado por este proceso (p_atomic) */
    uint32_t type_count;
    VkMemoryType types[TVK_MAX_MEMORY_TYPES];
    struct tvk_mem_type mem[TVK_MAX_MEMORY_TYPES];
@@ -252,6 +253,8 @@ struct tvk_device_memory {
    uint8_t kind;
    bool exported;   /* pasada como dma-buf (presentación) */
    uint16_t ssbo_tic;   /* TIC R32UI de toda la memoria, para los SSBO de los shaders gráficos (0 = sin crear) */
+   uint8_t heap;
+   uint64_t contada;    /* bytes sumados a heap_used (0 en las importadas) */
 };
 
 uint16_t tvk_memory_ssbo_tic(struct tvk_device *dev, struct tvk_device_memory *mem);
