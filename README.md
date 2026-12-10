@@ -31,6 +31,30 @@ Vulkan 1.3 (anunciado; sin conformidad). Funciona `vkcube` (Wayland, y X11 por x
 - **Falta**: escrituras y atómicos en shaders gráficos (Tesla solo tiene memoria global en cálculo), multimuestreo de 2 y 8 muestras (sus posiciones no son las estándar de Vulkan).
   El envío a la gráfica es síncrono (se espera a que termine cada envío).
 
+### Vulkan CTS
+
+Pasadas con `deqp-runner` en la 320M (los casos «Skip» son funciones que la gráfica no tiene o que el driver no
+anuncia). En una muestra aleatoria de 6000 casos de todo el mustpass (diciembre de 2026) se ejecutaron 1230: pasan
+1211 y fallan 19, ningún cuelgue. Los fallos que quedan son límites del hardware: escrituras desde shaders gráficos
+(punteros a buffer en fragmentos, `bind_point`, `texel_view_compatible`), imágenes de almacenamiento con capas en
+niveles de mip mayores que 0, vistas sRGB con swizzles que mueven el alfa, colores de borde en texturas enteras y
+geometry shaders con instancias que superan la salida del hardware.
+
+## Instalar
+
+Cada [release](https://github.com/jlcampana/tesla-vulkan/releases) trae `tesla-vulkan-x86_64.tar.gz`, compilado
+en modo release para el Core 2 Duo del Mac mini (`-march=core2 -msse4.1`) contra Debian 13:
+
+```sh
+curl -LO https://github.com/jlcampana/tesla-vulkan/releases/latest/download/tesla-vulkan-x86_64.tar.gz
+tar xzf tesla-vulkan-x86_64.tar.gz
+sudo tesla-vulkan/instalar.sh      # /usr/local/lib/tesla y /usr/local/share/vulkan/icd.d/tesla_icd.json
+vulkaninfo --summary
+```
+
+Hace falta el cargador de Vulkan (`libvulkan1`) y el usuario en el grupo `render`. `sudo tesla-vulkan/instalar.sh
+--quitar` lo quita. El paquete lo genera `./empaquetar.sh VERSIÓN` (`RELEASE=1 ./compilar.sh` y empaquetado).
+
 ## Cómo está hecho
 
 - Interfaz clásica de `nouveau` (`GEM_PUSHBUF`; el `VM_BIND` del kernel no admite Tesla), propia, sin
