@@ -82,10 +82,14 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   bloques (`tvk_fmt_blocks`); solo en mosaico. BC6H/BC7 son de Fermi (nv50_formats: uso `t` = 0 en nv50): van
   emulados (`TVK_FMT_EMUL`, blk = 0): la imagen guarda RGBA8 (BC7, sRGB con TVK_FMT_SRGB) o RGBA16F (BC6H, alfa 1) y
   CopyBufferToImage pone una parada `TVK_IND_DECODE` que descomprime con util/format/u_format_bptc en la memoria de
-  subida (tvk_decodificar en tvk_device.c) y luego M2MF a la imagen. Sin CopyImageToBuffer desde ellos ni CopyImage con
-  otro formato (aviso y nada); CopyImage entre dos emulados sí. Con eso `textureCompressionBC` está encendido (DXVK
-  1.10 lo exige). Pruebas bc1 (triangulo), formatos lee BC6H/BC7 y formatos bloques (3×2 bloques, rowLength y
-  offset, BlitImage a RGBA8).
+  subida (tvk_decodificar en tvk_device.c) y luego M2MF a la imagen. Los bloques originales se guardan además en una
+  «sombra» lineal detrás de la imagen (`img->sombra`, `sombra_capa`, `sombra_nivel[]`; solo la toca M2MF, así que el
+  kind de las páginas da igual): CopyImageToBuffer lee de ella, CopyImage entre emulados copia lo descomprimido y la
+  sombra, hacia un formato de 16 bytes por texel o bloque copia la sombra y desde uno lo copia a la sombra y lo
+  descomprime con otra parada (`tvk_descomprimir_a_imagen`, vía la memoria de subida). Solo se escriben con copias
+  (no son render target ni almacenamiento), así que la sombra no se desincroniza. Con eso `textureCompressionBC` está
+  encendido (DXVK 1.10 lo exige). Pruebas bc1 (triangulo), formatos lee BC6H/BC7, formatos bloques (3×2 bloques,
+  rowLength y offset, BlitImage a RGBA8) y formatos bloques_copia.
   Tabla de formatos ampliada con nv50_formats.c (enteros sin filtro lineal, mezcla ni blit: `TVK_FMT_INT`; swizzle
   ONE → ONE_INT en enteros). `pruebas/formatos.c` (lee/escribe/borra/vertices, un formato por línea). A2B10G10R10_SNORM
   como textura sale UNORM en el hardware: solo vértice.

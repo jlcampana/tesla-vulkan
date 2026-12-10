@@ -86,6 +86,25 @@ tvk_image_layout(struct tvk_image *img)
    }
 }
 
+/* BC6H/BC7 emulados: la sombra con los bloques originales, después de todo lo demás */
+static void
+tvk_sombra_layout(struct tvk_image *img)
+{
+   if (!(img->fmt->flags & TVK_FMT_EMUL))
+      return;
+   const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
+   uint64_t t = 0;
+   for (uint32_t l = 0; l < img->vk.mip_levels; l++) {
+      img->sombra_nivel[l] = t;
+      t += (uint64_t)DIV_ROUND_UP(u_minify(img->vk.extent.width, l), 4) *
+           DIV_ROUND_UP(u_minify(img->vk.extent.height, l), 4) * 16 *
+           (is_3d ? u_minify(img->vk.extent.depth, l) : 1);
+   }
+   img->sombra = align64(img->size, 256);
+   img->sombra_capa = align64(t, 256);
+   img->size = img->sombra + img->sombra_capa * (is_3d ? 1 : img->vk.array_layers);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 tvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
                 const VkAllocationCallbacks *pAllocator, VkImage *pImage)
@@ -118,6 +137,7 @@ tvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
       img->kind = tvk_ms_kind(fmt);
    }
    tvk_image_layout(img);
+   tvk_sombra_layout(img);
 
    *pImage = tvk_image_to_handle(img);
    return VK_SUCCESS;

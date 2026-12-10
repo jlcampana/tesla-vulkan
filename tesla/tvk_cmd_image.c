@@ -260,6 +260,62 @@ tvk_zs_restaurar(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t lev
    tvk_copia_imagen_zs_partido(cmd, &t, &ir, conservar, e.width, e.height);
 }
 
+/* BC6H/BC7 emulados: la sombra (bloques de 16 bytes en lineal) desde el texel (x, y) */
+static void
+tvk_sombra_rect(const struct tvk_image *img, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
+                struct tvk_rect *r)
+{
+   const uint32_t bw = DIV_ROUND_UP(u_minify(img->vk.extent.width, level), 4);
+   const uint32_t bh = DIV_ROUND_UP(u_minify(img->vk.extent.height, level), 4);
+   const uint64_t capa = img->vk.image_type == VK_IMAGE_TYPE_3D ? (uint64_t)bw * bh * 16 : img->sombra_capa;
+   *r = (struct tvk_rect) {
+      .base = img->addr + img->sombra + img->sombra_nivel[level] + capa * layer +
+              (uint64_t)(y / 4) * bw * 16 + (x / 4) * 16,
+      .pitch = bw * 16,
+   };
+}
+
+/* Los bloques de 16 bytes de un buffer para una copia de BC6H/BC7 (capa l de la región) */
+static void
+tvk_buffer_bloques(const struct tvk_buffer *buf, const VkBufferImageCopy2 *region, uint32_t l, struct tvk_rect *r)
+{
+   const uint32_t w = region->imageExtent.width, h = region->imageExtent.height;
+   const uint32_t row = DIV_ROUND_UP(region->bufferRowLength ? region->bufferRowLength : w, 4);
+   const uint32_t rows = DIV_ROUND_UP(region->bufferImageHeight ? region->bufferImageHeight : h, 4);
+   *r = (struct tvk_rect) {
+      .base = buf->addr + region->bufferOffset + (uint64_t)row * rows * 16 * l,
+      .pitch = row * 16,
+   };
+}
+
+/* Descomprime con la CPU al enviar n bloques (bw x bh, paso bw·16) que la gráfica ha dejado en la memoria de subida
+ * (bo + off) y los escribe en la imagen emulada desde el texel (x, y), w x h texels */
+static void
+tvk_descomprimir_a_imagen(struct tvk_cmd_buffer *cmd, struct tvk_bo *bo, uint32_t off, struct tvk_image *img,
+                          uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+   const uint32_t bw = DIV_ROUND_UP(w, 4), bh = DIV_ROUND_UP(h, 4);
+   const uint32_t cpp = img->fmt->bpp, dpitch = bw * 4 * cpp;
+   struct tvk_bo *dbo;
+   uint32_t doff;
+   void *map;
+   if (tvk_cmd_upload(cmd, dpitch * bh * 4, 256, &dbo, &doff, &map) != VK_SUCCESS)
+      return;
+   struct tvk_cmd_indirect ind = {
+      .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
+      .ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
+      .kind = TVK_IND_DECODE,
+      .bo = bo,
+      .offset = off,
+      .stride = bw * 16,
+      .dec = { img->vk.format, bw, bh, map, dpitch },
+   };
+   util_dynarray_append(&cmd->indirect, ind);
+   struct tvk_rect src = { .base = dbo->offset + doff, .pitch = dpitch }, dst;
+   tvk_image_rect(img, level, layer, x, y, &dst);
+   tvk_m2mf_rect(cmd, &dst, &src, cpp, w, h);
+}
+
 /* BC6H/BC7 emulados: los bloques del buffer se descomprimen con la CPU al enviar (TVK_IND_DECODE, cuando la
  * gráfica ya acabó lo anterior) en la memoria de subida, y de ahí van a la imagen como un formato sin comprimir */
 static void
@@ -312,6 +368,11 @@ tvk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIma
          }
          if (img->fmt->flags & TVK_FMT_EMUL) {
             tvk_subir_emulado(cmd, img, buf, region, first + l, l);
+            struct tvk_rect b, sh;
+            tvk_buffer_bloques(buf, region, l, &b);
+            tvk_sombra_rect(img, sub->mipLevel, first + l, region->imageOffset.x, region->imageOffset.y, &sh);
+            tvk_m2mf_rect(cmd, &sh, &b, 16, DIV_ROUND_UP(region->imageExtent.width, 4),
+                          DIV_ROUND_UP(region->imageExtent.height, 4));
             continue;
          }
          struct tvk_rect src, dst;
@@ -334,11 +395,6 @@ tvk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuff
 
    tvk_cmd_ref_bo(cmd, &img->mem->bo, false);
    tvk_cmd_ref_bo(cmd, &buf->mem->bo, true);
-   if (img->fmt->flags & TVK_FMT_EMUL) {
-      /* habría que volver a comprimir: no se hace (y lo descomprimido no cabe en el buffer) */
-      mesa_logw_once("tesla: CopyImageToBuffer desde BC6H/BC7 (emulados) no se hace");
-      return;
-   }
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkBufferImageCopy2 *region = &pInfo->pRegions[r];
       const VkImageSubresourceLayers *sub = &region->imageSubresource;
@@ -346,6 +402,15 @@ tvk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuff
       for (uint32_t l = 0; l < layers; l++) {
          if (tvk_zs_partido(img, sub->aspectMask)) {
             tvk_copia_zs_partido(cmd, img, buf, region, first + l, l, true);
+            continue;
+         }
+         if (img->fmt->flags & TVK_FMT_EMUL) {
+            /* los bloques originales, de la sombra */
+            struct tvk_rect b, sh;
+            tvk_buffer_bloques(buf, region, l, &b);
+            tvk_sombra_rect(img, sub->mipLevel, first + l, region->imageOffset.x, region->imageOffset.y, &sh);
+            tvk_m2mf_rect(cmd, &b, &sh, 16, DIV_ROUND_UP(region->imageExtent.width, 4),
+                          DIV_ROUND_UP(region->imageExtent.height, 4));
             continue;
          }
          struct tvk_rect src, dst;
@@ -376,11 +441,6 @@ tvk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
 
    tvk_cmd_ref_bo(cmd, &src->mem->bo, false);
    tvk_cmd_ref_bo(cmd, &dst->mem->bo, true);
-   if ((src->fmt->flags ^ dst->fmt->flags) & TVK_FMT_EMUL) {
-      /* bloques en bruto entre un BC6H/BC7 emulado (descomprimido) y un formato sin comprimir: no se puede */
-      mesa_logw_once("tesla: CopyImage entre BC6H/BC7 (emulados) y otro formato no se hace");
-      return;
-   }
    for (uint32_t r = 0; r < pInfo->regionCount; r++) {
       const VkImageCopy2 *region = &pInfo->pRegions[r];
       /* 3D ↔ 2D array: las rebanadas se corresponden con las capas */
@@ -397,6 +457,42 @@ tvk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
                         region->srcOffset.x, region->srcOffset.y, &s);
          tvk_image_rect(dst, region->dstSubresource.mipLevel, dfirst + l,
                         region->dstOffset.x, region->dstOffset.y, &d);
+         const bool es = src->fmt->flags & TVK_FMT_EMUL, ed = dst->fmt->flags & TVK_FMT_EMUL;
+         if (es || ed) {
+            /* bloques de 16 bytes: de la sombra del origen (o del origen, si no es emulado) a la del destino (o al
+             * destino); si el destino es emulado y el origen no, además se descomprimen para la imagen */
+            const uint32_t bw = es ? DIV_ROUND_UP(region->extent.width, 4)
+                                   : tvk_fmt_blocks(src->fmt, region->extent.width);
+            const uint32_t bh = es ? DIV_ROUND_UP(region->extent.height, 4)
+                                   : tvk_fmt_blocks(src->fmt, region->extent.height);
+            struct tvk_rect so = s, de = d;
+            if (es)
+               tvk_sombra_rect(src, region->srcSubresource.mipLevel, sfirst + l, region->srcOffset.x,
+                               region->srcOffset.y, &so);
+            if (ed)
+               tvk_sombra_rect(dst, region->dstSubresource.mipLevel, dfirst + l, region->dstOffset.x,
+                               region->dstOffset.y, &de);
+            if (es && ed) {
+               /* lo descomprimido, tal cual (texels) */
+               tvk_m2mf_rect(cmd, &d, &s, src->fmt->bpp, region->extent.width, region->extent.height);
+            } else if (ed) {
+               struct tvk_bo *bo;
+               uint32_t off;
+               void *map;
+               if (tvk_cmd_upload(cmd, bw * bh * 16, 256, &bo, &off, &map) != VK_SUCCESS)
+                  continue;
+               struct tvk_rect u = { .base = bo->offset + off, .pitch = bw * 16 };
+               tvk_m2mf_rect(cmd, &u, &so, 16, bw, bh);
+               const uint32_t lw = u_minify(dst->vk.extent.width, region->dstSubresource.mipLevel);
+               const uint32_t lh = u_minify(dst->vk.extent.height, region->dstSubresource.mipLevel);
+               tvk_descomprimir_a_imagen(cmd, bo, off, dst, region->dstSubresource.mipLevel, dfirst + l,
+                                         region->dstOffset.x, region->dstOffset.y,
+                                         MIN2(bw * 4, lw - region->dstOffset.x),
+                                         MIN2(bh * 4, lh - region->dstOffset.y));
+            }
+            tvk_m2mf_rect(cmd, &de, &so, 16, bw, bh);
+            continue;
+         }
          if (tvk_zs_partido(src, region->srcSubresource.aspectMask) &&
              tvk_zs_partido(dst, region->dstSubresource.aspectMask)) {
             tvk_copia_imagen_zs_partido(cmd, &s, &d, region->srcSubresource.aspectMask,

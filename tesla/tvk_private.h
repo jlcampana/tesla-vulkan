@@ -441,6 +441,10 @@ struct tvk_image {
    uint64_t size;
    struct tvk_device_memory *mem;
    uint64_t addr;        /* dirección en la GPU de la capa 0, nivel 0 */
+   /* BC6H/BC7 emulados: los bloques originales (lineales, 16 bytes) van detrás de la imagen, para las copias hacia
+    * fuera (solo se escribe con copias: no es render target ni almacenamiento); offset de cada nivel en una capa */
+   uint64_t sombra, sombra_capa;
+   uint64_t sombra_nivel[TVK_MAX_MIP];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)

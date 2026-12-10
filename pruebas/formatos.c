@@ -5,6 +5,8 @@
  *   vertices un atributo de vértice de cada formato, pasado al fragment shader y escrito en RGBA32F
  *   bloques  BC7 (emulado) de 12×8 con 3×2 bloques de colores distintos, en un buffer con filas de 4 bloques y
  *            desde la fila 1 de bloques, pasado a RGBA8 con BlitImage
+ *   bloques_copia  BC7 (emulado, con los bloques guardados aparte): CopyImageToBuffer devuelve los bloques;
+ *            CopyImage BC7 → BC7 (una parte), BC7 → RGBA32UI (bloques en bruto) y RGBA32UI → BC7 (se descomprime)
  * Uso: VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./formatos [lee|escribe|borra|vertices [FORMATO]] */
 #include <vulkan/vulkan.h>
 
@@ -437,6 +439,118 @@ p_bloques(void)
    return mal;
 }
 
+/* BlitImage (NEAREST) de src (en TRANSFER_SRC) a d (12x8 RGBA8) y lectura a baja */
+static void
+blit_y_baja(struct img *src, struct img *d, struct buf *baja)
+{
+   VkCommandBuffer cb = empezar();
+   barrera(cb, d->i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   vkCmdBlitImage(cb, src->i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                  &(VkImageBlit){ .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                  .srcOffsets = { { 0, 0, 0 }, { 12, 8, 1 } },
+                                  .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                  .dstOffsets = { { 0, 0, 0 }, { 12, 8, 1 } } }, VK_FILTER_NEAREST);
+   barrera(cb, d->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   vkCmdCopyImageToBuffer(cb, d->i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, baja->b, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { 12, 8, 1 } });
+   terminar(cb);
+}
+
+static int
+p_bloques_copia(void)
+{
+   const VkFormat bc = VK_FORMAT_BC7_UNORM_BLOCK;
+   const VkImageUsageFlags uso = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   struct img t = imagen_wh(bc, uso, 12, 8), t2 = imagen_wh(bc, uso, 12, 8), t3 = imagen_wh(bc, uso, 12, 8);
+   struct img u = imagen_wh(VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 3, 2);
+   struct img d = imagen_wh(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 12, 8);
+   struct buf sube = buffer(6 * 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   struct buf bb = buffer(4 * 6 * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT);   /* 4 lecturas de 3x2 bloques */
+   struct buf baja = buffer(12 * 8 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   uint32_t col[2][3], blq[6][4];
+   for (int by = 0; by < 2; by++)
+      for (int bx = 0; bx < 3; bx++) {
+         const uint32_t r = 0x08 * (bx + 1), g = 0x30 * (by + 1), b = 0x70 - 0x18 * bx, a = 0x7f;
+         col[by][bx] = (r << 1) | (g << 1) << 8 | (b << 1) << 16 | (a << 1) << 24;
+         bc7_color(blq[by * 3 + bx], r, g, b, a);
+      }
+   memcpy(sube.p, blq, sizeof(blq));
+   memset(bb.p, 0xa5, 4 * 6 * 16);
+   const VkImageSubresourceLayers c0 = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+   VkCommandBuffer cb = empezar();
+   barrera(cb, t.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   barrera(cb, t2.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   barrera(cb, t3.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   barrera(cb, u.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   vkCmdCopyBufferToImage(cb, sube.b, t.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){
+                          .imageSubresource = c0, .imageExtent = { 12, 8, 1 } });
+   /* t2 entera con los bloques de t (para saber qué hay fuera de la copia parcial), luego (4,0) 8x8 → (0,0) */
+   vkCmdCopyBufferToImage(cb, sube.b, t2.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){
+                          .imageSubresource = c0, .imageExtent = { 12, 8, 1 } });
+   barrera(cb, t.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   vkCmdCopyImage(cb, t.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t2.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                  &(VkImageCopy){ c0, { 4, 0, 0 }, c0, { 0, 0, 0 }, { 8, 8, 1 } });
+   vkCmdCopyImage(cb, t.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, u.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                  &(VkImageCopy){ c0, { 0, 0, 0 }, c0, { 0, 0, 0 }, { 12, 8, 1 } });
+   barrera(cb, u.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   vkCmdCopyImage(cb, u.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t3.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                  &(VkImageCopy){ c0, { 0, 0, 0 }, c0, { 0, 0, 0 }, { 3, 2, 1 } });
+   barrera(cb, t2.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   barrera(cb, t3.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   struct img *de[3] = { &t, &t2, &t3 };
+   for (int k = 0; k < 3; k++)
+      vkCmdCopyImageToBuffer(cb, de[k]->i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bb.b, 1, &(VkBufferImageCopy){
+                             .bufferOffset = k * 6 * 16, .imageSubresource = c0, .imageExtent = { 12, 8, 1 } });
+   vkCmdCopyImageToBuffer(cb, u.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bb.b, 1, &(VkBufferImageCopy){
+                          .bufferOffset = 3 * 6 * 16, .imageSubresource = c0, .imageExtent = { 3, 2, 1 } });
+   terminar(cb);
+   int mal = 0;
+   const uint32_t(*leido)[6][4] = bb.p;
+   /* t2: bloque (bx, by) = el de t en (bx + 1, by) para bx < 2; la columna 2 sigue como estaba */
+   for (int k = 0; k < 4; k++)
+      for (int i = 0; i < 6; i++) {
+         const int bx = i % 3, by = i / 3;
+         const uint32_t *q = k == 1 && bx < 2 ? blq[by * 3 + bx + 1] : blq[i];
+         if (memcmp(leido[k][i], q, 16)) {
+            static const char *const n[4] = { "t", "t2", "t3", "RGBA32UI" };
+            printf("bloques_copia MAL: %s bloque %d = %08x %08x, quería %08x %08x\n", n[k], i, leido[k][i][0],
+                   leido[k][i][1], q[0], q[1]);
+            mal = 1;
+         }
+      }
+   /* lo descomprimido de t2 (copia BC7 → BC7) y de t3 (de RGBA32UI, descomprimido al enviar) */
+   for (int k = 0; k < 2 && !mal; k++) {
+      memset(baja.p, 0, 12 * 8 * 4);
+      blit_y_baja(k ? &t3 : &t2, &d, &baja);
+      const uint32_t *px = baja.p;
+      for (int y = 0; y < 8 && !mal; y++)
+         for (int x = 0; x < 12; x++) {
+            const int bx = x / 4, by = y / 4;
+            const uint32_t q = !k && bx < 2 ? col[by][bx + 1] : col[by][bx];
+            if (px[y * 12 + x] != q) {
+               printf("bloques_copia MAL: %s (%d,%d) = %08x, quería %08x\n", k ? "t3" : "t2", x, y,
+                      px[y * 12 + x], q);
+               mal = 1;
+               break;
+            }
+         }
+   }
+   if (!mal)
+      printf("bloques_copia bien\n");
+   buffer_fin(&sube);
+   buffer_fin(&bb);
+   buffer_fin(&baja);
+   imagen_fin(&t);
+   imagen_fin(&t2);
+   imagen_fin(&t3);
+   imagen_fin(&u);
+   imagen_fin(&d);
+   return mal;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -515,6 +629,8 @@ main(int argc, char **argv)
 
    if (!solo || !strcmp(solo, "bloques"))
       fallos += p_bloques();
+   if (!solo || !strcmp(solo, "bloques_copia"))
+      fallos += p_bloques_copia();
 
    acabar();
    printf("RESULTADO: %s (%d fallos)\n", fallos ? "hay fallos" : "todo bien", fallos);
