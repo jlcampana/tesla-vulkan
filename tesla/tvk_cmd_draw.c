@@ -1024,6 +1024,18 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
       p = tvk_cmd_mthd_ni(cmd, subc, cb_data, 2 * sh->ssbo_count);
       memcpy(p, info, 2 * sh->ssbo_count * sizeof(uint32_t));
    }
+   /* textureGather con comparación: la operación de cada sampler (tvk_lower_gather_cmp_instr) */
+   if (sh->gather_cmp) {
+      uint32_t ops[TVK_MAX_TEXTURES];
+      for (uint32_t u = 0; u < TVK_MAX_TEXTURES; u++) {
+         const struct tvk_descriptor *d = u < sh->smp_count ? tvk_slot_image_desc(ds, &sh->smp[u]) : NULL;
+         const struct tvk_sampler *smp = d && d->tsc ? dev->tsc_smp[d->tsc] : NULL;
+         ops[u] = smp ? smp->cmp : VK_COMPARE_OP_ALWAYS;
+      }
+      tvk_cmd_1(cmd, subc, cb_addr, (TVK_CB_AUX_CMP(stage, 0) << (8 - 2)) | TVK_CB_AUX);
+      p = tvk_cmd_mthd_ni(cmd, subc, cb_data, TVK_MAX_TEXTURES);
+      memcpy(p, ops, sizeof(ops));
+   }
    /* las unidades sin sampler (texel buffers) llevan el de por defecto: sin TSC válido no leen nada */
    for (uint32_t u = 0; u < MAX2(sh->smp_count, sh->tex_count); u++) {
       const struct tvk_descriptor *d = u < sh->smp_count ? tvk_slot_image_desc(ds, &sh->smp[u]) : NULL;

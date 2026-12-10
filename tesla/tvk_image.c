@@ -680,6 +680,7 @@ tvk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
 
    tvk_tsc_borde(tsc, smp->vk.border_color_value.uint32);
    memcpy(smp->words, tsc, sizeof(tsc));
+   smp->cmp = ci->compareEnable ? ci->compareOp : VK_COMPARE_OP_ALWAYS;
    smp->borde = ci->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
                 ci->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
                 ci->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;

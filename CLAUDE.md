@@ -382,3 +382,7 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   ahora se apunta en la unidad final, tras el gather). Los gather de un componente ≠ 0 tienen también su propia unidad
   de sampler (borde con ese componente en X, `tvk_borde_gather`). CTS border_swizzle (1/8): 2507 bien, 533 mal (todo
   enteros salvo 1).
+- textureGather con comparación: el hardware devuelve la profundidad sin comparar. `tvk_lower_gather_cmp_instr` quita
+  la comparación y compara en el shader (referencia OP texel) con la operación del sampler, que el driver escribe en
+  AUX `TVK_CB_AUX_CMP(etapa, unidad)` si el shader lo usa (`sh->gather_cmp`; `smp->cmp`). CTS glsl.texture_gather
+  depth32f (1/6): 45 bien.

@@ -620,6 +620,56 @@ tvk_tex_emite_s(nir_builder *b, unsigned i, void *data)
    return tvk_tex_emite_final(b, d, d->ti, i);
 }
 
+/* textureGather con comparación: el hardware devuelve la profundidad sin comparar, así que se recoge sin comparación
+ * y se compara en el shader (referencia OP texel) con la operación del sampler, que el driver deja en AUX al enlazar
+ * (TVK_CB_AUX_CMP) */
+static bool
+tvk_lower_gather_cmp_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct tvk_shader *sh = data;
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_tg4 || !tex->is_shadow)
+      return false;
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+   if (ci < 0 || tex->sampler_index >= TVK_MAX_TEXTURES)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *ref = tex->src[ci].src.ssa;
+   nir_tex_instr_remove_src(tex, ci);
+   tex->is_shadow = false;
+   const unsigned stage = b->shader->info.stage == MESA_SHADER_VERTEX ? 0 :
+                          b->shader->info.stage == MESA_SHADER_GEOMETRY ? 1 :
+                          b->shader->info.stage == MESA_SHADER_COMPUTE ? 3 : 2;
+   nir_def *op = nir_load_ubo(b, 1, 32, nir_imm_int(b, 15),
+                              nir_imm_int(b, TVK_CB_AUX_CMP(stage, tex->sampler_index)),
+                              .align_mul = 4, .align_offset = 0, .range_base = 0, .range = ~0);
+   sh->gather_cmp |= 1u << tex->sampler_index;
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *t = &tex->def;
+   nir_def *r = nir_vec4(b, ref, ref, ref, ref);
+   const struct { VkCompareOp op; nir_def *v; } casos[] = {
+      { VK_COMPARE_OP_NEVER, nir_imm_false(b) },
+      { VK_COMPARE_OP_LESS, nir_flt(b, r, t) },
+      { VK_COMPARE_OP_EQUAL, nir_feq(b, r, t) },
+      { VK_COMPARE_OP_LESS_OR_EQUAL, nir_fge(b, t, r) },
+      { VK_COMPARE_OP_GREATER, nir_flt(b, t, r) },
+      { VK_COMPARE_OP_NOT_EQUAL, nir_fneu(b, r, t) },
+      { VK_COMPARE_OP_GREATER_OR_EQUAL, nir_fge(b, r, t) },
+   };
+   nir_def *res = nir_ine_imm(b, nir_imm_ivec4(b, 1, 1, 1, 1), 0);   /* ALWAYS */
+   for (unsigned i = 0; i < ARRAY_SIZE(casos); i++) {
+      nir_def *v = casos[i].v;
+      if (v->num_components == 1)
+         v = nir_vec4(b, v, v, v, v);
+      res = nir_bcsel(b, nir_ieq_imm(b, op, casos[i].op), v, res);
+   }
+   nir_def *f = nir_b2f32(b, res);
+   nir_def_rewrite_uses_after(&tex->def, f);
+   return true;
+}
+
 static bool
 tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -1240,6 +1290,8 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
             nir_metadata_control_flow, (void *)map);
    NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_tex_instr,
             nir_metadata_control_flow, (void *)map);
+   NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_gather_cmp_instr,
+            nir_metadata_control_flow, map->sh);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_image_instr,
             nir_metadata_control_flow, (void *)map);
 

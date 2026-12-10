@@ -81,6 +81,8 @@
 #define TVK_CB_AUX_BASE_WG_OFFSET 0x710  /* base del grid (DispatchBase) del dispatch en curso */
 /* SSBO de los shaders gráficos: {desplazamiento en palabras dentro de la memoria, tamaño en bytes} por etapa */
 #define TVK_CB_AUX_SSBO(stage, i) (0x800 + (stage) * 0x80 + (i) * 8)
+/* textureGather con comparación: operación (VkCompareOp) del sampler de cada unidad, por etapa (3 = cálculo) */
+#define TVK_CB_AUX_CMP(stage, s) (0xa00 + (stage) * 0x40 + (s) * 4)
 
 /* Tabla de texturas (TIC) y de samplers (TSC) en dev->txc: 2048 entradas de 32 bytes cada una */
 #define TVK_TIC_COUNT 2048
@@ -443,6 +445,7 @@ struct tvk_shader {
    struct tvk_slot tex[TVK_MAX_TEXTURES];
    uint8_t smp_count;      /* unidades de sampler (TSC) */
    struct tvk_slot smp[TVK_MAX_TEXTURES];
+   uint16_t gather_cmp;    /* unidades de sampler con textureGather de comparación (su operación va en AUX) */
    uint8_t img_count;      /* imágenes de almacenamiento del cálculo: g[ssbo_count + i] */
    struct tvk_slot img[TVK_MAX_IMAGES];
    uint8_t ssbo_unit[TVK_MAX_SSBOS];   /* gráficos: unidad de textura de cada SSBO (0xff = ninguna) */
@@ -501,6 +504,7 @@ struct tvk_sampler {
    struct vk_sampler vk;
    uint16_t tsc;
    bool borde;              /* algún modo CLAMP_TO_BORDER: el color de borde depende de la vista */
+   uint8_t cmp;             /* VkCompareOp con compareEnable; ALWAYS si no */
    uint32_t words[8];       /* la TSC base */
    /* TSC con el borde recolocado para una vista (clave de tvk_borde_clave), creadas al usarlas (bajo txc_lock) */
    struct { uint16_t clave, tsc; } var[8];
