@@ -183,6 +183,7 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
                 uint32_t set_count, struct vk_descriptor_set_layout * const *set_layouts)
 {
    memset(map, 0xff, sizeof(*map));
+   memset(sh->ssbo_unit, 0xff, sizeof(sh->ssbo_unit));
    for (uint32_t s = 0; s < MIN2(set_count, TVK_MAX_SETS); s++) {
       if (!set_layouts[s])
          continue;
@@ -237,6 +238,13 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
                .dynamic_index = dyn ? bd->dynamic_index + i : 0,
                .desc_index = bd->desc_index + i,
             };
+            /* en los gráficos un SSBO se lee como textura de buffer: también una unidad de textura */
+            if (ssbo && sh->vk.stage != MESA_SHADER_COMPUTE && sh->tex_count < TVK_MAX_TEXTURES) {
+               struct tvk_slot t = slots[*count - 1];
+               t.ssbo = 1;
+               sh->ssbo_unit[*count - 1] = sh->tex_count;
+               sh->tex[sh->tex_count++] = t;
+            }
          }
       }
    }
@@ -798,6 +806,78 @@ tvk_lower_buf_dyn_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* SSBO en un shader gráfico (no hay memoria global fuera del cálculo): cada palabra con texelFetch de la textura
+ * de buffer R32UI de su memoria, desde el desplazamiento del descriptor (AUX); fuera del rango da 0. Escrituras y
+ * atómicos no se pueden (vertexPipelineStoresAndAtomics y fragmentStoresAndAtomics están apagadas). */
+static nir_def *
+tvk_ssbo_palabra(nir_builder *b, unsigned unit, nir_def *coord)
+{
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   tex->dest_type = nir_type_uint32;
+   tex->coord_components = 1;
+   tex->texture_index = unit;
+   tex->sampler_index = unit;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return nir_channel(b, &tex->def, 0);
+}
+
+static bool
+tvk_lower_ssbo_gfx_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct tvk_shader *sh = data;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      break;
+   default:
+      return false;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   const unsigned stage = b->shader->info.stage == MESA_SHADER_VERTEX ? 0 :
+                          b->shader->info.stage == MESA_SHADER_GEOMETRY ? 1 : 2;
+   nir_src *isrc = nir_get_io_index_src(intr);
+   const unsigned i = nir_src_is_const(*isrc) ? nir_src_as_uint(*isrc) : TVK_MAX_SSBOS;
+   const unsigned unit = i < TVK_MAX_SSBOS ? sh->ssbo_unit[i] : 0xff;
+   nir_def *res = NULL;
+   if (intr->intrinsic == nir_intrinsic_load_ssbo || intr->intrinsic == nir_intrinsic_get_ssbo_size) {
+      if (unit == 0xff || (intr->intrinsic == nir_intrinsic_load_ssbo && intr->def.bit_size != 32)) {
+         mesa_logw_once("tesla: SSBO de un shader gráfico sin unidad de textura o de %u bits",
+                        intr->def.bit_size);
+         res = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+      } else {
+         nir_def *info = nir_load_ubo(b, 2, 32, nir_imm_int(b, 15), nir_imm_int(b, TVK_CB_AUX_SSBO(stage, i)),
+                                      .align_mul = 8, .align_offset = 0, .range_base = 0, .range = ~0);
+         nir_def *base = nir_channel(b, info, 0), *size = nir_channel(b, info, 1);
+         if (intr->intrinsic == nir_intrinsic_get_ssbo_size) {
+            res = size;
+         } else {
+            nir_def *c[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned k = 0; k < intr->def.num_components; k++) {
+               nir_def *byte = nir_iadd_imm(b, intr->src[1].ssa, 4 * k);
+               nir_def *v = tvk_ssbo_palabra(b, unit, nir_iadd(b, base, nir_ushr_imm(b, byte, 2)));
+               c[k] = nir_bcsel(b, nir_ult(b, byte, size), v, nir_imm_int(b, 0));
+            }
+            res = nir_vec(b, c, intr->def.num_components);
+         }
+      }
+   } else {
+      mesa_logw_once("tesla: escritura o atómico de SSBO en un shader gráfico (no se puede)");
+      if (nir_intrinsic_infos[intr->intrinsic].has_dest)
+         res = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+   }
+   if (res)
+      nir_def_rewrite_uses(&intr->def, res);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 static void
 tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
 {
@@ -835,6 +915,9 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_buf_dyn_instr, nir_metadata_none, map->sh);
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_ssbo_gfx_instr, nir_metadata_control_flow,
+               map->sh);
    /* textureGatherOffsets → cuatro gathers; desplazamientos calculados → coordenadas */
    const nir_lower_tex_options tex_opts = {
       .lower_tg4_offsets = true,
@@ -852,7 +935,7 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
             nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_push_const, NULL);
 
    /* el compilador nv50 pone las imágenes de almacenamiento tras los num_ssbos primeros g[] */
-   nir->info.num_ssbos = map->sh->ssbo_count;
+   nir->info.num_ssbos = nir->info.stage == MESA_SHADER_COMPUTE ? map->sh->ssbo_count : 0;
 
    /* E/S: el compilador usa driver_location como índice. En los vértices, el atributo i del
     * hardware = location i de Vulkan; el resto, por orden de location. */

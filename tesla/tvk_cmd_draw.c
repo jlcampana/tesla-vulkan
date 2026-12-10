@@ -924,7 +924,7 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
    bool hay_ms = false;
    uint32_t ms_info[2 * TVK_MAX_TEXTURES] = { 0 };
    for (uint32_t u = 0; u < sh->tex_count; u++) {
-      const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->tex[u]);
+      const struct tvk_descriptor *d = sh->tex[u].ssbo ? NULL : tvk_slot_image_desc(ds, &sh->tex[u]);
       if (d && d->tic && d->view && tvk_view_image(d->view)->ms_x) {
          ms_info[2 * u] = tvk_view_image(d->view)->ms_x;
          ms_info[2 * u + 1] = tvk_view_image(d->view)->ms_y;
@@ -940,6 +940,8 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
 
    /* texturas y samplers: la unidad u usa la entrada TIC o TSC del descriptor */
    for (uint32_t u = 0; u < sh->tex_count; u++) {
+      if (sh->tex[u].ssbo)
+         continue;
       const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->tex[u]);
       if (!d || !d->tic) {
          tvk_cmd_1(cmd, subc, bind_tic, u << 1);
@@ -951,6 +953,29 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
       if (sh->tex[u].comp && d->view)
          tic = tvk_view_gather_tic(dev, d->view, sh->tex[u].comp);
       tvk_cmd_1(cmd, subc, bind_tic, (tic << 9) | (u << 1) | 1);
+   }
+   /* SSBO de los gráficos: la TIC de su memoria y {desplazamiento en palabras, tamaño} en AUX */
+   if (!cp && sh->ssbo_count) {
+      uint32_t info[2 * TVK_MAX_SSBOS] = { 0 };
+      for (uint32_t i = 0; i < sh->ssbo_count; i++) {
+         const unsigned u = sh->ssbo_unit[i];
+         if (u >= sh->tex_count)
+            continue;
+         uint64_t addr = 0;
+         const struct tvk_descriptor *d = tvk_cmd_slot_desc(ds, &sh->ssbo[i], &addr);
+         const uint16_t tic = d ? tvk_memory_ssbo_tic(dev, container_of(d->bo, struct tvk_device_memory, bo)) : 0;
+         if (!tic) {
+            tvk_cmd_1(cmd, subc, bind_tic, u << 1);
+            continue;
+         }
+         tvk_cmd_ref_bo(cmd, d->bo, false);
+         tvk_cmd_1(cmd, subc, bind_tic, (tic << 9) | (u << 1) | 1);
+         info[2 * i] = (addr - d->bo->offset) / 4;
+         info[2 * i + 1] = d->range;
+      }
+      tvk_cmd_1(cmd, subc, cb_addr, (TVK_CB_AUX_SSBO(stage, 0) << (8 - 2)) | TVK_CB_AUX);
+      p = tvk_cmd_mthd_ni(cmd, subc, cb_data, 2 * sh->ssbo_count);
+      memcpy(p, info, 2 * sh->ssbo_count * sizeof(uint32_t));
    }
    /* las unidades sin sampler (texel buffers) llevan el de por defecto: sin TSC válido no leen nada */
    for (uint32_t u = 0; u < MAX2(sh->smp_count, sh->tex_count); u++) {

@@ -6,6 +6,7 @@
 
 #include "util/format/u_format_bptc.h"
 #include "util/half_float.h"
+#include "nv50/g80_texture.xml.h"
 #include "vk_pipeline_cache.h"
 
 #include <errno.h>
@@ -984,8 +985,37 @@ tvk_FreeMemory(VkDevice device, VkDeviceMemory _mem, const VkAllocationCallbacks
    if (!mem)
       return;
 
+   tvk_txc_free(dev, false, mem->ssbo_tic);
    tvk_bo_free(dev->fd, &mem->bo);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+}
+
+/* Los shaders gráficos no tienen memoria global: un SSBO se lee con texelFetch de una textura de buffer R32UI que
+ * cubre toda la VkDeviceMemory (una TIC por memoria, no por desplazamiento: los dinámicos cambian en cada draw). */
+uint16_t
+tvk_memory_ssbo_tic(struct tvk_device *dev, struct tvk_device_memory *mem)
+{
+   uint16_t id = p_atomic_read(&mem->ssbo_tic);
+   if (id)
+      return id;
+   const uint64_t addr = mem->bo.offset;
+   const uint32_t n = MIN2(mem->bo.size / 4, 1u << 27);   /* maxTexelBufferElements */
+   const uint32_t tic[8] = {
+      tvk_format(VK_FORMAT_R32_UINT)->tic,
+      (uint32_t)addr,
+      0x00001000 | G80_TIC_2_BORDER_SOURCE_COLOR | G80_TIC_2_LAYOUT_PITCH |
+         G80_TIC_2_TEXTURE_TYPE_ONE_D_BUFFER | ((addr >> 32) & 0xff),
+      0, n, 0, 0, 0,
+   };
+   id = tvk_txc_alloc(dev, false, tic);
+   if (!id)
+      return 0;
+   uint16_t prev = p_atomic_cmpxchg(&mem->ssbo_tic, 0, id);
+   if (prev) {
+      tvk_txc_free(dev, false, id);
+      return prev;
+   }
+   return id;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

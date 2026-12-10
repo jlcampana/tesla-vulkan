@@ -18,6 +18,8 @@
  *   sin_formato formatos sin formato en el shader (shaderStorageImage{Read,Write}WithoutFormat)
  *   texel_sin_fmt  texel_buf sin formato en el shader
  *   indices     índices calculados en arrays de UBO, SSBO, texturas e imágenes (y length() de un SSBO del array)
+ *   ssbo_graficos  SSBO en los shaders gráficos (texelFetch de la memoria): posiciones en el VS; en el FS un array
+ *               con índice calculado, un buffer dinámico con desplazamiento y length()
  * SPDX-License-Identifier: MIT
  */
 #define L 64
@@ -34,6 +36,8 @@
 #include "img_sinfmt.spv.h"
 #include "img_bufsf.spv.h"
 #include "img_idx.spv.h"
+#include "ssbo_graf_vert.spv.h"
+#include "ssbo_graf_frag.spv.h"
 #include "img_frag_frag.spv.h"
 #include "fmt_vert.spv.h"
 
@@ -712,6 +716,108 @@ p_indices(void)
    return resultado("indices", malos, primero);
 }
 
+static int
+p_ssbo_graficos(void)
+{
+   struct buf pos = buffer(3 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   struct buf cs[2] = { buffer(4 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+                        buffer(5 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) };
+   struct buf dyn = buffer(512, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   const float v[3][4] = { { -1, -1, 0, 1 }, { 3, -1, 0, 1 }, { -1, 3, 0, 1 } };
+   memcpy(pos.p, v, sizeof(v));
+   for (int i = 0; i < 4; i++)
+      ((uint32_t *)cs[0].p)[i] = i + 1;
+   for (int i = 0; i < 5; i++)
+      ((uint32_t *)cs[1].p)[i] = 10 * (i + 1);
+   memset(dyn.p, 0x55, 512);
+   uint32_t *d = (uint32_t *)((char *)dyn.p + 256);
+   d[0] = 1000;
+   d[1] = 7;
+   d[2] = 8;
+   d[3] = 9;
+
+   const VkShaderStageFlags et = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+   const VkDescriptorSetLayoutBinding lb[] = {
+      { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, et },
+      { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, et },
+      { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, et },
+   };
+   const VkDescriptorPoolSize ps[] = {
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1 },
+   };
+   struct conj c;
+   MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = lb },
+        NULL, &c.dsl));
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &c.dsl },
+        NULL, &c.pl));
+   MIRA(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2,
+        .pPoolSizes = ps }, NULL, &c.dp));
+   MIRA(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = c.dp,
+        .descriptorSetCount = 1, .pSetLayouts = &c.dsl }, &c.ds));
+   const VkDescriptorBufferInfo bp = { pos.b, 0, VK_WHOLE_SIZE }, bd = { dyn.b, 0, 64 };
+   const VkDescriptorBufferInfo bc[2] = { { cs[0].b, 0, VK_WHOLE_SIZE }, { cs[1].b, 0, VK_WHOLE_SIZE } };
+   const VkWriteDescriptorSet w[] = {
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c.ds, .dstBinding = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bp },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c.ds, .dstBinding = 1, .descriptorCount = 2,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = bc },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c.ds, .dstBinding = 2, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, .pBufferInfo = &bd },
+   };
+   vkUpdateDescriptorSets(dev, 3, w, 0, NULL);
+
+   const VkFormat f = VK_FORMAT_R32G32B32A32_UINT;
+   struct img rt = imagen(f, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   VkRenderPass rp = render_pass(f, true);
+   VkFramebuffer fb;
+   MIRA(vkCreateFramebuffer(dev, &(VkFramebufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = rp, .attachmentCount = 1, .pAttachments = &rt.v, .width = L, .height = L, .layers = 1 },
+        NULL, &fb));
+   VkPipeline gp = tuberia_v(ssbo_graf_vert, sizeof(ssbo_graf_vert), 0, ssbo_graf_frag, sizeof(ssbo_graf_frag),
+                             c.pl, rp);
+   struct buf b = buffer(L * L * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+
+   VkCommandBuffer cb = empezar();
+   vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){ .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = rp, .framebuffer = fb, .renderArea = { { 0, 0 }, { L, L } }, .clearValueCount = 1,
+        .pClearValues = &(VkClearValue){ .color = { .uint32 = { 0xdead, 0xdead, 0xdead, 0xdead } } } },
+        VK_SUBPASS_CONTENTS_INLINE);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c.pl, 0, 1, &c.ds, 1, (uint32_t[]){ 256 });
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   vkCmdEndRenderPass(cb);
+   copiar_a_buffer(cb, rt.i, b.b);
+   terminar(cb);
+
+   int malos = 0;
+   char primero[128] = "";
+   const uint32_t *px = b.p;
+   for (uint32_t y = 0; y < L; y++)
+      for (uint32_t x = 0; x < L; x++) {
+         const uint32_t *p = px + (y * L + x) * 4;
+         const uint32_t e[4] = { (x & 1) ? 10 * (y % 4 + 1) : y % 4 + 1, 1007 + x % 3, 3,
+                                 ((x >> 1) & 1) ? 5 : 4 };
+         if (memcmp(p, e, sizeof(e)))
+            FALLO("(%u,%u)={%u,%u,%u,%u} quería {%u,%u,%u,%u}", x, y, p[0], p[1], p[2], p[3],
+                  e[0], e[1], e[2], e[3]);
+      }
+   vkDestroyPipeline(dev, gp, NULL);
+   vkDestroyFramebuffer(dev, fb, NULL);
+   vkDestroyRenderPass(dev, rp, NULL);
+   buffer_fin(&b);
+   imagen_fin(&rt);
+   conjunto_fin(&c);
+   buffer_fin(&pos);
+   buffer_fin(&cs[0]);
+   buffer_fin(&cs[1]);
+   buffer_fin(&dyn);
+   return resultado("ssbo_graficos", malos, primero);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -741,6 +847,7 @@ main(int argc, char **argv)
    if (SI("sin_formato")) fallos += p_formatos("sin_formato", img_sinfmt, sizeof(img_sinfmt));
    if (SI("fragmento")) fallos += p_fragmento();
    if (SI("indices")) fallos += p_indices();
+   if (SI("ssbo_graficos")) fallos += p_ssbo_graficos();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    acabar();
    return fallos ? 1 : 0;

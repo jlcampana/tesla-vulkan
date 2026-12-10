@@ -77,6 +77,8 @@
 #define TVK_CB_AUX_RUNOUT_OFFSET (0x10000 - 0x10)
 #define TVK_CB_AUX_DRAW_OFFSET   0x700   /* first_vertex, base_instance, draw_id, view_index del draw en curso */
 #define TVK_CB_AUX_BASE_WG_OFFSET 0x710  /* base del grid (DispatchBase) del dispatch en curso */
+/* SSBO de los shaders gráficos: {desplazamiento en palabras dentro de la memoria, tamaño en bytes} por etapa */
+#define TVK_CB_AUX_SSBO(stage, i) (0x800 + (stage) * 0x80 + (i) * 8)
 
 /* Tabla de texturas (TIC) y de samplers (TSC) en dev->txc: 2048 entradas de 32 bytes cada una */
 #define TVK_TIC_COUNT 2048
@@ -237,7 +239,10 @@ struct tvk_device_memory {
    struct tvk_bo bo;
    uint8_t kind;
    bool exported;   /* pasada como dma-buf (presentación) */
+   uint16_t ssbo_tic;   /* TIC R32UI de toda la memoria, para los SSBO de los shaders gráficos (0 = sin crear) */
 };
+
+uint16_t tvk_memory_ssbo_tic(struct tvk_device *dev, struct tvk_device_memory *mem);
 
 /* Tipos de memoria lineales (buffers e imágenes lineales) o los de un tipo de mosaico */
 uint32_t tvk_memory_type_bits(struct tvk_physical_device *pdev, uint8_t kind);
@@ -325,6 +330,7 @@ struct tvk_slot {
    uint16_t dynamic_index; /* dentro del conjunto */
    uint32_t desc_index;
    uint8_t comp;           /* texturas: textureGather de este componente (0 = rojo / uso normal) */
+   uint8_t ssbo;           /* texturas: SSBO de un shader gráfico, leído como textura de buffer R32UI */
 };
 
 /* Entrada o salida de un shader gráfico (como nv50_varying) */
@@ -392,6 +398,7 @@ struct tvk_shader {
    struct tvk_slot smp[TVK_MAX_TEXTURES];
    uint8_t img_count;      /* imágenes de almacenamiento del cálculo: g[ssbo_count + i] */
    struct tvk_slot img[TVK_MAX_IMAGES];
+   uint8_t ssbo_unit[TVK_MAX_SSBOS];   /* gráficos: unidad de textura de cada SSBO (0xff = ninguna) */
    struct tvk_gfx_prog gfx;
 };
 

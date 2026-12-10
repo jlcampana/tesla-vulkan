@@ -122,6 +122,12 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   índices distintos; imágenes en tvk_image_emite; UBO/SSBO en tvk_lower_buf_dyn_instr tras explicit_io, sobre todas
   las ranuras del shader). Texturas en cálculo: `tvk_emit_textures` (compartida con el 3D, etapa 3 = objeto de cálculo,
   BIND_TIC/BIND_TSC y TIC/TSC_FLUSH del CP); antes no se ligaban y leían 0. Prueba imagenes `indices`.
+  SSBO en los shaders gráficos (lectura, que Vulkan 1.0 exige; el 3D no tiene memoria global): cada SSBO de un
+  VS/GS/FS tiene además una unidad de textura (`tvk_slot.ssbo`, `sh->ssbo_unit[]`) con la TIC R32UI de toda su
+  VkDeviceMemory (`tvk_memory_ssbo_tic`, una por memoria y no por desplazamiento: los dinámicos cambian en cada
+  draw); {desplazamiento en palabras, tamaño} en AUX `TVK_CB_AUX_SSBO(etapa, i)` y `tvk_lower_ssbo_gfx_instr` hace
+  un texelFetch por palabra (fuera del tamaño, 0; get_ssbo_size del AUX). Solo 32 bits; escrituras y atómicos se
+  quitan con aviso. TIC de 2^27 palabras como máximo (512 MiB de memoria). Prueba imagenes `ssbo_graficos`.
   vkmark (extraído en ~/vk/raiz, LD_LIBRARY_PATH a su lib) va entero sin ventana (`--winsys headless`, 129 puntos);
   con `--winsys wayland` se cae su plugin al crear la ventana con niri (wl_proxy_get_version de NULL), no el driver.
   robustBufferAccess (`pruebas/robusto.c`): las ranuras g[] ya cortan en su límite, pero cada acceso fuera da una
