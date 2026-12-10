@@ -113,6 +113,9 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_zero_initialize_workgroup_memory = true,
       .KHR_shader_expect_assume = true,
       .EXT_color_write_enable = true,
+      .KHR_shader_integer_dot_product = true,
+      .EXT_pipeline_creation_feedback = true,
+      .EXT_pipeline_creation_cache_control = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -212,6 +215,8 @@ tvk_get_device_features(struct vk_features *f)
       .shaderZeroInitializeWorkgroupMemory = true,
       .shaderExpectAssume = true,
       .colorWriteEnable = true,           /* COLOR_MASK se emite en cada draw */
+      .shaderIntegerDotProduct = true,    /* nir lo baja a multiplicaciones y sumas */
+      .pipelineCreationCacheControl = true,
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */

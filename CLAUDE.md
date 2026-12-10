@@ -283,3 +283,8 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   la usa). Por ser global no hay EXT_non_seamless_cube_map. Prueba triangulo `costuras` (lineal junto a la arista
   +X/+Z = mitad rojo, mitad amarillo).
 - color_write_enable: gratis, COLOR_MASK se emite en cada draw con `color_write_enables`. Prueba extensiones `escritura`.
+- integer_dot_product: nir_opt_algebraic baja los dot 4×8/2×16 (las opciones de nv50 no tienen has_*dot) y las sumas
+  saturadas (lower_*add_sat). Sin shaderInt8 solo valen los empaquetados y los vectores de 32 bits. Prueba v11 `punto`.
+- pipeline_creation_feedback y cache_control: los da el runtime (vk_pipeline). La prueba v11 `retro` cambia una
+  constante del SPIR-V por una al azar: si no, el shader sale de la caché de disco y FAIL_ON_PIPELINE_COMPILE_REQUIRED
+  crea el pipeline (válido, pero la prueba no comprobaría nada).

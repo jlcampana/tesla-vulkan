@@ -15,6 +15,11 @@
  *               el objeto, LocalSizeId con una constante de especialización y el pipeline layout (y el de juego)
  *               destruidos justo después de crear el pipeline
  *   local       array privado de 2 KiB por hilo con índices dinámicos (memoria local mayor que la inicial)
+ *   cero        VK_KHR_zero_initialize_workgroup_memory: memoria compartida con inicializador nulo tras otro shader
+ *               que la deja sucia
+ *   punto       VK_KHR_shader_integer_dot_product: empaquetados 4×8 con y sin signo, saturación y vectores de 32 bits
+ *   retro       EXT_pipeline_creation_cache_control y _feedback: FAIL_ON_PIPELINE_COMPILE_REQUIRED con caché vacía
+ *               no crea; tras compilar en ella, sale de la caché (CACHE_HIT)
  *   push        VK_KHR_push_descriptor: escrituras y plantilla; el segundo push solo cambia dos bindings
  *   estadisticas  invocaciones de cálculo (pipelineStatisticsQuery, 1.0): dispatch directo e indirecto dentro
  *                 de la consulta y uno fuera; el command buffer se envía dos veces
@@ -23,6 +28,8 @@
  * SPDX-License-Identifier: MIT
  */
 #define L 16
+#include <time.h>
+#include <unistd.h>
 #include "comun.h"
 
 #include "v11_base.spv.h"
@@ -34,6 +41,7 @@
 #include "v11_local.spv.h"
 #include "v11_sucio.spv.h"
 #include "v12_cero.spv.h"
+#include "v12_punto.spv.h"
 
 static bool
 pedida(int argc, char **argv, const char *n)
@@ -715,6 +723,115 @@ p_cero(void)
    return resultado("cero");
 }
 
+static int64_t
+punto8(uint32_t a, uint32_t b, bool con_signo)
+{
+   int64_t r = 0;
+   for (int i = 0; i < 4; i++) {
+      int64_t x = (a >> (8 * i)) & 0xff, y = (b >> (8 * i)) & 0xff;
+      if (con_signo) {
+         x = (int8_t)x;
+         y = (int8_t)y;
+      }
+      r += x * y;
+   }
+   return r;
+}
+
+/* VK_KHR_shader_integer_dot_product (nir lo baja a multiplicaciones y sumas) */
+static int
+p_punto(void)
+{
+   struct calc c = calc(v12_punto, sizeof(v12_punto), 1, &un_ssbo);
+   struct buf b = buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   const uint32_t e[8] = { 0x01ff7f80, 0x80fe0302, 0x7f7f7f7f, 0x7f7f7f7f, 0x7fffffff, 0xffffff00, 100, 0 };
+   memcpy(b.p, e, sizeof(e));
+   memset((char *)b.p + 32, 0xee, 32);
+   VkDescriptorSet ds = juego(&c);
+   escribir_ssbo(ds, 0, b.b);
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 1, &ds, 0, NULL);
+   vkCmdDispatch(cb, 1, 1, 1);
+   terminar(cb);
+   const uint32_t *o = (uint32_t *)b.p + 8;
+   int64_t s2 = punto8(e[2], e[3], true) + (int32_t)e[4];
+   int64_t u3 = punto8(e[2], e[3], false) + e[5];
+   int64_t s5 = (int64_t)e[6] * e[6] + 1 + 0x7fffff00;
+   igual("o[0] (4×8 sin signo)", o[0], (uint32_t)punto8(e[0], e[1], false));
+   igual("o[1] (4×8 con signo)", o[1], (uint32_t)punto8(e[0], e[1], true));
+   igual("o[2] (con signo, saturado)", o[2], (uint32_t)(s2 > INT32_MAX ? INT32_MAX : s2));
+   igual("o[3] (sin signo, saturado)", o[3], (uint32_t)(u3 > UINT32_MAX ? UINT32_MAX : u3));
+   igual("o[4] (ivec3)", o[4], (uint32_t)(-(int32_t)e[0] + 2 * (int32_t)e[1] - 3 * (int32_t)e[2]));
+   igual("o[5] (ivec2 saturado)", o[5], (uint32_t)(s5 > INT32_MAX ? INT32_MAX : s5));
+   buffer_fin(&b);
+   calc_fin(&c);
+   return resultado("punto");
+}
+
+/* EXT_pipeline_creation_cache_control y creation_feedback: con una caché vacía y FAIL_ON_PIPELINE_COMPILE_REQUIRED
+ * no se crea; compilado una vez en ella, la segunda vez sale de la caché */
+static VkResult
+crear_con(VkPipelineCache pc, VkPipelineLayout pl, VkShaderModule m, VkPipelineCreateFlags f,
+          VkPipelineCreationFeedback *fb, VkPipeline *p)
+{
+   VkPipelineCreationFeedback etapa;
+   *p = VK_NULL_HANDLE;
+   return vkCreateComputePipelines(dev, pc, 1, &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .flags = f,
+      .pNext = &(VkPipelineCreationFeedbackCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, .pPipelineCreationFeedback = fb,
+         .pipelineStageCreationFeedbackCount = 1, .pPipelineStageCreationFeedbacks = &etapa },
+      .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main" },
+      .layout = pl }, NULL, p);
+}
+
+static int
+p_retro(void)
+{
+   struct calc c = calc(v12_punto, sizeof(v12_punto), 1, &un_ssbo);
+   /* la constante 0xdeadbeef cambiada por una al azar: un shader que no está en la caché de disco */
+   uint32_t spv[sizeof(v11_sucio) / 4];
+   memcpy(spv, v11_sucio, sizeof(spv));
+   int cambiadas = 0;
+   srand(time(NULL) ^ getpid());
+   for (size_t i = 5; i < sizeof(spv) / 4; i++)
+      if (spv[i] == 0xdeadbeefu) {
+         spv[i] = 0x10000000u | ((uint32_t)rand() & 0x0fffffffu);
+         cambiadas++;
+      }
+   if (cambiadas != 1)
+      FALLO("%d constantes 0xdeadbeef en el SPIR-V (quería 1)", cambiadas);
+   VkShaderModule m = modulo(spv, sizeof(spv));
+   VkPipelineCache pc;
+   MIRA(vkCreatePipelineCache(dev, &(VkPipelineCacheCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO }, NULL, &pc));
+   const VkPipelineCreateFlags fallar = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+   VkPipelineCreationFeedback fb = { 0 };
+   VkPipeline p;
+   VkResult r = crear_con(pc, c.pl, m, fallar, &fb, &p);
+   if (r != VK_PIPELINE_COMPILE_REQUIRED || p)
+      FALLO("caché vacía: %d (quería VK_PIPELINE_COMPILE_REQUIRED y sin pipeline)", r);
+   vkDestroyPipeline(dev, p, NULL);
+   fb = (VkPipelineCreationFeedback){ 0 };
+   MIRA(crear_con(pc, c.pl, m, 0, &fb, &p));
+   if (!(fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT))
+      FALLO("primera creación: feedback %x sin VALID", fb.flags);
+   vkDestroyPipeline(dev, p, NULL);
+   fb = (VkPipelineCreationFeedback){ 0 };
+   r = crear_con(pc, c.pl, m, fallar, &fb, &p);
+   if (r != VK_SUCCESS || !p)
+      FALLO("segunda creación: %d", r);
+   if (!(fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT))
+      FALLO("segunda creación: feedback %x sin CACHE_HIT", fb.flags);
+   vkDestroyPipeline(dev, p, NULL);
+   vkDestroyPipelineCache(dev, pc, NULL);
+   vkDestroyShaderModule(dev, m, NULL);
+   calc_fin(&c);
+   return resultado("retro");
+}
+
 static int
 p_int64(void)
 {
@@ -774,11 +891,18 @@ main(int argc, char **argv)
 {
    api_version = VK_API_VERSION_1_2;
    static const char *const ext[] = { "VK_KHR_push_descriptor", "VK_EXT_conditional_rendering",
-                                      "VK_KHR_maintenance4", "VK_KHR_zero_initialize_workgroup_memory" };
+                                      "VK_KHR_maintenance4", "VK_KHR_zero_initialize_workgroup_memory", "VK_KHR_shader_integer_dot_product",
+                                      "VK_EXT_pipeline_creation_feedback", "VK_EXT_pipeline_creation_cache_control" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 4;
+   n_ext_dispositivo = 7;
+   static const VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT f_cc = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT,
+      .pipelineCreationCacheControl = VK_TRUE };
+   static const VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR f_dp = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR, .pNext = (void *)&f_cc,
+      .shaderIntegerDotProduct = VK_TRUE };
    static const VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeaturesKHR f_zi = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES_KHR,
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES_KHR, .pNext = (void *)&f_dp,
       .shaderZeroInitializeWorkgroupMemory = VK_TRUE };
    static const VkPhysicalDeviceMaintenance4Features f_m4 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES, .pNext = (void *)&f_zi,
@@ -800,6 +924,8 @@ main(int argc, char **argv)
    if (SI("m4")) fallos += p_m4();
    if (SI("local")) fallos += p_local();
    if (SI("cero")) fallos += p_cero();
+   if (SI("punto")) fallos += p_punto();
+   if (SI("retro")) fallos += p_retro();
    if (SI("base")) fallos += p_base();
    if (SI("subgrupo")) fallos += p_subgrupo();
    if (SI("plantilla")) fallos += p_plantilla();
