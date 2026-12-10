@@ -389,3 +389,5 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - Variables globales del shader (shader_temp) → locales con nir_lower_global_vars_to_local en todas las etapas (antes
   solo VS/GS/FS): el codegen solo baja function_temp y en cálculo abortaba con «couldn't get DataFile for op
   store_deref» (27 caídas de robustness).
+- Números de enlace dispersos (el CTS usa 0x7ffe y 0xfffe): el mapa de ranuras del shader usa índices compactos por
+  conjunto (`map->bnum`, `tvk_map_idx`); antes solo veía los enlaces < 64. binding_model.shader_access: 27 arreglados.

@@ -241,20 +241,42 @@ struct tvk_slot_map {
    int32_t off[TVK_MAX_SETS][64];   /* bloques inline: desplazamiento en el UBO del conjunto (-1 si no) */
    int16_t global;                  /* memoria global: ranura g[] (cálculo) o unidad de textura (gráficos); -1 */
    struct tvk_shader *sh;   /* para añadir unidades de textureGather de otro componente */
+   /* los índices [64] son compactos: el k-ésimo enlace que existe en el conjunto (los números de enlace pueden ser
+    * cualquiera, el CTS usa 0x7ffe y 0xfffe); bnum da su número */
+   uint32_t bnum[TVK_MAX_SETS][64];
+   uint8_t nb[TVK_MAX_SETS];
 };
+
+/* Índice compacto del enlace (set, binding) en el mapa, o -1 */
+static int
+tvk_map_idx(const struct tvk_slot_map *map, uint32_t set, uint32_t binding)
+{
+   if (set >= TVK_MAX_SETS)
+      return -1;
+   for (unsigned k = 0; k < map->nb[set]; k++)
+      if (map->bnum[set][k] == binding)
+         return k;
+   return -1;
+}
 
 static void
 tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
                 uint32_t set_count, struct vk_descriptor_set_layout * const *set_layouts, bool global)
 {
    memset(map, 0xff, sizeof(*map));
+   memset(map->nb, 0, sizeof(map->nb));
    memset(sh->ssbo_unit, 0xff, sizeof(sh->ssbo_unit));
    for (uint32_t s = 0; s < MIN2(set_count, TVK_MAX_SETS); s++) {
       if (!set_layouts[s])
          continue;
       struct tvk_descriptor_set_layout *l = tvk_set_layout(set_layouts[s]);
-      for (uint32_t b = 0; b < MIN2(l->binding_count, 64); b++) {
-         const struct tvk_descriptor_set_binding *bd = &l->binding[b];
+      for (uint32_t bn = 0; bn < l->binding_count && map->nb[s] < 64; bn++) {
+         const struct tvk_descriptor_set_binding *bd = &l->binding[bn];
+         /* los huecos entre números de enlace no existen (count 0; los bloques inline también tienen 0) */
+         if (!bd->count && bd->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            continue;
+         const uint32_t b = map->nb[s]++;
+         map->bnum[s][b] = bn;
          bool dyn = bd->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
                     bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
          bool ssbo = bd->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
@@ -294,7 +316,8 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
             /* todos los bloques del conjunto comparten un UBO: la ranura se crea con el primero */
             int slot = -1;
             for (uint32_t b2 = 0; b2 < b; b2++)
-               if (l->binding[b2].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK && map->base[s][b2] >= 0)
+               if (l->binding[map->bnum[s][b2]].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK &&
+                   map->base[s][b2] >= 0)
                   slot = map->base[s][b2];
             if (slot < 0 && sh->ubo_count < TVK_MAX_UBOS) {
                slot = sh->ubo_count + 1;
@@ -470,8 +493,9 @@ tvk_lower_descriptors_instr(nir_builder *b, nir_intrinsic_instr *intr, void *dat
    case nir_intrinsic_vulkan_resource_index: {
       uint32_t set = nir_intrinsic_desc_set(intr);
       uint32_t binding = nir_intrinsic_binding(intr);
-      int base = (set < TVK_MAX_SETS && binding < 64) ? map->base[set][binding] : -1;
-      int off = (set < TVK_MAX_SETS && binding < 64) ? map->off[set][binding] : -1;
+      const int k = tvk_map_idx(map, set, binding);
+      int base = k >= 0 ? map->base[set][k] : -1;
+      int off = k >= 0 ? map->off[set][k] : -1;
       b->cursor = nir_before_instr(&intr->instr);
       nir_def *idx = nir_iadd_imm(b, intr->src[0].ssa, base < 0 ? 0 : base);
       nir_def *res = nir_vec2(b, idx, nir_imm_int(b, off < 0 ? 0 : off));
@@ -523,7 +547,7 @@ struct tvk_deref_unit {
 };
 
 static struct tvk_deref_unit
-tvk_deref_unit(nir_src src, const int16_t units[TVK_MAX_SETS][64], unsigned max)
+tvk_deref_unit(const struct tvk_slot_map *map, nir_src src, const int16_t units[TVK_MAX_SETS][64], unsigned max)
 {
    nir_deref_instr *deref = nir_src_as_deref(src);
    struct tvk_deref_unit r = { 0, NULL, 1 };
@@ -537,7 +561,8 @@ tvk_deref_unit(nir_src src, const int16_t units[TVK_MAX_SETS][64], unsigned max)
    }
    nir_variable *var = nir_deref_instr_get_variable(deref);
    uint32_t set = var->data.descriptor_set, binding = var->data.binding;
-   int unit = (set < TVK_MAX_SETS && binding < 64) ? units[set][binding] : -1;
+   const int k = tvk_map_idx(map, set, binding);
+   int unit = k >= 0 ? units[set][k] : -1;
    r.unit = unit < 0 ? 0 : unit + elem;
    if (r.dyn) {
       unsigned len = glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 0;
@@ -682,12 +707,12 @@ tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
    if (idx < 0)
       return false;
    struct tvk_tex_dyn d = { .tex = tex, .sh = map->sh };
-   d.t = tvk_deref_unit(tex->src[idx].src, map->tex, map->sh->tex_count);
+   d.t = tvk_deref_unit(map, tex->src[idx].src, map->tex, map->sh->tex_count);
    nir_tex_instr_remove_src(tex, idx);
    d.s = (struct tvk_deref_unit) { 0, NULL, 1 };
    idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
    if (idx >= 0) {
-      d.s = tvk_deref_unit(tex->src[idx].src, map->smp, map->sh->smp_count);
+      d.s = tvk_deref_unit(map, tex->src[idx].src, map->smp, map->sh->smp_count);
       nir_tex_instr_remove_src(tex, idx);
    }
    tex->texture_index = d.t.unit;
@@ -858,7 +883,7 @@ tvk_lower_image_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
    const bool cs = b->shader->info.stage == MESA_SHADER_COMPUTE;
    struct tvk_img_dyn d = { intr, map->sh };
-   d.u = tvk_deref_unit(intr->src[0], map->img, cs ? map->sh->img_count : map->sh->tex_count);
+   d.u = tvk_deref_unit(map, intr->src[0], map->img, cs ? map->sh->img_count : map->sh->tex_count);
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *r = d.u.dyn ? tvk_cadena(b, d.u.dyn, 0, d.u.len, tvk_image_emite, &d) : tvk_image_emite(b, 0, &d);
    if (r)
