@@ -210,6 +210,27 @@ tvk_copia_zs_partido(struct tvk_cmd_buffer *cmd, struct tvk_image *img, const st
       tvk_m2mf_rect(cmd, &ir, &tr, 4, w, h);
 }
 
+/* una capa: imagen → imagen de un solo aspecto entre D24S8 (o X8_D24): las dos a temporales, los bytes del aspecto
+ * de uno a otro y el segundo a la imagen de destino (el otro aspecto del destino se conserva). w y h en muestras. */
+static void
+tvk_copia_imagen_zs_partido(struct tvk_cmd_buffer *cmd, const struct tvk_rect *sr, const struct tvk_rect *dr,
+                            VkImageAspectFlags aspect, uint32_t w, uint32_t h)
+{
+   const bool z = aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
+   struct tvk_bo *bo;
+   uint32_t off;
+   void *map;
+   if (!w || !h || tvk_cmd_upload(cmd, 2 * w * h * 4, 256, &bo, &off, &map) != VK_SUCCESS)
+      return;
+   tvk_cmd_ref_bo(cmd, bo, true);
+   struct tvk_rect a = { .base = bo->offset + off, .pitch = w * 4 };
+   struct tvk_rect b = { .base = a.base + (uint64_t)w * h * 4, .pitch = w * 4 };
+   tvk_m2mf_rect(cmd, &a, sr, 4, w, h);
+   tvk_m2mf_rect(cmd, &b, dr, 4, w, h);
+   tvk_m2mf_trozos(cmd, b.base + (z ? 1 : 0), 4, a.base + (z ? 1 : 0), 4, z ? 3 : 1, w * h);
+   tvk_m2mf_rect(cmd, dr, &b, 4, w, h);
+}
+
 /* BC6H/BC7 emulados: los bloques del buffer se descomprimen con la CPU al enviar (TVK_IND_DECODE, cuando la
  * gráfica ya acabó lo anterior) en la memoria de subida, y de ahí van a la imagen como un formato sin comprimir */
 static void
@@ -347,6 +368,12 @@ tvk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
                         region->srcOffset.x, region->srcOffset.y, &s);
          tvk_image_rect(dst, region->dstSubresource.mipLevel, dfirst + l,
                         region->dstOffset.x, region->dstOffset.y, &d);
+         if (tvk_zs_partido(src, region->srcSubresource.aspectMask) &&
+             tvk_zs_partido(dst, region->dstSubresource.aspectMask)) {
+            tvk_copia_imagen_zs_partido(cmd, &s, &d, region->srcSubresource.aspectMask,
+                                        region->extent.width << src->ms_x, region->extent.height << src->ms_y);
+            continue;
+         }
          /* la extensión va en píxeles del origen (un bloque comprimido = un píxel del otro formato) */
          tvk_m2mf_rect(cmd, &d, &s, src->fmt->bpp,
                        tvk_fmt_blocks(src->fmt, region->extent.width) << src->ms_x,

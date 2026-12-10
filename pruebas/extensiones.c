@@ -11,7 +11,8 @@
  *   resolver_z    VK_KHR_depth_stencil_resolve: profundidad 4x (borrado + ClearAttachments) → 1x con SAMPLE_ZERO,
  *                 D32 y D24S8 (también el estarcido)
  *   divisor       VK_EXT_vertex_attribute_divisor: color por instancia con divisor 2 y con divisor 0
- *   aspectos      D24S8: subir y leer la profundidad y el estarcido por separado (cada uno conserva el otro)
+ *   aspectos      D24S8: subir y leer la profundidad y el estarcido por separado (cada uno conserva el otro), y
+ *                 CopyImage de un solo aspecto entre dos D24S8
  *   condicional   VK_EXT_conditional_rendering: draws y ClearAttachments con valores 7, 0, 0 invertido y
  *                 0x80000000; consulta de oclusión dentro de una condición falsa; el borrado del loadOp y
  *                 ClearColorImage no se condicionan
@@ -705,6 +706,57 @@ p_aspectos(void)
             FALLO("s(%d,%d) = %02x, quería %02x", x, y, sl[y * 16 + x], sv[(y + 2) * L + x + 4]);
    if (sl[8] != 0xcd)
       FALLO("s fuera de la fila = %02x", sl[8]);
+
+   /* CopyImage de un solo aspecto a otra D24S8 con otros valores: la profundidad de (2,1) 10x6 a (5,3) y el
+    * estarcido de (0,0) 8x4 a (20,20); el otro aspecto del destino se conserva */
+   struct img im2 = imagen_z(VK_FORMAT_D24_UNORM_S8_UINT, VK_SAMPLE_COUNT_1_BIT,
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, zs);
+   uint32_t zv2[L * L];
+   uint8_t sv2[L * L];
+   for (int i = 0; i < L * L; i++) {
+      zv2[i] = (i * 13u + 5) & 0xffffff;
+      sv2[i] = (uint8_t)(i * 3 + 2);
+   }
+   uint32_t zv0[L * L];   /* lo subido a la primera, antes de reutilizar los buffers */
+   uint8_t sv0[L * L];
+   memcpy(zv0, zv, sizeof(zv0));
+   memcpy(sv0, sv, sizeof(sv0));
+   memcpy(z.p, zv2, sizeof(zv2));
+   memcpy(st.p, sv2, sizeof(sv2));
+   cb = empezar();
+   barrera_z(cb, im2.i, zs, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   vkCmdCopyBufferToImage(cb, st.b, im2.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 }, .imageExtent = { L, L, 1 } });
+   vkCmdCopyBufferToImage(cb, z.b, im2.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .imageExtent = { L, L, 1 } });
+   vkCmdCopyImage(cb, im.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, im2.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2,
+                  (VkImageCopy[]){
+                     { .srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .srcOffset = { 2, 1, 0 },
+                       .dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .dstOffset = { 5, 3, 0 },
+                       .extent = { 10, 6, 1 } },
+                     { .srcSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 }, .srcOffset = { 0, 0, 0 },
+                       .dstSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 }, .dstOffset = { 20, 20, 0 },
+                       .extent = { 8, 4, 1 } } });
+   barrera_z(cb, im2.i, zs, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   memset(zl, 0xcd, L * L * 4);
+   memset(sl, 0xcd, L * L);
+   vkCmdCopyImageToBuffer(cb, im2.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, z2.b, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .imageExtent = { L, L, 1 } });
+   vkCmdCopyImageToBuffer(cb, im2.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, st2.b, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 }, .imageExtent = { L, L, 1 } });
+   terminar(cb);
+   for (int y = 0; y < L; y++)
+      for (int x = 0; x < L; x++) {
+         const int i = y * L + x;
+         const bool en_z = x >= 5 && x < 15 && y >= 3 && y < 9, en_s = x >= 20 && x < 28 && y >= 20 && y < 24;
+         const uint32_t qz = en_z ? zv0[(y - 2) * L + x - 3] & 0xffffff : zv2[i];
+         const uint8_t qs = en_s ? sv0[(y - 20) * L + x - 20] : sv2[i];
+         if ((zl[i] & 0xffffff) != qz)
+            FALLO("copia z(%d,%d) = %06x, quería %06x", x, y, zl[i] & 0xffffff, qz);
+         if (sl[i] != qs)
+            FALLO("copia s(%d,%d) = %02x, quería %02x", x, y, sl[i], qs);
+      }
+   imagen_fin(&im2);
    buffer_fin(&st2);
    buffer_fin(&z2);
    buffer_fin(&st);
