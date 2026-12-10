@@ -271,3 +271,10 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   (LAYER/SAMPLE_INDEX, abortaba). Prueba estado `demote` (dFdx de helperInvocationEXT en los píxeles vecinos).
 - vertex_input_dynamic_state: gratis, los atributos ya se emiten de `dyn->vi` en cada draw y el shader no depende
   del formato. Prueba extensiones `vi` (dos SetVertexInputEXT con pasos/desplazamientos/formatos distintos).
+- Lote de extensiones casi gratis: copy_commands2 y synchronization2 (el driver ya implementaba las variantes 2; el
+  runtime da las 1), load_store_op_none (NONE no borra y el store se ignora), primitive_topology_list_restart (el
+  reinicio de nv50 vale para listas), shader_expect_assume (spirv_to_nir los ignora).
+- terminate_invocation: `nir_lower_terminate_to_demote` + `nir_lower_halt_to_return` + `nir_lower_returns` (el codegen
+  no sabe de halt). Prueba estado `terminar`: bucle del que solo se sale terminando.
+- zero_initialize_workgroup_memory: `nir_zero_initialize_shared_memory` tras bajar shared, y otra vez
+  tvk_lower_subgroup_instr por el load_local_invocation_index que mete. Prueba v11 `cero` (sin la bajada leía basura).

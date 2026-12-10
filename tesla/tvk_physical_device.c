@@ -104,6 +104,14 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_memory_budget = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_vertex_input_dynamic_state = true,
+      .KHR_copy_commands2 = true,
+      .KHR_synchronization2 = true,
+      .KHR_load_store_op_none = true,
+      .EXT_load_store_op_none = true,
+      .KHR_shader_terminate_invocation = true,
+      .EXT_primitive_topology_list_restart = true,
+      .KHR_zero_initialize_workgroup_memory = true,
+      .KHR_shader_expect_assume = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -197,6 +205,11 @@ tvk_get_device_features(struct vk_features *f)
       .stippledSmoothLines = true,
       .shaderDemoteToHelperInvocation = true,   /* DISCARD de nv50 ya es demote */
       .vertexInputDynamicState = true,    /* los atributos se emiten de dyn->vi en cada draw */
+      .synchronization2 = true,
+      .shaderTerminateInvocation = true,  /* demote + salir */
+      .primitiveTopologyListRestart = true,
+      .shaderZeroInitializeWorkgroupMemory = true,
+      .shaderExpectAssume = true,
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */

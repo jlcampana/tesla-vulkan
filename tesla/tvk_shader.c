@@ -952,6 +952,13 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       /* leer una salida (o1 = o0) es válido, pero el codegen toma load_output en el FS por leer el framebuffer (pide
        * LAYER y SAMPLE_INDEX, que nv50 no tiene): las salidas a temporales que se copian al final */
+      /* terminateInvocation: demote y salir (el codegen no entiende halt: pasa a return, y los return a flujo) */
+      bool term = false;
+      NIR_PASS(term, nir, nir_lower_terminate_to_demote);
+      if (term) {
+         NIR_PASS(_, nir, nir_lower_halt_to_return);
+         NIR_PASS(_, nir, nir_lower_returns);
+      }
       NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir), nir_var_shader_out);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_lower_var_copies);
@@ -986,6 +993,13 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
                   tvk_shared_type_info);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
+      /* zero_initialize_workgroup_memory: cada hilo pone a cero su parte y barrera; el paso usa
+       * load_local_invocation_index, que hay que volver a bajar */
+      if (nir->info.zero_initialize_shared_memory && nir->info.shared_size > 0) {
+         nir->info.shared_size = align(nir->info.shared_size, 4);
+         NIR_PASS(_, nir, nir_zero_initialize_shared_memory, nir->info.shared_size, 4);
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_subgroup_instr, nir_metadata_control_flow, NULL);
+      }
    }
 
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_push_shared_instr,

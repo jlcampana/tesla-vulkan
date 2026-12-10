@@ -32,6 +32,8 @@
 #include "v12_int64.spv.h"
 #include "v13_tam.spv.h"
 #include "v11_local.spv.h"
+#include "v11_sucio.spv.h"
+#include "v12_cero.spv.h"
 
 static bool
 pedida(int argc, char **argv, const char *n)
@@ -679,6 +681,40 @@ p_local(void)
    return resultado("local");
 }
 
+/* VK_KHR_zero_initialize_workgroup_memory: un shader deja basura en la memoria compartida y otro, que la declara
+ * con inicializador nulo, la tiene que leer a cero */
+static int
+p_cero(void)
+{
+   struct calc su = calc(v11_sucio, sizeof(v11_sucio), 1, &un_ssbo), ce = calc(v12_cero, sizeof(v12_cero), 1, &un_ssbo);
+   struct buf b = buffer(2 * 64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), o = buffer(2 * 256 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   memset(o.p, 0xee, 2 * 256 * 4);
+   VkDescriptorSet d1 = juego(&su), d2 = juego(&ce);
+   escribir_ssbo(d1, 0, b.b);
+   escribir_ssbo(d2, 0, o.b);
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, su.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, su.pl, 0, 1, &d1, 0, NULL);
+   vkCmdDispatch(cb, 2, 1, 1);
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL,
+                        0, NULL, 0, NULL);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ce.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ce.pl, 0, 1, &d2, 0, NULL);
+   vkCmdDispatch(cb, 2, 1, 1);
+   terminar(cb);
+   igual("basura[0]", ((uint32_t *)b.p)[0], 0xdeadbeefu + 1);
+   const uint32_t *v = o.p;
+   int malos = 0;
+   for (int i = 0; i < 512; i++)
+      if (v[i] && !malos++)
+         igual("o[primero distinto de 0]", v[i], 0);
+   buffer_fin(&b);
+   buffer_fin(&o);
+   calc_fin(&su);
+   calc_fin(&ce);
+   return resultado("cero");
+}
+
 static int
 p_int64(void)
 {
@@ -738,11 +774,15 @@ main(int argc, char **argv)
 {
    api_version = VK_API_VERSION_1_2;
    static const char *const ext[] = { "VK_KHR_push_descriptor", "VK_EXT_conditional_rendering",
-                                      "VK_KHR_maintenance4" };
+                                      "VK_KHR_maintenance4", "VK_KHR_zero_initialize_workgroup_memory" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 3;
+   n_ext_dispositivo = 4;
+   static const VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeaturesKHR f_zi = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES_KHR,
+      .shaderZeroInitializeWorkgroupMemory = VK_TRUE };
    static const VkPhysicalDeviceMaintenance4Features f_m4 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES, .maintenance4 = VK_TRUE };
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES, .pNext = (void *)&f_zi,
+      .maintenance4 = VK_TRUE };
    static const VkPhysicalDeviceConditionalRenderingFeaturesEXT f_cr = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT, .pNext = (void *)&f_m4,
       .conditionalRendering = VK_TRUE };
@@ -759,6 +799,7 @@ main(int argc, char **argv)
    if (SI("int64")) fallos += p_int64();
    if (SI("m4")) fallos += p_m4();
    if (SI("local")) fallos += p_local();
+   if (SI("cero")) fallos += p_cero();
    if (SI("base")) fallos += p_base();
    if (SI("subgrupo")) fallos += p_subgrupo();
    if (SI("plantilla")) fallos += p_plantilla();
