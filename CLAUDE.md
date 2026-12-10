@@ -444,3 +444,6 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   acabar. dynamic_rendering basic: 15/15; random + basic de primario y secundarios: 415/415.
 - `RELEASE=1 ./compilar.sh`: buildtype release, NDEBUG, CFLAGS -march=core2 -msse4.1 (P8600; gcc 14 no tiene
   -march=penryn y -Dc_args con coma no se separa) → fuentes/salida/release/. Suite propia entera con ella.
+- gl_ClipDistance[i] con i dinámico en GS (entrada compacta): el codegen cuenta el índice en vec4 y no en
+  componentes. Opciones NIR de tesla con support_indirect_inputs/outputs = 0 → nir_lower_indirect_derefs_to_if_else_trees
+  también baja los arrays compactos. clipping.user_defined *dynamic_index*: 64/64; clipping entero sin fallos.

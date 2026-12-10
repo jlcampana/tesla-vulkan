@@ -46,6 +46,10 @@ tvk_init_nir_options(void)
       /* el MUL alto que expande el codegen de nv50 (con multiplicaciones de 16 bits) pierde acarreos: umul_high e
        * imul_high los baja nir_lower_alu (los usan la multiplicación de 64 bits y umulExtended/imulExtended) */
       tvk_nir_opts[st].lower_mul_high = true;
+      /* las E/S indirectas de arrays compactos (gl_ClipDistance[i] en un bucle) el codegen las cuenta en ranuras vec4
+       * y no en componentes: sin esto nir_lower_indirect_derefs_to_if_else_trees se las salta */
+      tvk_nir_opts[st].support_indirect_inputs = 0;
+      tvk_nir_opts[st].support_indirect_outputs = 0;
       /* (la negación entera suelta de nv50 es un CVT que satura: −INT_MIN da INT_MAX. No tiene arreglo aquí:
        * el codegen no conoce isub y su nir_opt_algebraic vuelve a crear ineg, p. ej. de x · −1) */
    }
