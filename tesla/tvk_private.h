@@ -253,6 +253,7 @@ struct tvk_descriptor {
    uint32_t range;
    struct tvk_bo *bo;
    uint16_t tic, tsc;   /* imágenes con sampler: entradas de las tablas (0 = ninguna) */
+   struct tvk_image_view *view;   /* imágenes: para las TIC de textureGather de otro componente */
 };
 
 struct tvk_descriptor_set_binding {
@@ -306,6 +307,7 @@ struct tvk_slot {
    uint8_t dynamic;        /* 1 si lleva desplazamiento dinámico */
    uint16_t dynamic_index; /* dentro del conjunto */
    uint32_t desc_index;
+   uint8_t comp;           /* texturas: textureGather de este componente (0 = rojo / uso normal) */
 };
 
 /* Entrada o salida de un shader gráfico (como nv50_varying) */
@@ -389,6 +391,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE
 struct tvk_image_view {
    struct vk_image_view vk;
    uint16_t tic;   /* entrada de la tabla de texturas (0 si no se muestrea) */
+   uint16_t tic_comp[3];   /* textureGather de verde, azul, alfa: se crean al usarlas (0 = todavía no) */
 };
 
 struct tvk_sampler {
@@ -411,6 +414,7 @@ uint16_t tvk_txc_alloc(struct tvk_device *dev, bool tsc, const uint32_t words[8]
 void tvk_txc_free(struct tvk_device *dev, bool tsc, uint16_t id);
 bool tvk_format_eng2d(const struct tvk_format *f);
 uint16_t tvk_default_tsc(struct tvk_device *dev);
+uint16_t tvk_view_gather_tic(struct tvk_device *dev, struct tvk_image_view *view, unsigned comp);
 
 struct tvk_buffer_view {
    struct vk_buffer_view vk;

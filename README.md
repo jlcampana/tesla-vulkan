@@ -24,8 +24,8 @@ Vulkan 1.0 parcial. Funciona `vkcube` (Wayland), unos 90 fotogramas por segundo 
   1:5:5:5 y 4:4:4:4, y vértices también SCALED y de 3 componentes (`pruebas/formatos.c` los comprueba uno a uno).
   Estado: blend independiente, polígonos en líneas o puntos, depth clamp, depth bias (con límite), líneas anchas,
   logic op, depth bounds, anisotropía, puntos con `gl_PointSize` y `gl_PointCoord`, `gl_ClipDistance` y
-  `gl_CullDistance` (`pruebas/estado.c`), arrays de cubos y `textureGather` con desplazamientos (solo el componente
-  rojo: el emisor nv50 no sabe elegir otro).
+  `gl_CullDistance` (`pruebas/estado.c`), arrays de cubos y `textureGather` (cualquier componente, desplazamientos
+  calculados).
 - **Escrito pero sin probar**: presentación en X11, importar memoria dma-buf, `ClearDepthStencilImage`.
 - **Falta**: imágenes de almacenamiento, multimuestreo, shaders de geometría, caché de shaders, `robustBufferAccess`.
   El envío a la gráfica es síncrono (se espera a que termine cada envío).

@@ -770,7 +770,11 @@ tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsi
       }
       if (d->bo)
          tvk_cmd_ref_bo(cmd, d->bo, false);
-      tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TIC(tstage), (d->tic << 9) | (u << 1) | 1);
+      uint32_t tic = d->tic;
+      if (sh->tex[u].comp && d->view)
+         tic = tvk_view_gather_tic(container_of(cmd->vk.base.device, struct tvk_device, vk), d->view,
+                                   sh->tex[u].comp);
+      tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TIC(tstage), (tic << 9) | (u << 1) | 1);
    }
    /* las unidades sin sampler (texel buffers) llevan el de por defecto: sin TSC válido no leen nada */
    for (uint32_t u = 0; u < MAX2(sh->smp_count, sh->tex_count); u++) {

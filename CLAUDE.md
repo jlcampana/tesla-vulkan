@@ -85,9 +85,10 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   está en `pruebas/comun.h`.
   Distancias de recorte/eliminación (el runtime ya las junta; mapa tras la posición, CLIP_DISTANCE_ENABLE/MODE).
   imageCubeArray (prueba cubo_array) y shaderImageGatherExtended: los desplazamientos de textura no inmediatos y
-  textureGatherOffsets se bajan con nir_lower_tex (el hardware solo tiene inmediatos). **textureGather con componente
-  ≠ 0 no funciona**: el emisor nv50 ignora `gatherComp` (el hardware devuelve la fuente X de la TIC); haría falta una
-  TIC por componente en cada vista. Visto una vez (no reproducido en 23 pasadas): `consultas` sin dibujar nada,
+  textureGatherOffsets se bajan con nir_lower_tex (el hardware solo tiene inmediatos). textureGather con componente
+  ≠ 0: el emisor nv50 ignora `gatherComp` (el hardware devuelve la fuente X de la TIC), así que el shader usa otra
+  unidad (`tvk_slot.comp`) y al enlazar va la TIC de la vista con ese componente en X (`tvk_view_gather_tic`, creada
+  la primera vez; el descriptor guarda la vista). Visto una vez (no reproducido en 23 pasadas): `consultas` sin dibujar nada,
   oclusión 0, justo después de desplegar.
   Falta: DrawIndirectCount, storage images,
   multimuestreo, distancias de recorte, caché de shaders.

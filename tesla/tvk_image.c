@@ -8,6 +8,8 @@
  */
 #include "tvk_private.h"
 
+#include "util/u_atomic.h"
+
 #include "util/format_srgb.h"
 #include "util/u_math.h"
 #include "vk_format.h"
@@ -386,7 +388,38 @@ tvk_DestroyImageView(VkDevice device, VkImageView _view, const VkAllocationCallb
    if (!view)
       return;
    tvk_txc_free(dev, false, view->tic);
+   for (unsigned c = 0; c < 3; c++)
+      tvk_txc_free(dev, false, view->tic_comp[c]);
    vk_image_view_destroy(&dev->vk, pAllocator, &view->vk);
+}
+
+/* textureGather devuelve la fuente X de la TIC (el emisor nv50 no codifica el componente): para el verde,
+ * azul o alfa se usa otra TIC de la vista con esa fuente en X. Se crea la primera vez que hace falta. */
+uint16_t
+tvk_view_gather_tic(struct tvk_device *dev, struct tvk_image_view *view, unsigned comp)
+{
+   if (comp == 0 || comp > 3)
+      return view->tic;
+   uint16_t id = p_atomic_read(&view->tic_comp[comp - 1]);
+   if (id)
+      return id;
+   static const unsigned shift[4] = {
+      G80_TIC_0_X_SOURCE__SHIFT, G80_TIC_0_Y_SOURCE__SHIFT,
+      G80_TIC_0_Z_SOURCE__SHIFT, G80_TIC_0_W_SOURCE__SHIFT,
+   };
+   uint32_t tic[8];
+   tvk_view_tic(view, tic);
+   const uint32_t src = (tic[0] >> shift[comp]) & 7;
+   tic[0] = (tic[0] & ~(7u << shift[0])) | (src << shift[0]);
+   id = tvk_txc_alloc(dev, false, tic);
+   if (!id)
+      return view->tic;
+   uint16_t prev = p_atomic_cmpxchg(&view->tic_comp[comp - 1], 0, id);
+   if (prev) {   /* otro hilo llegó antes */
+      tvk_txc_free(dev, false, id);
+      return prev;
+   }
+   return id;
 }
 
 /* ---- Samplers (nv50_sampler_state_create) ---- */

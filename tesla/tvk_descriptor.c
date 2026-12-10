@@ -269,10 +269,12 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
                VK_FROM_HANDLE(tvk_image_view, view, ii->imageView);
                d->bo = NULL;
                d->tic = 0;
+               d->view = NULL;
                if (view && view->tic) {
                   struct tvk_image *img = tvk_view_image(view);
                   d->bo = img->mem ? &img->mem->bo : NULL;
                   d->tic = view->tic;
+                  d->view = view;
                }
             }
             if (wr->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && bd->imm_index < 0) {

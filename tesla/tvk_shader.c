@@ -98,6 +98,7 @@ struct tvk_slot_map {
    /* unidad de textura (TIC) y de sampler (TSC) por (conjunto, enlace); -1 si no tiene */
    int16_t tex[TVK_MAX_SETS][64];
    int16_t smp[TVK_MAX_SETS][64];
+   struct tvk_shader *sh;   /* para añadir unidades de textureGather de otro componente */
 };
 
 static void
@@ -218,6 +219,24 @@ tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
       return false;
    tex->texture_index = tvk_tex_unit(tex->src[idx].src, map->tex);
    nir_tex_instr_remove_src(tex, idx);
+
+   /* gather de verde, azul o alfa: otra unidad con la misma imagen y una TIC con ese componente en X */
+   if (tex->op == nir_texop_tg4 && tex->component && !tex->is_shadow) {
+      struct tvk_shader *sh = map->sh;
+      struct tvk_slot slot = sh->tex[tex->texture_index];
+      slot.comp = tex->component;
+      unsigned u;
+      for (u = 0; u < sh->tex_count; u++)
+         if (sh->tex[u].set == slot.set && sh->tex[u].desc_index == slot.desc_index &&
+             sh->tex[u].comp == slot.comp)
+            break;
+      if (u == sh->tex_count && sh->tex_count < TVK_MAX_TEXTURES)
+         sh->tex[sh->tex_count++] = slot;
+      if (u < sh->tex_count) {
+         tex->texture_index = u;
+         tex->component = 0;
+      }
+   }
 
    idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
    tex->sampler_index = 0;
@@ -647,6 +666,7 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
 
    struct tvk_slot_map map;
    tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts);
+   map.sh = sh;
    tvk_lower_nir(nir, &map);
 
    if (stage == MESA_SHADER_COMPUTE) {

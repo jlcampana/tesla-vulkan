@@ -867,7 +867,7 @@ p_tipos(const char *nombre, int modo)
       /* en el array de cubos el segundo cubo va con la paleta desplazada una cara */
       uint32_t l = k / 16, v = pal[modo == 3 ? k % 6 : modo == 5 ? (l + l / 6) % 6 : l % 6];
       tp[k] = (v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16);
-      if (modo == 6)   /* rojo = 16 × índice del texel (verde = rojo + 1) */
+      if (modo == 6)   /* rojo = 16 × índice del texel, verde = rojo + 1 */
          tp[k] = 0xff000000 | ((16 * (k % 16) + 1) << 8) | (16 * (k % 16));
    }
    if (modo == 4) {
@@ -973,7 +973,7 @@ p_tipos(const char *nombre, int modo)
    } else if (modo == 6) {   /* (i0,j1), (i1,j1), (i1,j0), (i0,j0) → R, G, B, A, leído como ARGB */
       e[0] = 0x5090a060;
       e[1] = 0x00405010;
-      e[2] = 0x60a0b070;
+      e[2] = 0x61a1b171;   /* verde = rojo + 1 */
       e[3] = 0x40809050;
    }
    const struct pixel ps[] = { { 16, 16, e[0], 0 }, { 48, 16, e[1], 0 }, { 16, 48, e[2], 0 }, { 48, 48, e[3], 0 } };
