@@ -281,7 +281,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .maxTransformFeedbackStreamDataSize = 512,
       .maxTransformFeedbackBufferDataSize = 256,
       .maxTransformFeedbackBufferDataStride = 256,
-      .transformFeedbackQueries = false,
+      .transformFeedbackQueries = true,   /* xfb: consulta */
       .transformFeedbackStreamsLinesTriangles = false,
       .transformFeedbackRasterizationStreamSelect = false,
       .transformFeedbackDraw = true,

@@ -9,6 +9,8 @@
  *   byte_count    DrawIndirectByteCount con las posiciones capturadas
  *   con_raster    captura dibujando a la vez
  *   geometria     captura desde un shader de geometría
+ *   consulta      consultas de XFB (escritas, necesarias): sin límite y con el buffer de limite;
+ *                 con GetQueryPoolResults y con CmdCopyQueryPoolResults
  * SPDX-License-Identifier: MIT
  */
 #define L 64
@@ -449,6 +451,62 @@ p_geometria(void)
    return resultado("geometria");
 }
 
+static int
+p_consulta(void)
+{
+   struct destino d = destino();
+   VkPipeline p = tuberia_x(SPV(xfb_vert), NULL, 0, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, d.rp);
+   struct buf vb = vertices(), x0 = xbuf(256), x1 = xbuf(256);
+   struct buf cop = buffer(2 * 12, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   memset(cop.p, 0xcd, 2 * 12);
+   VkQueryPool qp;
+   MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT, .queryCount = 2 }, NULL, &qp));
+   VkCommandBuffer cb = empezar();
+   vkCmdResetQueryPool(cb, qp, 0, 2);
+   empezar_rp(cb, &d);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
+   /* 0: caben los dos triángulos; 1: solo uno (84 bytes = 3,5 vértices) y la consulta empieza de cero */
+   for (int q = 0; q < 2; q++) {
+      bind_xfb(cb, 0, 1, q ? &x1.b : &x0.b, (VkDeviceSize[]){ 0 }, (VkDeviceSize[]){ q ? 84 : VK_WHOLE_SIZE });
+      vkCmdBeginQuery(cb, qp, q, 0);
+      begin_xfb(cb, 0, 0, NULL, NULL);
+      vkCmdDraw(cb, 6, 1, 0, 0);
+      end_xfb(cb, 0, 0, NULL, NULL);
+      vkCmdEndQuery(cb, qp, q);
+   }
+   vkCmdEndRenderPass(cb);
+   vkCmdCopyQueryPoolResults(cb, qp, 0, 2, cop.b, 0, 12, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   terminar(cb);
+
+   const uint64_t quiero[2][2] = { { 2, 2 }, { 1, 2 } };
+   uint64_t r[2][3];
+   memset(r, 0xcd, sizeof(r));
+   VkResult res = vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(r), r, sizeof(r[0]),
+                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   if (res != VK_SUCCESS)
+      FALLO("vkGetQueryPoolResults = %d", res);
+   const uint32_t *c = cop.p;
+   for (int q = 0; q < 2; q++) {
+      if (r[q][0] != quiero[q][0] || r[q][1] != quiero[q][1] || r[q][2] != 1)
+         FALLO("consulta %d: escritas %llu, necesarias %llu, lista %llu; quería %llu, %llu, 1", q,
+               (unsigned long long)r[q][0], (unsigned long long)r[q][1], (unsigned long long)r[q][2],
+               (unsigned long long)quiero[q][0], (unsigned long long)quiero[q][1]);
+      if (c[3 * q] != quiero[q][0] || c[3 * q + 1] != quiero[q][1] || c[3 * q + 2] != 1)
+         FALLO("copia %d: %u, %u, %u; quería %llu, %llu, 1", q, c[3 * q], c[3 * q + 1], c[3 * q + 2],
+               (unsigned long long)quiero[q][0], (unsigned long long)quiero[q][1]);
+   }
+   vkDestroyQueryPool(dev, qp, NULL);
+   vkDestroyPipeline(dev, p, NULL);
+   buffer_fin(&cop);
+   buffer_fin(&x0);
+   buffer_fin(&x1);
+   buffer_fin(&vb);
+   destino_fin(&d);
+   return resultado("consulta");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -481,6 +539,7 @@ main(int argc, char **argv)
    if (SI("byte_count")) fallos += p_byte_count();
    if (SI("con_raster")) fallos += p_con_raster();
    if (SI("geometria")) fallos += p_geometria();
+   if (SI("consulta")) fallos += p_consulta();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyPipelineLayout(dev, pl, NULL);
    acabar();

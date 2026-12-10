@@ -137,8 +137,11 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   Buffers, desplazamientos (STRMOUT_OFFSET) y LIMIT_MODE_OFFSET al empezar; cada draw solo pone STRMOUT_MAP (en
   el enlace; las salidas que el FP no lee se añaden al mapa). Contadores: al acabar, consulta 0x0d005002|b<<5 a la
   memoria de subida y M2MF de los 4 bytes (+4) al contador; al reanudar y en DrawIndirectByteCount se leen con la
-  CPU al enviar (`tvk_cmd_indirect.kind`), no con el FIFO. Pipelines sin FS → `tvk_fs_vacio`. Sin consultas de XFB
-  (transformFeedbackQueries = false) ni varios flujos; límites por debajo de los mínimos de la especificación
+  CPU al enviar (`tvk_cmd_indirect.kind`), no con el FIFO. Pipelines sin FS → `tvk_fs_vacio`. Consultas de XFB
+  (`tvk_query.c`, 48 bytes): COUNTER_RESET de TRANSFORM_FEEDBACK y GENERATED_PRIMITIVES al empezar, y al acabar
+  QUERY_GET 0x05805002 / 0x06805002 (forma de 64 bits: { valor u64, tiempo }) en +16/+32 y una valla corta
+  0x00005010 en +0; el valor final es el resultado, así que CopyQueryPoolResults es una copia M2MF (prueba xfb
+  `consulta`). Sin varios flujos; límites por debajo de los mínimos de la especificación
   (paso 256: 64 atributos por buffer).
   Varios viewports (multiViewport, 16): VIEWPORT_*/DEPTH_RANGE/SCISSOR por índice; gl_ViewportIndex solo desde el GS
   (el VS no puede en nv50). Prueba geometria `viewports`.
