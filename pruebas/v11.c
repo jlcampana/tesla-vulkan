@@ -20,6 +20,8 @@
  *   punto       VK_KHR_shader_integer_dot_product: empaquetados 4×8 con y sin signo, saturación y vectores de 32 bits
  *   inline      VK_EXT_inline_uniform_block: dos bloques y un UBO normal en el mismo conjunto; escritura directa en
  *               dos trozos, copia desde otro conjunto y plantilla
+ *   bda         bufferDeviceAddress: lista enlazada repartida en dos buffers que el shader no tiene en descriptores,
+ *               escritura y atómico a través de un puntero
  *   retro       EXT_pipeline_creation_cache_control y _feedback: FAIL_ON_PIPELINE_COMPILE_REQUIRED con caché vacía
  *               no crea; tras compilar en ella, sale de la caché (CACHE_HIT)
  *   push        VK_KHR_push_descriptor: escrituras y plantilla; el segundo push solo cambia dos bindings
@@ -45,6 +47,7 @@
 #include "v12_cero.spv.h"
 #include "v12_punto.spv.h"
 #include "v11_inline.spv.h"
+#include "v12_bda.spv.h"
 
 static bool
 pedida(int argc, char **argv, const char *n)
@@ -915,6 +918,102 @@ p_inline(void)
    return resultado("inline");
 }
 
+/* Buffer con dirección (SHADER_DEVICE_ADDRESS y memoria con DEVICE_ADDRESS), mapeado */
+struct buf_dir { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceAddress dir; };
+
+static struct buf_dir
+buffer_dir(VkDeviceSize tam)
+{
+   struct buf_dir r;
+   MIRA(vkCreateBuffer(dev, &(VkBufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = tam,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT }, NULL, &r.b));
+   VkMemoryRequirements req;
+   vkGetBufferMemoryRequirements(dev, r.b, &req);
+   MIRA(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &(VkMemoryAllocateFlagsInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                               .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT },
+        .allocationSize = req.size,
+        .memoryTypeIndex = tipo_memoria(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) }, NULL, &r.m));
+   MIRA(vkBindBufferMemory(dev, r.b, r.m, 0));
+   MIRA(vkMapMemory(dev, r.m, 0, VK_WHOLE_SIZE, 0, &r.p));
+   r.dir = vkGetBufferDeviceAddress(dev, &(VkBufferDeviceAddressInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = r.b });
+   return r;
+}
+
+static void
+buffer_dir_fin(struct buf_dir *b)
+{
+   vkDestroyBuffer(dev, b->b, NULL);
+   vkFreeMemory(dev, b->m, NULL);
+}
+
+/* bufferDeviceAddress: lista enlazada repartida en dos buffers (que el shader no tiene en descriptores), escritura
+ * y atómico por puntero */
+static int
+p_bda(void)
+{
+   const VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
+   VkDescriptorSetLayout dsl;
+   MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b },
+        NULL, &dsl));
+   VkPipelineLayout pl;
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &(VkPushConstantRange){ VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 } }, NULL, &pl));
+   VkShaderModule m = modulo(v12_bda, sizeof(v12_bda));
+   VkPipeline p;
+   MIRA(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main" },
+        .layout = pl }, NULL, &p));
+   vkDestroyShaderModule(dev, m, NULL);
+   struct buf_dir x = buffer_dir(4096), y = buffer_dir(4096), d = buffer_dir(256);
+   /* nodos de 16 bytes: v, relleno, sig. Orden: x[0] → y[2] → x[5] → y[1] */
+   struct nodo { uint32_t v, pad; uint64_t sig; };
+   struct nodo *nx = x.p, *ny = y.p;
+   nx[0] = (struct nodo){ 3, 0, y.dir + 2 * 16 };
+   ny[2] = (struct nodo){ 1, 0, x.dir + 5 * 16 };
+   nx[5] = (struct nodo){ 4, 0, y.dir + 1 * 16 };
+   ny[1] = (struct nodo){ 1, 0, 0 };
+   uint32_t *dd = d.p;
+   memset(dd, 0, 256);
+   dd[4] = 100;
+   dd[5] = 0x5555;
+   struct buf o = buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   memset(o.p, 0xee, 64);
+   VkDescriptorSet ds;
+   MIRA(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp,
+        .descriptorSetCount = 1, .pSetLayouts = &dsl }, &ds));
+   escribir_ssbo(ds, 0, o.b);
+   const uint64_t pc[2] = { x.dir, d.dir };
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+   vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
+   vkCmdDispatch(cb, 1, 1, 1);
+   terminar(cb);
+   const uint32_t *v = o.p;
+   igual("lista", v[0], 3141);
+   igual("dirección alta", v[1], (uint32_t)(x.dir >> 32));
+   igual("atómico (anterior)", v[2], 100);
+   igual("lectura", v[3], 0x5555);
+   igual("escrito por puntero", dd[3], 0x1234);
+   igual("atómico", dd[4], 105);
+   vkDestroyPipeline(dev, p, NULL);
+   vkDestroyPipelineLayout(dev, pl, NULL);
+   vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+   buffer_dir_fin(&x);
+   buffer_dir_fin(&y);
+   buffer_dir_fin(&d);
+   buffer_fin(&o);
+   return resultado("bda");
+}
+
 static int
 p_int64(void)
 {
@@ -976,11 +1075,14 @@ main(int argc, char **argv)
    static const char *const ext[] = { "VK_KHR_push_descriptor", "VK_EXT_conditional_rendering",
                                       "VK_KHR_maintenance4", "VK_KHR_zero_initialize_workgroup_memory", "VK_KHR_shader_integer_dot_product",
                                       "VK_EXT_pipeline_creation_feedback", "VK_EXT_pipeline_creation_cache_control",
-                                      "VK_EXT_inline_uniform_block" };
+                                      "VK_EXT_inline_uniform_block", "VK_KHR_buffer_device_address" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 8;
+   n_ext_dispositivo = 9;
+   static const VkPhysicalDeviceBufferDeviceAddressFeaturesKHR f_bda = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR, .bufferDeviceAddress = VK_TRUE };
    static const VkPhysicalDeviceInlineUniformBlockFeaturesEXT f_iu = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES_EXT, .inlineUniformBlock = VK_TRUE };
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES_EXT, .pNext = (void *)&f_bda,
+      .inlineUniformBlock = VK_TRUE };
    static const VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT f_cc = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT, .pNext = (void *)&f_iu,
       .pipelineCreationCacheControl = VK_TRUE };
@@ -1013,6 +1115,7 @@ main(int argc, char **argv)
    if (SI("punto")) fallos += p_punto();
    if (SI("retro")) fallos += p_retro();
    if (SI("inline")) fallos += p_inline();
+   if (SI("bda")) fallos += p_bda();
    if (SI("base")) fallos += p_base();
    if (SI("subgrupo")) fallos += p_subgrupo();
    if (SI("plantilla")) fallos += p_plantilla();

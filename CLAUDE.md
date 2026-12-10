@@ -295,3 +295,12 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - image_robustness: `nir_lower_robust_access` sobre image_deref_* (las superficies g[] no comprueban límites: imageLoad
   fuera leía basura). El paso compara la coordenada de 4 componentes con el tamaño replicado (xyyy): antes se ponen a
   0 las de relleno (`tvk_coord_ceros_instr`), que eran indefinidas. texelFetch fuera ya da 0. Prueba robusto `imagenes`.
+- bufferDeviceAddress: Tesla no tiene direcciones globales de 64 bits. En cálculo, una ranura g[] más
+  (`tvk_slot.global`, tras las de los conjuntos y antes de las imágenes) con base 0 y límite 4 GiB: load/store/atomic
+  _global → *_ssbo con los 32 bits bajos. En gráficos, una unidad de textura con la TIC RGBA32UI de [0, 2 GiB)
+  (`tvk_global_tic`; R32 solo llegaría a 512 MiB): texelFetch de addr>>4 y la palabra (addr>>2)&3; sin escrituras.
+  Los BO caen hacia 0x20000000; una memoria con DEVICE_ADDRESS por encima de 2 GiB da OUT_OF_DEVICE_MEMORY. Los envíos
+  de un command buffer que usa la memoria global (`cmd->usa_global`) llevan todas las memorias con dirección
+  (`dev->bda`, sin repetir handles). Pruebas v11 `bda` (lista enlazada, escritura, atómico) y extensiones `bda` (FS).
+- compilar-pruebas.sh enseña los errores de glslang (antes iban a /dev/null y con set -e se paraba sin decir nada,
+  dejando en el Mac los binarios viejos).

@@ -106,6 +106,7 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
    memset(&cmd->stat, 0, sizeof(cmd->stat));
    memset(&cmd->cond, 0, sizeof(cmd->cond));
    memset(&cmd->gen, 0, sizeof(cmd->gen));
+   cmd->usa_global = false;
    cmd->upload = NULL;
    cmd->upload_used = 0;
    memset(&cmd->cs, 0, sizeof(cmd->cs));
@@ -464,6 +465,17 @@ tvk_flush_compute(struct tvk_cmd_buffer *cmd)
 
    /* SSBO → g[i] (+ tamaño en AUX para el compilador) */
    for (uint32_t i = 0; i < sh->ssbo_count; i++) {
+      if (sh->ssbo[i].global) {
+         /* memoria global: los 4 GiB bajos del espacio virtual (las direcciones de buffer quedan por debajo) */
+         cmd->usa_global = true;
+         p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GLOBAL(i), 5);
+         p[0] = 0;
+         p[1] = 0;
+         p[2] = 0;
+         p[3] = 0xffffffff;
+         p[4] = NV50_COMPUTE_GLOBAL_MODE_LINEAR;
+         continue;
+      }
       uint64_t addr = 0;
       const struct tvk_descriptor *d = tvk_cmd_slot_desc(&cmd->cs.d, &sh->ssbo[i], &addr);
       uint32_t range = d ? d->range : 0;

@@ -1,0 +1,24 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// bufferDeviceAddress: una lista enlazada con punteros, y escritura y atómico a través de un puntero
+layout(local_size_x = 1) in;
+layout(buffer_reference) buffer Nodo;
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Nodo { uint v; uint pad; Nodo sig; };
+layout(buffer_reference, std430) buffer Datos { uint d[]; };
+layout(push_constant) uniform P { Nodo lista; Datos datos; };
+layout(set = 0, binding = 0) buffer O { uint o[]; };
+void main()
+{
+   uint s = 0u;
+   Nodo n = lista;
+   for (int i = 0; i < 4; i++) {
+      s = s * 10u + n.v;
+      n = n.sig;
+   }
+   o[0] = s;
+   o[1] = uint(uint64_t(lista) >> 32);
+   datos.d[3] = 0x1234u;
+   o[2] = atomicAdd(datos.d[4], 5u);
+   o[3] = datos.d[5];
+}

@@ -955,7 +955,8 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
    bool hay_ms = false;
    uint32_t ms_info[2 * TVK_MAX_TEXTURES] = { 0 };
    for (uint32_t u = 0; u < sh->tex_count; u++) {
-      const struct tvk_descriptor *d = sh->tex[u].ssbo ? NULL : tvk_slot_image_desc(ds, &sh->tex[u]);
+      const struct tvk_descriptor *d = sh->tex[u].ssbo || sh->tex[u].global ? NULL :
+                                       tvk_slot_image_desc(ds, &sh->tex[u]);
       if (d && d->tic && d->view && tvk_view_image(d->view)->ms_x) {
          ms_info[2 * u] = tvk_view_image(d->view)->ms_x;
          ms_info[2 * u + 1] = tvk_view_image(d->view)->ms_y;
@@ -973,6 +974,12 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
    for (uint32_t u = 0; u < sh->tex_count; u++) {
       if (sh->tex[u].ssbo)
          continue;
+      if (sh->tex[u].global) {
+         const uint16_t tic = tvk_global_tic(dev);
+         cmd->usa_global = true;
+         tvk_cmd_1(cmd, subc, bind_tic, tic ? (tic << 9) | (u << 1) | 1 : u << 1);
+         continue;
+      }
       const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->tex[u]);
       if (!d || !d->tic) {
          tvk_cmd_1(cmd, subc, bind_tic, u << 1);

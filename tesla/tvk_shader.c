@@ -199,12 +199,13 @@ struct tvk_slot_map {
    int16_t smp[TVK_MAX_SETS][64];
    int16_t img[TVK_MAX_SETS][64];   /* almacenamiento: en cálculo índice en sh->img, en gráficos unidad TIC */
    int32_t off[TVK_MAX_SETS][64];   /* bloques inline: desplazamiento en el UBO del conjunto (-1 si no) */
+   int16_t global;                  /* memoria global: ranura g[] (cálculo) o unidad de textura (gráficos); -1 */
    struct tvk_shader *sh;   /* para añadir unidades de textureGather de otro componente */
 };
 
 static void
 tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
-                uint32_t set_count, struct vk_descriptor_set_layout * const *set_layouts)
+                uint32_t set_count, struct vk_descriptor_set_layout * const *set_layouts, bool global)
 {
    memset(map, 0xff, sizeof(*map));
    memset(sh->ssbo_unit, 0xff, sizeof(sh->ssbo_unit));
@@ -286,6 +287,137 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
          }
       }
    }
+   /* direcciones de buffer: una ranura más, después de las de los conjuntos (en cálculo antes de las imágenes, que
+    * van tras los SSBO) */
+   if (global) {
+      if (sh->vk.stage == MESA_SHADER_COMPUTE && sh->ssbo_count < TVK_MAX_SSBOS) {
+         map->global = sh->ssbo_count;
+         sh->ssbo[sh->ssbo_count++] = (struct tvk_slot) { .global = 1 };
+      } else if (sh->vk.stage != MESA_SHADER_COMPUTE && sh->tex_count < TVK_MAX_TEXTURES) {
+         map->global = sh->tex_count;
+         sh->tex[sh->tex_count++] = (struct tvk_slot) { .global = 1 };
+      }
+   }
+}
+
+/* ¿Usa el shader direcciones de buffer (PhysicalStorageBuffer)? */
+static bool
+tvk_usa_global(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_deref &&
+                nir_deref_mode_may_be(nir_instr_as_deref(instr), nir_var_mem_global))
+               return true;
+            if (instr->type == nir_instr_type_intrinsic) {
+               switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+               case nir_intrinsic_load_global:
+               case nir_intrinsic_load_global_constant:
+               case nir_intrinsic_store_global:
+               case nir_intrinsic_global_atomic:
+               case nir_intrinsic_global_atomic_swap:
+                  return true;
+               default:
+                  break;
+               }
+            }
+         }
+      }
+   }
+   return false;
+}
+
+/* Palabra de 32 bits en la dirección a (alineada a 4) con la textura RGBA32UI de la memoria global */
+static nir_def *
+tvk_global_palabra(nir_builder *b, unsigned unit, nir_def *a)
+{
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   tex->dest_type = nir_type_uint32;
+   tex->coord_components = 1;
+   tex->texture_index = unit;
+   tex->sampler_index = 0;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_ushr_imm(b, a, 4));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return nir_vector_extract(b, &tex->def, nir_iand_imm(b, nir_ushr_imm(b, a, 2), 3));
+}
+
+/* Memoria global (bufferDeviceAddress). En cálculo, accesos a la ranura g[] que cubre los 4 GiB bajos con los 32
+ * bits bajos de la dirección; en gráficos (sin memoria global ni escrituras) lecturas de la textura de [0, 2 GiB). */
+static bool
+tvk_lower_global_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct tvk_slot_map *map = data;
+   const bool cs = b->shader->info.stage == MESA_SHADER_COMPUTE;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *r = NULL;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant: {
+      nir_def *a = nir_unpack_64_2x32_split_x(b, intr->src[0].ssa);
+      const unsigned nc = intr->def.num_components, bs = intr->def.bit_size;
+      if (cs) {
+         r = nir_load_ssbo(b, nc, bs, nir_imm_int(b, map->global), a,
+                           .access = nir_intrinsic_access(intr), .align_mul = nir_intrinsic_align_mul(intr),
+                           .align_offset = nir_intrinsic_align_offset(intr));
+         break;
+      }
+      nir_def *comp[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < nc; c++) {
+         nir_def *ac = nir_iadd_imm(b, a, c * bs / 8);
+         if (bs == 64) {
+            comp[c] = nir_pack_64_2x32_split(b, tvk_global_palabra(b, map->global, ac),
+                                             tvk_global_palabra(b, map->global, nir_iadd_imm(b, ac, 4)));
+         } else if (bs == 32) {
+            comp[c] = tvk_global_palabra(b, map->global, ac);
+         } else {
+            nir_def *w = tvk_global_palabra(b, map->global, nir_iand_imm(b, ac, ~3u));
+            nir_def *v = nir_ubitfield_extract(b, w, nir_imul_imm(b, nir_iand_imm(b, ac, 3), 8),
+                                               nir_imm_int(b, bs));
+            comp[c] = nir_u2uN(b, v, bs);
+         }
+      }
+      r = nir_vec(b, comp, nc);
+      break;
+   }
+   case nir_intrinsic_store_global: {
+      if (!cs) {
+         mesa_logw_once("tesla: escritura en memoria global desde un shader gráfico (no se puede)");
+         break;
+      }
+      nir_def *a = nir_unpack_64_2x32_split_x(b, intr->src[1].ssa);
+      nir_store_ssbo(b, intr->src[0].ssa, nir_imm_int(b, map->global), a,
+                     .write_mask = nir_intrinsic_write_mask(intr), .access = nir_intrinsic_access(intr),
+                     .align_mul = nir_intrinsic_align_mul(intr), .align_offset = nir_intrinsic_align_offset(intr));
+      break;
+   }
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap: {
+      const bool swap = intr->intrinsic == nir_intrinsic_global_atomic_swap;
+      if (!cs) {
+         mesa_logw_once("tesla: atómico en memoria global desde un shader gráfico (no se puede)");
+         r = nir_imm_zero(b, 1, intr->def.bit_size);
+         break;
+      }
+      nir_def *a = nir_unpack_64_2x32_split_x(b, intr->src[0].ssa);
+      if (swap)
+         r = nir_ssbo_atomic_swap(b, intr->def.bit_size, nir_imm_int(b, map->global), a, intr->src[1].ssa,
+                                  intr->src[2].ssa, .atomic_op = nir_intrinsic_atomic_op(intr));
+      else
+         r = nir_ssbo_atomic(b, intr->def.bit_size, nir_imm_int(b, map->global), a, intr->src[1].ssa,
+                             .atomic_op = nir_intrinsic_atomic_op(intr));
+      break;
+   }
+   default:
+      return false;
+   }
+   if (r)
+      nir_def_rewrite_uses(&intr->def, r);
+   nir_instr_remove(&intr->instr);
+   return true;
 }
 
 static bool
@@ -384,7 +516,7 @@ tvk_tex_gather_comp(struct tvk_shader *sh, nir_tex_instr *tex)
    slot.comp = tex->component;
    unsigned u;
    for (u = 0; u < sh->tex_count; u++)
-      if (sh->tex[u].set == slot.set && sh->tex[u].desc_index == slot.desc_index &&
+      if (!sh->tex[u].global && sh->tex[u].set == slot.set && sh->tex[u].desc_index == slot.desc_index &&
           sh->tex[u].comp == slot.comp)
          break;
    if (u == sh->tex_count && sh->tex_count < TVK_MAX_TEXTURES)
@@ -1036,6 +1168,8 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
       NIR_PASS(_, nir, nir_lower_robust_access, tvk_robust_filter, NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
+   if (map->global >= 0)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_global_instr, nir_metadata_none, (void *)map);
    /* enteros de 64 bits → pares de 32 (quedan los pack/unpack, las constantes y las cargas de 64 bits) */
    NIR_PASS(_, nir, nir_lower_int64);
    /* bitfieldReverse y bitCount: las opciones de nv50 piden bajarlos, pero lo hace nir_lower_alu y el codegen no
@@ -1505,7 +1639,7 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    }
 
    struct tvk_slot_map map;
-   tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts);
+   tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts, tvk_usa_global(nir));
    map.sh = sh;
    tvk_lower_nir(nir, &map, info->robustness &&
                  info->robustness->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,

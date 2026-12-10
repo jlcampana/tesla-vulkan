@@ -113,8 +113,13 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
 
    /* trozos: anillo, IB, anillo, IB… */
    struct tvk_push_entry *push = malloc((2 * ib_count + 1) * sizeof(*push));
-   struct tvk_submit_bo *all = malloc((bo_count + TVK_DEVICE_BO_COUNT) * sizeof(*all));
+   if (dev->run_global)
+      simple_mtx_lock(&dev->bda_lock);
+   const uint32_t nbda = dev->run_global ? dev->bda_count : 0;
+   struct tvk_submit_bo *all = malloc((bo_count + TVK_DEVICE_BO_COUNT + nbda) * sizeof(*all));
    if (!push || !all) {
+      if (dev->run_global)
+         simple_mtx_unlock(&dev->bda_lock);
       free(push);
       free(all);
       return -ENOMEM;
@@ -153,7 +158,21 @@ tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
       if (devbos[i].bo->handle)
          all[n++] = devbos[i];
    }
+   if (dev->run_global) {
+      /* (sin repetir handles: el kernel no los acepta dos veces) */
+      list_for_each_entry(struct tvk_device_memory, m, &dev->bda, bda_link) {
+         uint32_t j = 0;
+         while (j < n && all[j].bo->handle != m->bo.handle)
+            j++;
+         if (j < n)
+            all[j].write = true;
+         else
+            all[n++] = (struct tvk_submit_bo) { &m->bo, true };
+      }
+   }
    ret = tvk_channel_submit(&dev->chan, push, np, all, n);
+   if (dev->run_global)
+      simple_mtx_unlock(&dev->bda_lock);
    free(push);
    free(all);
    if (!ret)
@@ -404,6 +423,7 @@ tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
 {
    uint32_t from = 0, ib = 0;
    int ret;
+   dev->run_global = cmd->usa_global;
    /* invocaciones de cálculo de las estadísticas: lo de los directos; los indirectos suman al resolverse */
    util_dynarray_foreach(&cmd->stat_cells, struct tvk_stat_cell, c)
       *c->map = c->base;
@@ -646,6 +666,8 @@ tvk_device_init_engines(struct tvk_device *dev)
    simple_mtx_init(&dev->code_lock, mtx_plain);
    simple_mtx_init(&dev->txc_lock, mtx_plain);
    simple_mtx_init(&dev->bo_refs_lock, mtx_plain);
+   simple_mtx_init(&dev->bda_lock, mtx_plain);
+   list_inithead(&dev->bda);
    simple_mtx_init(&dev->tls_lock, mtx_plain);
    dev->bo_refs = _mesa_hash_table_u64_create(NULL);
 
@@ -960,6 +982,7 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->txc_lock);
    _mesa_hash_table_u64_destroy(dev->bo_refs);
    simple_mtx_destroy(&dev->bo_refs_lock);
+   simple_mtx_destroy(&dev->bda_lock);
    if (dev->tls_nuevo.handle)
       tvk_bo_free(dev->fd, &dev->tls_nuevo);
    simple_mtx_destroy(&dev->tls_lock);
@@ -1066,6 +1089,20 @@ tvk_AllocateMemory(VkDevice device,
                        "GEM_NEW de %" PRIu64 " bytes: %s", size, strerror(-ret));
    }
 
+   /* direcciones de buffer: la ranura g[] global cubre 4 GiB y la textura de los gráficos 2 GiB */
+   const VkMemoryAllocateFlagsInfo *fi = vk_find_struct_const(pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
+   if (fi && (fi->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)) {
+      if (mem->bo.offset + size > (1ull << 31)) {
+         tvk_bo_free(dev->fd, &mem->bo);
+         vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+         return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "dirección de buffer por encima de 2 GiB");
+      }
+      mem->bda = true;
+      simple_mtx_lock(&dev->bda_lock);
+      list_addtail(&mem->bda_link, &dev->bda);
+      dev->bda_count++;
+      simple_mtx_unlock(&dev->bda_lock);
+   }
    mem->heap = pdev->types[pAllocateInfo->memoryTypeIndex].heapIndex;
    mem->contada = size;
    p_atomic_add(&pdev->heap_used[mem->heap], size);
@@ -1139,6 +1176,12 @@ tvk_FreeMemory(VkDevice device, VkDeviceMemory _mem, const VkAllocationCallbacks
       return;
 
    tvk_txc_free(dev, false, mem->ssbo_tic);
+   if (mem->bda) {
+      simple_mtx_lock(&dev->bda_lock);
+      list_del(&mem->bda_link);
+      dev->bda_count--;
+      simple_mtx_unlock(&dev->bda_lock);
+   }
    if (mem->contada)
       p_atomic_add(&tvk_device_physical(dev)->heap_used[mem->heap], -(int64_t)mem->contada);
    if (!tvk_bo_unref(dev, mem->bo.handle)) {
@@ -1175,6 +1218,37 @@ tvk_memory_ssbo_tic(struct tvk_device *dev, struct tvk_device_memory *mem)
       return prev;
    }
    return id;
+}
+
+/* La memoria global en los shaders gráficos: RGBA32UI desde la dirección 0, 2^27 texels (2 GiB) */
+uint16_t
+tvk_global_tic(struct tvk_device *dev)
+{
+   uint16_t id = p_atomic_read(&dev->global_tic);
+   if (id)
+      return id;
+   const uint32_t tic[8] = {
+      tvk_format(VK_FORMAT_R32G32B32A32_UINT)->tic,
+      0,
+      0x00001000 | G80_TIC_2_BORDER_SOURCE_COLOR | G80_TIC_2_LAYOUT_PITCH | G80_TIC_2_TEXTURE_TYPE_ONE_D_BUFFER,
+      0, 1u << 27, 0, 0, 0,
+   };
+   id = tvk_txc_alloc(dev, false, tic);
+   if (!id)
+      return 0;
+   uint16_t prev = p_atomic_cmpxchg(&dev->global_tic, 0, id);
+   if (prev) {
+      tvk_txc_free(dev, false, id);
+      return prev;
+   }
+   return id;
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+tvk_GetBufferDeviceAddress(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
+{
+   VK_FROM_HANDLE(tvk_buffer, buf, pInfo->buffer);
+   return buf->addr;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

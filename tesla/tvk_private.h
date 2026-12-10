@@ -220,6 +220,13 @@ struct tvk_device {
    /* BOs compartidos (exportados o importados): GEM da el mismo handle a cada importación en este fd, así que se
     * cuentan y solo se cierra con la última memoria (handle → número de memorias) */
    simple_mtx_t bo_refs_lock;
+   /* bufferDeviceAddress: las memorias con dirección (van en los envíos que usan la memoria global, porque el shader
+    * puede llegar a cualquiera) y la TIC RGBA32UI de [0, 2 GiB) para leerla en los shaders gráficos */
+   simple_mtx_t bda_lock;
+   struct list_head bda;
+   uint32_t bda_count;
+   bool run_global;
+   uint16_t global_tic;
    struct hash_table_u64 *bo_refs;
    BITSET_DECLARE(tic_used, TVK_TIC_COUNT);
    struct tvk_shader *fs_vacio;   /* para pipelines sin fragment shader (se compila la primera vez) */
@@ -255,9 +262,12 @@ struct tvk_device_memory {
    uint16_t ssbo_tic;   /* TIC R32UI de toda la memoria, para los SSBO de los shaders gráficos (0 = sin crear) */
    uint8_t heap;
    uint64_t contada;    /* bytes sumados a heap_used (0 en las importadas) */
+   struct list_head bda_link;   /* en dev->bda si se reservó con VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT */
+   bool bda;
 };
 
 uint16_t tvk_memory_ssbo_tic(struct tvk_device *dev, struct tvk_device_memory *mem);
+uint16_t tvk_global_tic(struct tvk_device *dev);
 
 /* Tipos de memoria lineales (buffers e imágenes lineales) o los de un tipo de mosaico */
 uint32_t tvk_memory_type_bits(struct tvk_physical_device *pdev, uint8_t kind);
@@ -357,6 +367,7 @@ struct tvk_slot {
    uint32_t desc_index;
    uint8_t comp;           /* texturas: textureGather de este componente (0 = rojo / uso normal) */
    uint8_t ssbo;           /* texturas: SSBO de un shader gráfico, leído como textura de buffer R32UI */
+   uint8_t global;         /* memoria global (bufferDeviceAddress): ranura g[] o unidad de textura de [0, 2 GiB) */
 };
 
 /* Entrada o salida de un shader gráfico (como nv50_varying) */
@@ -561,6 +572,7 @@ struct tvk_cmd_buffer {
    struct util_dynarray cmds;    /* uint32_t: órdenes grabadas */
    struct util_dynarray refs;    /* struct tvk_submit_bo: BOs que usan las órdenes */
    struct util_dynarray owned;   /* struct tvk_bo *: BOs propios (temporales y el de órdenes) */
+   bool usa_global;              /* algún shader usa direcciones de buffer (todas las memorias con dirección) */
    struct util_dynarray ibs;     /* struct tvk_cmd_ib: trozos que el FIFO lee de otro BO */
    struct util_dynarray indirect; /* struct tvk_cmd_indirect: draws que se completan al enviar */
    struct tvk_bo *upload;

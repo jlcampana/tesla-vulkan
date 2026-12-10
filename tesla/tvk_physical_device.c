@@ -118,6 +118,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_pipeline_creation_cache_control = true,
       .EXT_inline_uniform_block = true,
       .EXT_image_robustness = true,
+      .KHR_buffer_device_address = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -221,6 +222,7 @@ tvk_get_device_features(struct vk_features *f)
       .pipelineCreationCacheControl = true,
       .inlineUniformBlock = true,         /* un BO por conjunto, visto como un UBO */
       .robustImageAccess = true,
+      .bufferDeviceAddress = true,        /* ranura g[] y textura que cubren las direcciones bajas */
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */

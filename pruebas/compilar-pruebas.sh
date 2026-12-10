@@ -11,11 +11,11 @@ podman run --rm -v "$PWD:/v:Z" tesla-mesa bash -euc "
   for s in /v/pruebas/shaders/*.comp; do
     n=\$(basename \$s .comp)
     env=vulkan1.0; case \$n in v11_*) env=vulkan1.1;; v12_*) env=vulkan1.2;; v13_*) env=vulkan1.3;; esac
-    glslangValidator -V --target-env \$env --vn \$n -o /v/fuentes/salida/spv/\$n.spv.h \$s >/dev/null
+    glslangValidator -V --target-env \$env --vn \$n -o /v/fuentes/salida/spv/\$n.spv.h \$s >/tmp/g.log || { cat /tmp/g.log; exit 1; }
   done
   for s in /v/pruebas/shaders/*.vert /v/pruebas/shaders/*.frag /v/pruebas/shaders/*.geom; do
     n=\$(basename \$s | tr . _)
-    glslangValidator -V --target-env vulkan1.0 --vn \$n -o /v/fuentes/salida/spv/\$n.spv.h \$s >/dev/null
+    glslangValidator -V --target-env vulkan1.0 --vn \$n -o /v/fuentes/salida/spv/\$n.spv.h \$s >/tmp/g.log || { cat /tmp/g.log; exit 1; }
   done
   gcc -O1 -g -Wall -I/v/fuentes/salida/spv -o /v/fuentes/salida/calculo /v/pruebas/calculo.c -lvulkan
   gcc -O1 -g -Wall -I/v/fuentes/salida/spv -o /v/fuentes/salida/triangulo /v/pruebas/triangulo.c -lvulkan

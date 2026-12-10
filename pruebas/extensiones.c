@@ -22,6 +22,7 @@
  *   reinicio      VK_EXT_primitive_topology_list_restart: índices {3, reinicio, 0, 1, 2} en una lista de triángulos
  *                 dibujan solo el triángulo 0 1 2
  *   escritura     VK_EXT_color_write_enable: el mismo triángulo con la escritura activada y desactivada
+ *   bda           bufferDeviceAddress en un fragment shader: el color se lee por un puntero (push constant)
  *   presupuesto   VK_EXT_memory_budget: el uso del montón sube 16 MiB al reservarlos y vuelve al liberarlos
  *   borra_zs      vkCmdClearDepthStencilImage: D24S8 solo la profundidad y solo el estarcido (el otro se conserva),
  *                 D32F y D16 enteras
@@ -37,6 +38,7 @@
 
 #include "geo_vert.spv.h"
 #include "geo_frag.spv.h"
+#include "bda_frag.spv.h"
 #include "div_vert.spv.h"
 
 #define RGBA8 VK_FORMAT_R8G8B8A8_UNORM
@@ -97,12 +99,16 @@ static VkPipelineLayout pl;
 static bool logica;   /* tuberia(): con logic op (de estado dinámico) */
 
 static bool vi_dinamica;   /* VK_EXT_vertex_input_dynamic_state */
+static VkPipelineLayout tub_pl;   /* si no es nulo, este layout y tub_fs en vez de pl y geo.frag */
+static const uint32_t *tub_fs;
+static size_t tub_fs_tam;
 static bool cwe_dinamica;  /* VK_EXT_color_write_enable */
 
 static VkPipeline
 tuberia(VkRenderPass rp, bool dinamica)
 {
-   VkShaderModule v = modulo(geo_vert, sizeof(geo_vert)), f = modulo(geo_frag, sizeof(geo_frag));
+   VkShaderModule v = modulo(geo_vert, sizeof(geo_vert)),
+                  f = tub_fs ? modulo(tub_fs, tub_fs_tam) : modulo(geo_frag, sizeof(geo_frag));
    const VkDynamicState dyn[] = {
       VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, VK_DYNAMIC_STATE_CULL_MODE,
       VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
@@ -156,7 +162,7 @@ tuberia(VkRenderPass rp, bool dinamica)
         .pDynamicState = dinamica ? &(VkPipelineDynamicStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
            .dynamicStateCount = ndyn, .pDynamicStates = dyn2 } : NULL,
-        .layout = pl, .renderPass = rp }, NULL, &p));
+        .layout = tub_pl ? tub_pl : pl, .renderPass = rp }, NULL, &p));
    vkDestroyShaderModule(dev, v, NULL);
    vkDestroyShaderModule(dev, f, NULL);
    return p;
@@ -182,6 +188,7 @@ static PFN_vkCmdSetColorWriteEnableEXT set_cwe;
 static PFN_vkQueueSubmit2KHR submit2;
 static PFN_vkCmdPipelineBarrier2KHR barrier2;
 static PFN_vkCmdCopyBuffer2KHR copy_buffer2;
+static PFN_vkGetBufferDeviceAddressKHR get_bda;
 
 /* empieza dynamic rendering sobre la imagen (borrada a negro) */
 static void
@@ -416,6 +423,74 @@ p_escritura(void)
    vkDestroyPipeline(dev, p, NULL);
    imagen_fin(&im);
    return resultado("escritura");
+}
+
+static int
+p_bda(void)
+{
+   VkPipelineLayout l;
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &(VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8 } }, NULL, &l));
+   tub_pl = l;
+   tub_fs = bda_frag;
+   tub_fs_tam = sizeof(bda_frag);
+   VkPipeline p = tuberia(VK_NULL_HANDLE, true);
+   tub_pl = VK_NULL_HANDLE;
+   tub_fs = NULL;
+   /* el color en un buffer con dirección (detrás de otro, para que no empiece en la memoria) */
+   VkBuffer cb_buf;
+   MIRA(vkCreateBuffer(dev, &(VkBufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 256,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT }, NULL, &cb_buf));
+   VkMemoryRequirements req;
+   vkGetBufferMemoryRequirements(dev, cb_buf, &req);
+   VkDeviceMemory m;
+   MIRA(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &(VkMemoryAllocateFlagsInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                               .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT },
+        .allocationSize = req.size + 4096,
+        .memoryTypeIndex = tipo_memoria(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) }, NULL, &m));
+   MIRA(vkBindBufferMemory(dev, cb_buf, m, 4096));
+   float *c;
+   MIRA(vkMapMemory(dev, m, 4096, 256, 0, (void **)&c));
+   c[0] = 0.2f; c[1] = 0.4f; c[2] = 0.6f; c[3] = 0;
+   ((uint32_t *)c)[4] = 0;
+   ((uint32_t *)c)[5] = 255;
+   const VkDeviceAddress dir = get_bda(dev, &(VkBufferDeviceAddressInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = cb_buf });
+
+   struct img im = imagen(RGBA8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   struct buf vb = buffer(3 * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   const float v[3][4] = { { -1, -1, 0, 0 }, { 3, -1, 0, 0 }, { -1, 3, 0, 0 } };
+   memcpy(vb.p, v, sizeof(v));
+   VkCommandBuffer cb = empezar();
+   empezar_dinamico(cb, &im);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   vkCmdPushConstants(cb, l, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8, &dir);
+   bind_vb2(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 }, NULL, (VkDeviceSize[]){ 16 });
+   set_topology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   set_restart(cb, VK_FALSE);
+   set_depth_test(cb, VK_FALSE);
+   set_discard(cb, VK_FALSE);
+   set_front(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+   set_cull(cb, VK_CULL_MODE_NONE);
+   cuadrante(cb, 0);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   struct buf b = acabar_dinamico(cb, &im);
+   terminar(cb);
+   const uint32_t quiero[4] = { rgba(0.2f, 0.4f, 0.6f, 1), 0, 0, 0 };
+   for (int q = 0; q < 4; q++)
+      for (int y = 2; y < L / 2; y += 5)
+         for (int x = 2; x < L / 2; x += 5)
+            mirar(&b, (q & 1) * L / 2 + x, (q >> 1) * L / 2 + y, quiero[q]);
+   buffer_fin(&b);
+   buffer_fin(&vb);
+   imagen_fin(&im);
+   vkDestroyPipeline(dev, p, NULL);
+   vkDestroyPipelineLayout(dev, l, NULL);
+   vkDestroyBuffer(dev, cb_buf, NULL);
+   vkFreeMemory(dev, m, NULL);
+   return resultado("bda");
 }
 
 static int
@@ -1374,6 +1449,7 @@ main(int argc, char **argv)
       "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_memory_budget",
       "VK_EXT_vertex_input_dynamic_state", "VK_KHR_synchronization2", "VK_KHR_copy_commands2",
       "VK_KHR_load_store_op_none", "VK_EXT_primitive_topology_list_restart", "VK_EXT_color_write_enable",
+      "VK_KHR_buffer_device_address",
    };
    ext_dispositivo = ext;
    n_ext_dispositivo = sizeof(ext) / sizeof(ext[0]);
@@ -1400,8 +1476,11 @@ main(int argc, char **argv)
    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT f_div = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, .pNext = &f_hqr,
       .vertexAttributeInstanceRateDivisor = VK_TRUE, .vertexAttributeInstanceRateZeroDivisor = VK_TRUE };
+   VkPhysicalDeviceBufferDeviceAddressFeaturesKHR f_bda = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR, .pNext = &f_div,
+      .bufferDeviceAddress = VK_TRUE };
    VkPhysicalDeviceColorWriteEnableFeaturesEXT f_cwe = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT, .pNext = &f_div,
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT, .pNext = &f_bda,
       .colorWriteEnable = VK_TRUE };
    VkPhysicalDeviceSynchronization2FeaturesKHR f_s2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR, .pNext = &f_cwe,
@@ -1438,6 +1517,7 @@ main(int argc, char **argv)
    CARGA(submit2, "vkQueueSubmit2KHR");
    CARGA(barrier2, "vkCmdPipelineBarrier2KHR");
    CARGA(copy_buffer2, "vkCmdCopyBuffer2KHR");
+   CARGA(get_bda, "vkGetBufferDeviceAddressKHR");
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl));
 #define SI(n) (argc < 2 || pedida(argc, argv, n))
@@ -1458,6 +1538,7 @@ main(int argc, char **argv)
    if (SI("nada")) fallos += p_nada();
    if (SI("reinicio")) fallos += p_reinicio();
    if (SI("escritura")) fallos += p_escritura();
+   if (SI("bda")) fallos += p_bda();
    if (SI("divisor")) fallos += p_divisor();
    if (SI("condicional")) fallos += p_condicional();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
