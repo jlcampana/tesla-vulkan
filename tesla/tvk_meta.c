@@ -121,3 +121,39 @@ tvk_meta_blit(struct tvk_cmd_buffer *cmd, const VkBlitImageInfo2 *info)
    tvk_meta_end(cmd, s);
    free(s);
 }
+
+/* Resolución de color de un nivel y una capa con shaders (texelFetch de cada muestra): el motor 2D se equivocaba en
+ * snorm y otros formatos */
+void
+tvk_meta_resolve(struct tvk_cmd_buffer *cmd, struct tvk_image *src, uint32_t slevel, uint32_t slayer,
+                 VkOffset2D so, struct tvk_image *dst, uint32_t dlevel, uint32_t dlayer, VkOffset2D dof,
+                 VkExtent2D ext)
+{
+   struct tvk_device *dev = container_of(cmd->vk.base.device, struct tvk_device, vk);
+   const VkImageResolve2 region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, slevel, slayer, 1 },
+      .srcOffset = { so.x, so.y, 0 },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, dlevel, dlayer, 1 },
+      .dstOffset = { dof.x, dof.y, 0 },
+      .extent = { ext.width, ext.height, 1 },
+   };
+   const VkResolveImageInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2,
+      .srcImage = tvk_image_to_handle(src),
+      .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .dstImage = tvk_image_to_handle(dst),
+      .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .regionCount = 1,
+      .pRegions = &region,
+   };
+   struct tvk_meta_save *s = malloc(sizeof(*s));
+   if (!s) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   tvk_meta_begin(cmd, s);
+   vk_meta_resolve_image2(&cmd->vk, &dev->meta, &info);
+   tvk_meta_end(cmd, s);
+   free(s);
+}

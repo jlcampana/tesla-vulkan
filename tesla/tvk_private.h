@@ -719,6 +719,9 @@ VkResult tvk_meta_init(struct tvk_device *dev);
 void tvk_meta_finish(struct tvk_device *dev);
 void tvk_meta_free_cmd(struct tvk_cmd_buffer *cmd);
 void tvk_meta_blit(struct tvk_cmd_buffer *cmd, const VkBlitImageInfo2 *info);
+void tvk_meta_resolve(struct tvk_cmd_buffer *cmd, struct tvk_image *src, uint32_t slevel, uint32_t slayer,
+                      VkOffset2D so, struct tvk_image *dst, uint32_t dlevel, uint32_t dlayer, VkOffset2D dof,
+                      VkExtent2D ext);
 VkResult tvk_cmd_upload(struct tvk_cmd_buffer *cmd, uint32_t size, uint32_t align,
                         struct tvk_bo **bo_out, uint32_t *offset_out, void **map_out);
 void tvk_cmd_m2mf_copy(struct tvk_cmd_buffer *cmd, uint64_t dst, uint64_t src, uint64_t size);

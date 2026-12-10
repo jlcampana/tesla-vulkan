@@ -391,3 +391,6 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   store_deref» (27 caídas de robustness).
 - Números de enlace dispersos (el CTS usa 0x7ffe y 0xfffe): el mapa de ranuras del shader usa índices compactos por
   conjunto (`map->bnum`, `tvk_map_idx`); antes solo veía los enlaces < 64. binding_model.shader_access: 27 arreglados.
+- Resolución multimuestra de color con vk_meta (`tvk_meta_resolve`, una región por capa); el motor 2D promediaba
+  mal snorm y otros formatos. Profundidad/estarcido siguen con el 2D (muestra 0). Los 59 casos de resolve pasan.
+- bind_point graphics_compute: escriben en SSBO desde gráficos (Tesla no puede); sin arreglo.

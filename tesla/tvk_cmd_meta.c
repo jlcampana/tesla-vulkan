@@ -103,6 +103,12 @@ tvk_resolve(struct tvk_cmd_buffer *cmd, struct tvk_image *src, uint32_t slevel, 
             VkOffset2D so, struct tvk_image *dst, uint32_t dlevel, uint32_t dlayer, VkOffset2D dof,
             VkExtent2D ext)
 {
+   /* color: con shaders (el motor 2D promediaba mal snorm y otros); profundidad/estarcido: muestra 0 con el 2D */
+   if (!(src->fmt->flags & TVK_FMT_ZS)) {
+      if (ext.width && ext.height)
+         tvk_meta_resolve(cmd, src, slevel, slayer, so, dst, dlevel, dlayer, dof, ext);
+      return;
+   }
    const uint32_t sfmt = eng2d_format(src->fmt, src->fmt == dst->fmt);
    const uint32_t dfmt = eng2d_format(dst->fmt, src->fmt == dst->fmt);
    if (!sfmt || !dfmt || !ext.width || !ext.height) {
