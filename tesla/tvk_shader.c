@@ -132,6 +132,30 @@ tvk_lower_gs_invocations(nir_shader *nir)
 
 static bool tvk_lower_subgroup_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data);
 
+/* Los fetch de nir_lower_input_attachments llevan capa (is_array): se quita */
+static bool
+tvk_ia_sin_capa_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   nir_deref_instr *d = nir_get_tex_deref(tex, nir_tex_src_texture_deref);
+   if (!d || !tex->is_array)
+      return false;
+   nir_variable *var = nir_deref_instr_get_variable(d);
+   if (!var)
+      return false;
+   const enum glsl_sampler_dim dim = glsl_get_sampler_dim(glsl_without_array(var->type));
+   if (dim != GLSL_SAMPLER_DIM_SUBPASS && dim != GLSL_SAMPLER_DIM_SUBPASS_MS)
+      return false;
+   const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   b->cursor = nir_before_instr(instr);
+   nir_src_rewrite(&tex->src[c].src, nir_trim_vector(b, tex->src[c].src.ssa, 2));
+   tex->is_array = false;
+   tex->coord_components = 2;
+   return true;
+}
+
 static void
 tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                    const struct vk_pipeline_robustness_state *rs)
@@ -146,6 +170,20 @@ tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_subgroup_instr, nir_metadata_control_flow, NULL);
    if (nir->info.stage == MESA_SHADER_GEOMETRY)
       NIR_PASS(_, nir, tvk_lower_gs_invocations);
+
+   /* input attachments: subpassLoad → texelFetch en la posición del fragmento, con la unidad de textura de su vista
+    * (se reparten como las imágenes muestreadas). Sin multiview la capa es siempre 0: el fetch va sin capa, porque
+    * la vista 2D tiene una TIC TWO_D. Antes de pasar gl_FragCoord a entrada: el codegen no sabe load_frag_coord */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool ia = false;
+      const nir_input_attachment_options ia_opts = { 0 };
+      NIR_PASS(ia, nir, nir_lower_input_attachments, &ia_opts);
+      if (ia)
+      {
+         NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_ia_sin_capa_instr, nir_metadata_control_flow, NULL);
+         NIR_PASS(_, nir, nir_opt_dce);   /* (la carga de gl_Layer que queda sin usar) */
+      }
+   }
 
    /* gl_FragCoord, gl_PointCoord, gl_PrimitiveID y gl_Layer: el compilador nv50 los quiere como entradas
     * (POSITION, PCOORD, PRIMID, LAYER); como valor del sistema lee gl_PrimitiveID donde está en el GS */
@@ -225,6 +263,7 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
                     bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
          bool has_tex = bd->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
                         bd->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                        bd->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
                         bd->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
          bool has_smp = bd->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
                         bd->type == VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -1147,6 +1186,7 @@ tvk_lower_helper_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def_replace(&intr->def, nir_imm_false(b));
    return true;
 }
+
 
 static void
 tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo, bool robust_img)

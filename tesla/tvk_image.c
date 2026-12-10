@@ -408,7 +408,8 @@ tvk_CreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
 
    const struct tvk_format *fmt = tvk_format(view->vk.format);
    /* almacenamiento también: en los shaders gráficos imageLoad se lee como texelFetch */
-   if ((view->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) && fmt &&
+   if ((view->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) && fmt &&
        (fmt->flags & TVK_FMT_TEX)) {
       uint32_t tic[8];
       tvk_view_tic(view, tic);

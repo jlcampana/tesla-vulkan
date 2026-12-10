@@ -364,7 +364,8 @@ tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if ((u & VK_IMAGE_USAGE_STORAGE_BIT) && !(feat & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if (u & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)
+   if ((u & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+       !(feat & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    /* lineal: solo 2D de un nivel (la pantalla y las copias); en mosaico 1D, 2D (y cubos) y 3D */
    if (linear && pInfo->type != VK_IMAGE_TYPE_2D)
@@ -381,7 +382,7 @@ tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       ext = (VkExtent3D) { 2048, 2048, 2048 };
    pProps->imageFormatProperties = (VkImageFormatProperties) {
       .maxExtent = ext,
-      .maxMipLevels = linear ? 1 : 14,
+      .maxMipLevels = linear ? 1 : util_logbase2(MAX3(ext.width, ext.height, ext.depth)) + 1,
       .maxArrayLayers = linear || pInfo->type == VK_IMAGE_TYPE_3D ? 1 : 512,
       .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxResourceSize = UINT32_MAX,

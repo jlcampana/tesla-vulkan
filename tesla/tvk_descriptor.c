@@ -335,6 +335,7 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
          break;
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:   /* como una imagen muestreada (texelFetch) */
       case VK_DESCRIPTOR_TYPE_SAMPLER:
          for (uint32_t i = 0; i < wr->descriptorCount; i++) {
             const struct tvk_descriptor_set_binding *bd;
@@ -355,7 +356,8 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
                   d->view = view;
                }
             }
-            if (wr->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && bd->imm_index < 0) {
+            if (wr->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                wr->descriptorType != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT && bd->imm_index < 0) {
                VK_FROM_HANDLE(tvk_sampler, smp, ii->sampler);
                d->tsc = smp ? smp->tsc : 0;
             }

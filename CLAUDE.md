@@ -325,7 +325,21 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   buffers e imágenes nulos y buffers de vértices nulos ya daban 0. Prueba robusto `nulos` (ROB_TODO=1 enseña todos
   los fallos).
 - CTS: cts/compilar-cts.sh (VK-GL-CTS vulkan-cts-1.3.10.0 en fuentes/cts, obra en fuentes/cts-obra, imagen
-  tesla-cts = tesla-mesa + cmake, libpng, cargo; también deqp-runner).
+  tesla-cts = tesla-mesa + cmake, libpng, libgl/egl-dev, cargo; también deqp-runner 0.24). cts/lanzar-cts.sh PARTE…
+  (partes = ficheros de mustpass/main/vk-default; FILTRO=regex, FRACCION=n) copia deqp-vk, datos y listas a ~/vk/cts
+  (sin rsync en el Mac: tar por ssh si cambia la huella del binario), lanza deqp-runner con 2 hilos y trae
+  failures.csv/results.csv a fuentes/cts-res/PARTE. Un caso suelto: en ~/vk/cts, `./deqp-vk --deqp-case=…
+  --deqp-log-filename=/tmp/x.qpa --deqp-archive-dir=$HOME/vk/cts` y grep de ERROR/<Result en el .qpa; MESA_DEBUG=1
+  enseña los mensajes del codegen.
+- CTS api.info (2026-12-10): 5695 bien, 37 mal. Quedan: BLIT_SRC/DST en formatos que el motor 2D no convierte
+  (enteros, 16 bits, snorm, srgb, comprimidos…: hace falta blit por shader) y maxTransformFeedbackBufferDataSize/
+  Stride 256 (Vulkan pide 512; límite de nv50).
+- Input attachments (núcleo 1.0, faltaban): el descriptor como una imagen muestreada (TIC de la vista, que ahora se
+  crea también con INPUT_ATTACHMENT), ranura de textura, y en tvk_preprocess_nir del FS nir_lower_input_attachments
+  antes de pasar gl_FragCoord a entrada (el codegen no sabe load_frag_coord) + `tvk_ia_sin_capa_instr` (sin capa:
+  la vista 2D tiene TIC TWO_D; sin multiview la capa es 0) + dce. CTS renderpass input: 113 bien, 1 mal
+  (attachment_allocation.input_output.14, muchos formatos).
+- pointSizeRange hasta 64 (como nv50 de GL); maxMipLevels según la extensión (3D: 12).
 - **D3D9 con DXVK 2.2 funciona** (64 y 32 bits): `pruebas/dxvk.sh [64|32]` (Wine 11.23 wow64 de Kron4ek y DXVK 2.2
   en ~/vk del Mac, prefijo ~/vk/wine-prefijo; descargas en fuentes/descargas; .exe con mingw en la imagen
   tesla-mingw, pruebas/d3d9/Containerfile). Lo que hizo falta:
