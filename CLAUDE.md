@@ -365,3 +365,8 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - ClearColorImage: el color se empaqueta con la CPU (`util_format_pack_rgba`: sRGB, 565, 4444, e5b9g9r9… exactos) y se
   borra con un RT entero del mismo tamaño (R8/R16/R32/RG32/RGBA32_UINT), que escribe los bits tal cual; vale también
   para formatos que no son render target. CTS image_clearing clear_color_image: 723 bien (antes 24 mal).
+- unnormalizedCoordinates: en Tesla van en la TIC, no en la TSC (el bit de la TSC es de Kepler). Cada unidad de
+  textura apunta la unidad de sampler con la que se usa (`tvk_slot.smp_par`, en tvk_lower_tex_instr; 0xff si son
+  varias) y `dev->tsc_unnorm` marca los samplers no normalizados; al enlazar, con uno de esos va
+  `tvk_view_unnorm_tic`: sin NORMALIZED_COORDS y **como RECT de GL** (TWO_D_NO_MIPMAP con la dirección, el tamaño y
+  el mosaico del nivel de la vista; solo quitar el bit no hacía nada). CTS pipeline.sampler: 23 arreglados.

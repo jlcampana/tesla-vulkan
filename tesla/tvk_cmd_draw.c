@@ -990,6 +990,12 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
       uint32_t tic = d->tic;
       if (sh->tex[u].comp && d->view)
          tic = tvk_view_gather_tic(dev, d->view, sh->tex[u].comp);
+      else if (sh->tex[u].smp_par && sh->tex[u].smp_par != 0xff && d->view &&
+               sh->tex[u].smp_par - 1 < sh->smp_count) {
+         const struct tvk_descriptor *sd = tvk_slot_image_desc(ds, &sh->smp[sh->tex[u].smp_par - 1]);
+         if (sd && sd->tsc && BITSET_TEST(dev->tsc_unnorm, sd->tsc))
+            tic = tvk_view_unnorm_tic(dev, d->view);
+      }
       tvk_cmd_1(cmd, subc, bind_tic, (tic << 9) | (u << 1) | 1);
    }
    /* SSBO de los gráficos: la TIC de su memoria y {desplazamiento en palabras, tamaño} en AUX */

@@ -628,6 +628,11 @@ tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
    }
    tex->texture_index = d.t.unit;
    tex->sampler_index = d.s.unit;
+   /* con qué sampler se usa la textura (coordenadas no normalizadas: otra TIC al enlazar) */
+   if (idx >= 0 && !d.t.dyn && !d.s.dyn && d.t.unit < map->sh->tex_count) {
+      uint8_t *par = &map->sh->tex[d.t.unit].smp_par;
+      *par = !*par || *par == d.s.unit + 1 ? d.s.unit + 1 : 0xff;
+   }
 
    if (!d.t.dyn && !d.s.dyn) {
       tvk_tex_gather_comp(map->sh, tex);

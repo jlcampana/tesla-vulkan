@@ -237,6 +237,7 @@ struct tvk_device {
    struct tvk_shader *fs_vacio;   /* para pipelines sin fragment shader (se compila la primera vez) */
    uint16_t null_tsc;   /* sampler por defecto (más cercano, recortar al borde) para unidades sin sampler */
    BITSET_DECLARE(tsc_used, TVK_TIC_COUNT);
+   BITSET_DECLARE(tsc_unnorm, TVK_TIC_COUNT);   /* samplers con unnormalizedCoordinates (bajo txc_lock) */
 };
 
 VK_DEFINE_HANDLE_CASTS(tvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -375,6 +376,7 @@ struct tvk_slot {
    uint8_t comp;           /* texturas: textureGather de este componente (0 = rojo / uso normal) */
    uint8_t ssbo;           /* texturas: SSBO de un shader gráfico, leído como textura de buffer R32UI */
    uint8_t global;         /* memoria global (bufferDeviceAddress): ranura g[] o unidad de textura de [0, 2 GiB) */
+   uint8_t smp_par;        /* texturas: unidad de sampler + 1 con la que se muestrea (0 ninguna, 0xff varias) */
 };
 
 /* Entrada o salida de un shader gráfico (como nv50_varying) */
@@ -488,6 +490,7 @@ struct tvk_image_view {
    struct vk_image_view vk;
    uint16_t tic;   /* entrada de la tabla de texturas (0 si no se muestrea) */
    uint16_t tic_comp[3];   /* textureGather de verde, azul, alfa: se crean al usarlas (0 = todavía no) */
+   uint16_t tic_unnorm;    /* sin NORMALIZED_COORDS, para samplers no normalizados (se crea al usarla) */
 };
 
 struct tvk_sampler {
@@ -511,6 +514,7 @@ void tvk_txc_free(struct tvk_device *dev, bool tsc, uint16_t id);
 extern const uint32_t tvk_tic_estarcido;
 uint16_t tvk_default_tsc(struct tvk_device *dev);
 uint16_t tvk_view_gather_tic(struct tvk_device *dev, struct tvk_image_view *view, unsigned comp);
+uint16_t tvk_view_unnorm_tic(struct tvk_device *dev, struct tvk_image_view *view);
 void tvk_storage_info(const struct tvk_descriptor *d, uint32_t global[5], uint32_t info[12]);
 unsigned tvk_format_storage(VkFormat format);
 unsigned tvk_storage_pipe_formats(enum pipe_format *out, unsigned max);

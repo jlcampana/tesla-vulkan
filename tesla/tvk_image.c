@@ -435,6 +435,7 @@ tvk_DestroyImageView(VkDevice device, VkImageView _view, const VkAllocationCallb
    tvk_txc_free(dev, false, view->tic);
    for (unsigned c = 0; c < 3; c++)
       tvk_txc_free(dev, false, view->tic_comp[c]);
+   tvk_txc_free(dev, false, view->tic_unnorm);
    vk_image_view_destroy(&dev->vk, pAllocator, &view->vk);
 }
 
@@ -461,6 +462,43 @@ tvk_view_gather_tic(struct tvk_device *dev, struct tvk_image_view *view, unsigne
       return view->tic;
    uint16_t prev = p_atomic_cmpxchg(&view->tic_comp[comp - 1], 0, id);
    if (prev) {   /* otro hilo llegó antes */
+      tvk_txc_free(dev, false, id);
+      return prev;
+   }
+   return id;
+}
+
+/* Coordenadas no normalizadas: en Tesla van en la TIC (G80_TIC_2_NORMALIZED_COORDS), no en el sampler (el bit de
+ * la TSC es de Kepler), así que con un sampler unnormalizedCoordinates se usa otra TIC de la vista sin él */
+uint16_t
+tvk_view_unnorm_tic(struct tvk_device *dev, struct tvk_image_view *view)
+{
+   uint16_t id = p_atomic_read(&view->tic_unnorm);
+   if (id)
+      return id;
+   uint32_t tic[8];
+   tvk_view_tic(view, tic);
+   tic[2] &= ~G80_TIC_2_NORMALIZED_COORDS;
+   /* como las RECT de GL: 2D sin mipmaps, con la dirección, el tamaño y el mosaico del nivel de la vista (Vulkan
+    * solo permite vistas 1D/2D de un nivel y una capa con estos samplers) */
+   const struct tvk_image *img = tvk_view_image(view);
+   if (!img->linear && (view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D || view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D)) {
+      const uint32_t lv = view->vk.base_mip_level;
+      const uint32_t tm0 = img->level[0].tile_mode, tm = img->level[lv].tile_mode;
+      const uint64_t addr = tvk_image_addr(img, lv, view->vk.base_array_layer);
+      tic[1] = addr;
+      tic[2] &= ~(G80_TIC_2_TEXTURE_TYPE__MASK | 0xff | ((tm0 & 0x0f0) << (22 - 4)) | ((tm0 & 0xf00) << (25 - 8)));
+      tic[2] |= G80_TIC_2_TEXTURE_TYPE_TWO_D_NO_MIPMAP | ((addr >> 32) & 0xff) | ((tm & 0x0f0) << (22 - 4)) |
+                ((tm & 0xf00) << (25 - 8));
+      tic[4] = (1u << 31) | u_minify(img->vk.extent.width, lv);
+      tic[5] = (u_minify(img->vk.extent.height, lv) & 0xffff) | (1 << 16);
+      tic[7] = 0;
+   }
+   id = tvk_txc_alloc(dev, false, tic);
+   if (!id)
+      return view->tic;
+   uint16_t prev = p_atomic_cmpxchg(&view->tic_unnorm, 0, id);
+   if (prev) {
       tvk_txc_free(dev, false, id);
       return prev;
    }
@@ -549,6 +587,12 @@ tvk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
       vk_sampler_destroy(&dev->vk, pAllocator, &smp->vk);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "tabla de samplers llena");
    }
+   simple_mtx_lock(&dev->txc_lock);
+   if (ci->unnormalizedCoordinates)
+      BITSET_SET(dev->tsc_unnorm, smp->tsc);
+   else
+      BITSET_CLEAR(dev->tsc_unnorm, smp->tsc);
+   simple_mtx_unlock(&dev->txc_lock);
    *pSampler = tvk_sampler_to_handle(smp);
    return VK_SUCCESS;
 }
