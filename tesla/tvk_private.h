@@ -421,6 +421,10 @@ struct tvk_gfx_prog {
    uint8_t so_num_attribs[4];
    uint8_t so_map_size;
    uint8_t so_map[128];
+   /* un solo buffer de Vulkan escrito: va intercalado en la ranura 0 del hardware; so_hw0 = su índice en Vulkan
+    * (el modo separado con buffers vacíos delante escribía donde no era) */
+   bool so_unico;
+   uint8_t so_hw0;
 };
 
 #define TVK_FP_PER_SAMPLE 1    /* lee gl_SampleID / gl_SamplePosition o interpola por muestra */
@@ -678,6 +682,8 @@ struct tvk_cmd_buffer {
          struct tvk_bo *bo[4];
          uint64_t addr[4];
          uint32_t size[4];
+         bool unico;      /* el programa del Begin escribe un solo buffer (so_unico) */
+         uint8_t hw0;     /* entonces, el buffer de Vulkan de la ranura 0 */
       } xfb;
    } gfx;
 };

@@ -452,3 +452,7 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   también baja los arrays compactos. clipping.user_defined *dynamic_index*: 64/64; clipping entero sin fallos.
 - EarlyFragmentTests + gl_FragDepth: la salida de profundidad pasa a shader_temp (se ignora, como pide la
   especificación). early_fragment: 22/22.
+- XFB con un solo buffer de Vulkan escrito que no es el 0 (xfb_buffer = 1): el modo separado con buffers vacíos
+  delante escribía desplazado. Ahora va intercalado en la ranura 0 del hardware (so_unico/so_hw0; Begin/End
+  traducen índices de Vulkan ↔ ranuras). transform_feedback (todo menos fuzz + 100 fuzz): 55545 Pass, 1 Fail.
+  Quedan 2 fuzz con structs anidados (random_vertex.nested_structs_instance_arrays.44, random_geometry...27).

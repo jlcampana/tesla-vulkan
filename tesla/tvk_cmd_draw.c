@@ -1432,19 +1432,23 @@ tvk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCo
 
    struct tvk_cmd_indirect ind = { .kind = TVK_IND_XFB };
    bool counters = false;
+   cmd->gfx.xfb.unico = so && so->so_unico;
+   cmd->gfx.xfb.hw0 = so ? so->so_hw0 : 0;
    for (unsigned b = 0; b < 4; b++) {
+      /* vb: el buffer de Vulkan de la ranura b del hardware (con uno solo, el suyo en la 0 y nada más) */
+      const unsigned vb = cmd->gfx.xfb.unico ? (b == 0 ? cmd->gfx.xfb.hw0 : 4) : b;
       p = tvk_cmd_mthd(cmd, S3D, NV50_3D_STRMOUT_ADDRESS_HIGH(b), 4);
-      if (!cmd->gfx.xfb.bo[b] || !so) {
+      if (vb >= 4 || !cmd->gfx.xfb.bo[vb] || !so) {
          p[0] = p[1] = p[2] = p[3] = 0;
          continue;
       }
-      tvk_cmd_ref_bo(cmd, cmd->gfx.xfb.bo[b], true);
-      p[0] = cmd->gfx.xfb.addr[b] >> 32;
-      p[1] = cmd->gfx.xfb.addr[b];
+      tvk_cmd_ref_bo(cmd, cmd->gfx.xfb.bo[vb], true);
+      p[0] = cmd->gfx.xfb.addr[vb] >> 32;
+      p[1] = cmd->gfx.xfb.addr[vb];
       p[2] = so->so_num_attribs[b];
-      p[3] = cmd->gfx.xfb.size[b];
-      const uint32_t k = b - firstCounterBuffer;
-      VkBuffer cb = pCounterBuffers && b >= firstCounterBuffer && k < counterBufferCount ? pCounterBuffers[k]
+      p[3] = cmd->gfx.xfb.size[vb];
+      const uint32_t k = vb - firstCounterBuffer;
+      VkBuffer cb = pCounterBuffers && vb >= firstCounterBuffer && k < counterBufferCount ? pCounterBuffers[k]
                                                                                        : VK_NULL_HANDLE;
       VK_FROM_HANDLE(tvk_buffer, cbuf, cb);
       if (cbuf && cbuf->mem) {
@@ -1477,7 +1481,9 @@ tvk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCoun
    tvk_cmd_serialize(cmd);
    for (uint32_t k = 0; pCounterBuffers && k < counterBufferCount; k++) {
       VK_FROM_HANDLE(tvk_buffer, cbuf, pCounterBuffers[k]);
-      const unsigned b = firstCounterBuffer + k;
+      const unsigned vb = firstCounterBuffer + k;
+      /* la ranura del hardware de ese buffer de Vulkan (con uno solo, la 0) */
+      const unsigned b = !cmd->gfx.xfb.unico ? vb : vb == cmd->gfx.xfb.hw0 ? 0 : 4;
       struct tvk_bo *bo;
       uint32_t off;
       void *map;

@@ -1628,14 +1628,16 @@ tvk_xfb_state(struct tvk_gfx_prog *prog, const nir_xfb_info *xfb, const struct n
       return;
    unsigned base[4] = { 0 }, nb = util_last_bit(xfb->buffers_written);
    memset(prog->so_map, 0xff, sizeof(prog->so_map));
-   if (nb == 1) {
+   prog->so_unico = util_bitcount(xfb->buffers_written) == 1;
+   prog->so_hw0 = prog->so_unico ? ffs(xfb->buffers_written) - 1 : 0;
+   if (prog->so_unico) {
       for (unsigned i = 0; i < xfb->output_count; i++) {
          const nir_xfb_output_info *o = &xfb->outputs[i];
          const unsigned end = o->offset / 4 - o->component_offset + util_last_bit(o->component_mask);
          prog->so_num_attribs[0] = MAX2(prog->so_num_attribs[0], end);
       }
       prog->so_ctrl = NV50_3D_STRMOUT_BUFFERS_CTRL_INTERLEAVED |
-                      (MIN2(xfb->buffers[0].stride, NV50_3D_STRMOUT_BUFFERS_CTRL_STRIDE__MAX - 4)
+                      (MIN2(xfb->buffers[prog->so_hw0].stride, NV50_3D_STRMOUT_BUFFERS_CTRL_STRIDE__MAX - 4)
                        << NV50_3D_STRMOUT_BUFFERS_CTRL_STRIDE__SHIFT);
    } else {
       for (unsigned b = 0; b < nb; b++)
@@ -1660,7 +1662,7 @@ tvk_xfb_state(struct tvk_gfx_prog *prog, const nir_xfb_info *xfb, const struct n
          continue;
       }
       u_foreach_bit(c, o->component_mask) {
-         const unsigned at = base[o->buffer] + o->offset / 4 - o->component_offset + c;
+         const unsigned at = base[prog->so_unico ? 0 : o->buffer] + o->offset / 4 - o->component_offset + c;
          if (at < prog->so_map_size && (po->out[r].mask & (1 << c)))
             prog->so_map[at] = po->out[r].slot[c];
       }
