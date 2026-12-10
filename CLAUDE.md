@@ -90,6 +90,9 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   unidad (`tvk_slot.comp`) y al enlazar va la TIC de la vista con ese componente en X (`tvk_view_gather_tic`, creada
   la primera vez; el descriptor guarda la vista). Visto una vez (no reproducido en 23 pasadas): `consultas` sin dibujar nada,
   oclusión 0, justo después de desplegar.
-  Falta: DrawIndirectCount, storage images,
+  dualSrcBlend sin cambios en el driver (el codegen pone el índice 1 en COLOR1; prueba doble_fuente).
+  VK_KHR_draw_indirect_count: como los indirectos, con `count_bo` leído por la CPU al enviar (pruebas ind_cuenta,
+  ind_cuenta_idx).
+  Falta: storage images,
   multimuestreo, distancias de recorte, caché de shaders.
 

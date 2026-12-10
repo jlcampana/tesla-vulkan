@@ -11,6 +11,7 @@
  *   puntos          puntos de 8 píxeles (gl_PointSize) con gl_PointCoord
  *   recorte         gl_ClipDistance quita la mitad izquierda
  *   eliminacion     gl_CullDistance negativa en los tres vértices quita el triángulo
+ *   doble_fuente    mezcla con SRC1_COLOR (segunda salida del fragment shader)
  * Uso: VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./estado [prueba] */
 #include <vulkan/vulkan.h>
 
@@ -20,6 +21,7 @@
 #include "est_pto_vert.spv.h"
 #include "est_pto_frag.spv.h"
 #include "est_clip_vert.spv.h"
+#include "est_dual_frag.spv.h"
 
 #define L 64
 
@@ -475,13 +477,32 @@ p_recorte(bool elimina)
                     px[0][32 * L + 50] == 0xff00ffff, d);
 }
 
+static int
+p_doble_fuente(void)
+{
+   const struct vtx v[] = CUAD(0.5, 0.4, 0.4, 0.4, 1);
+   struct pasada p = { .c = { .top = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .pl = pl_vacio,
+      .fs = est_dual_frag, .fs_tam = sizeof(est_dual_frag),
+      .bl = { { .blendEnable = true, .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+                .dstColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR, .colorBlendOp = VK_BLEND_OP_ADD,
+                .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+                .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = 0xf } } },
+      .v = v, .nv = 3 };
+   const float cc[4] = { 0.2, 0.2, 0.2, 0.2 };
+   dibujar(1, false, 1, cc, &p, 1, VK_NULL_HANDLE);
+   /* 0.4 + 0.2 × (1, 0.5, 0) */
+   char d[64];
+   snprintf(d, sizeof(d), "%08x, quería ff668099", px[0][32 * L + 32]);
+   return resultado("doble_fuente", cerca(px[0][32 * L + 32], 0xff668099, 1), d);
+}
+
 int
 main(int argc, char **argv)
 {
    VkPhysicalDeviceFeatures f = {
       .independentBlend = true, .fillModeNonSolid = true, .depthClamp = true, .depthBiasClamp = true,
       .wideLines = true, .logicOp = true, .depthBounds = true, .samplerAnisotropy = true, .largePoints = true,
-      .shaderClipDistance = true, .shaderCullDistance = true,
+      .shaderClipDistance = true, .shaderCullDistance = true, .dualSrcBlend = true,
    };
    iniciar(&f);
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
@@ -502,6 +523,7 @@ main(int argc, char **argv)
    if (SI("puntos")) fallos += p_puntos();
    if (SI("recorte")) fallos += p_recorte(false);
    if (SI("eliminacion")) fallos += p_recorte(true);
+   if (SI("doble_fuente")) fallos += p_doble_fuente();
 
    vkDestroyPipelineLayout(dev, pl_vacio, NULL);
    acabar();

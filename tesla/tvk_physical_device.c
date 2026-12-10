@@ -61,6 +61,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_get_memory_requirements2 = true,
       .KHR_bind_memory2 = true,
       .KHR_maintenance1 = true,
+      .KHR_draw_indirect_count = true,    /* triangulo: ind_cuenta, ind_cuenta_idx */
       .KHR_external_memory = true,
       .KHR_external_memory_fd = true,
       .EXT_external_memory_dma_buf = true,
@@ -91,6 +92,7 @@ tvk_get_device_features(struct vk_features *f)
       .shaderClipDistance = true,         /* estado: recorte */
       .shaderCullDistance = true,         /* estado: eliminacion */
       .imageCubeArray = true,             /* triangulo: cubo_array */
+      .dualSrcBlend = true,               /* estado: doble_fuente */
       .shaderImageGatherExtended = true,  /* triangulo: gather (desplazamiento calculado) */
       .occlusionQueryPrecise = true,      /* triangulo: consultas (cuenta exacta) */
    };

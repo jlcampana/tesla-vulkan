@@ -575,7 +575,9 @@ struct tvk_cmd_indirect {
    struct tvk_draw draw;     /* plantilla: primitiva e índices */
    struct tvk_bo *bo;        /* argumentos */
    uint64_t offset;
-   uint32_t count, stride;
+   uint32_t count, stride;   /* con count_bo, count es el máximo */
+   struct tvk_bo *count_bo;  /* DrawIndirectCount: el número de draws está en memoria */
+   uint64_t count_offset;
 };
 
 void tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d);

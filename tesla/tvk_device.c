@@ -198,7 +198,19 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    }
    util_dynarray_init(&tmp->cmds, NULL);
    util_dynarray_init(&tmp->ibs, NULL);
-   for (uint32_t k = 0; k < ind->count; k++) {
+   uint32_t count = ind->count;
+   if (ind->count_bo) {
+      struct tvk_bo *cbo = ind->count_bo;
+      bool cmapped = cbo->map != NULL;
+      if (!cmapped && (ret = tvk_bo_map(dev->fd, cbo))) {
+         free(tmp);
+         goto out;
+      }
+      count = MIN2(count, *(const uint32_t *)((const char *)cbo->map + ind->count_offset));
+      if (!cmapped)
+         tvk_bo_unmap(cbo);
+   }
+   for (uint32_t k = 0; k < count; k++) {
       const uint32_t *a = (const uint32_t *)((const char *)bo->map + ind->offset + (uint64_t)k * ind->stride);
       if (ind->dispatch) {
          tvk_emit_dispatch(tmp, a[0], a[1], a[2]);

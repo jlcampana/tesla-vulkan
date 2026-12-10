@@ -948,10 +948,12 @@ tvk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t 
 
 static void
 tvk_draw_indirect(struct tvk_cmd_buffer *cmd, VkBuffer _buffer, VkDeviceSize offset,
-                  uint32_t drawCount, uint32_t stride, bool indexed)
+                  uint32_t drawCount, uint32_t stride, bool indexed, VkBuffer _count, VkDeviceSize count_offset)
 {
    VK_FROM_HANDLE(tvk_buffer, buf, _buffer);
-   if (!drawCount || !buf->mem || (indexed && !cmd->gfx.ib.bo) || !tvk_flush_gfx(cmd))
+   VK_FROM_HANDLE(tvk_buffer, cbuf, _count);
+   if (!drawCount || !buf->mem || (cbuf && !cbuf->mem) || (indexed && !cmd->gfx.ib.bo) ||
+       !tvk_flush_gfx(cmd))
       return;
    struct tvk_cmd_indirect ind = {
       .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
@@ -962,6 +964,11 @@ tvk_draw_indirect(struct tvk_cmd_buffer *cmd, VkBuffer _buffer, VkDeviceSize off
       .count = drawCount,
       .stride = stride,
    };
+   if (cbuf) {
+      ind.count_bo = &cbuf->mem->bo;
+      ind.count_offset = cbuf->offset + count_offset;
+      tvk_cmd_ref_bo(cmd, ind.count_bo, false);
+   }
    if (indexed)
       tvk_index_draw(cmd, &ind.draw);
    tvk_cmd_ref_bo(cmd, ind.bo, false);
@@ -973,7 +980,7 @@ tvk_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize
                     uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
-   tvk_draw_indirect(cmd, buffer, offset, drawCount, stride, false);
+   tvk_draw_indirect(cmd, buffer, offset, drawCount, stride, false, VK_NULL_HANDLE, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -981,5 +988,23 @@ tvk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDev
                            uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
-   tvk_draw_indirect(cmd, buffer, offset, drawCount, stride, true);
+   tvk_draw_indirect(cmd, buffer, offset, drawCount, stride, true, VK_NULL_HANDLE, 0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+                         VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+                         uint32_t stride)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   tvk_draw_indirect(cmd, buffer, offset, maxDrawCount, stride, false, countBuffer, countBufferOffset);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+                                VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+                                uint32_t stride)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   tvk_draw_indirect(cmd, buffer, offset, maxDrawCount, stride, true, countBuffer, countBufferOffset);
 }

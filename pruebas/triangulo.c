@@ -41,6 +41,8 @@
 #define FMT VK_FORMAT_B8G8R8A8_UNORM
 
 static VkDevice dev;
+static PFN_vkCmdDrawIndirectCountKHR draw_indirect_count;
+static PFN_vkCmdDrawIndexedIndirectCountKHR draw_indexed_indirect_count;
 static VkQueue q;
 static VkPhysicalDeviceMemoryProperties mp;
 static VkCommandPool pool;
@@ -793,9 +795,12 @@ p_instancias(const char *nombre, int modo)
    memcpy(vb.p, colores, sizeof(colores));
    const uint16_t ind16[6] = { 0, 1, 2, 3, 4, 5 };
    memcpy(ib.p, ind16, sizeof(ind16));
-   /* VkDrawIndirectCommand {6, 2, 6, 1} y VkDrawIndexedIndirectCommand {6, 2, 0, 6, 1} */
-   const uint32_t args[] = { 6, 2, 6, 1, 0, 0, 0, 0, 6, 2, 0, 6, 1 };
+   /* VkDrawIndirectCommand {6, 2, 6, 1} y VkDrawIndexedIndirectCommand {6, 2, 0, 6, 1}; detrás de cada uno
+    * otro que pinta la columna 3 (instancia 3), solo para DrawIndirectCount; las cuentas en 128 (1) y 132 (2) */
+   const uint32_t args[] = { 6, 2, 6, 1, 6, 1, 6, 3, 6, 2, 0, 6, 1, 6, 1, 0, 6, 3 };
    memcpy(ind.p, args, sizeof(args));
+   ((uint32_t *)ind.p)[32] = 1;
+   ((uint32_t *)ind.p)[33] = 2;
 
    VkPipelineLayout pl;
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
@@ -815,6 +820,8 @@ p_instancias(const char *nombre, int modo)
    case 1: vkCmdDrawIndexed(cb, 6, 2, 0, 6, 1); break;
    case 2: vkCmdDrawIndirect(cb, ind.b, 0, 1, 16); break;
    case 3: vkCmdDrawIndexedIndirect(cb, ind.b, 32, 1, 20); break;
+   case 4: draw_indirect_count(cb, ind.b, 0, ind.b, 128, 2, 16); break;          /* cuenta 1: solo el primero */
+   case 5: draw_indexed_indirect_count(cb, ind.b, 32, ind.b, 132, 3, 20); break;  /* cuenta 2 */
    }
    vkCmdEndRenderPass(cb);
    leer(cb, c.i, &out);
@@ -822,7 +829,7 @@ p_instancias(const char *nombre, int modo)
 
    /* columnas de 16 px: 0 negra, 1 roja (instancia 1), 2 verde (instancia 2), 3 negra */
    const struct pixel ps[] = { { 8, 32, 0xff000000, 0 }, { 24, 32, 0xffff0000, 0 },
-                               { 40, 32, 0xff00ff00, 0 }, { 56, 32, 0xff000000, 0 } };
+                               { 40, 32, 0xff00ff00, 0 }, { 56, 32, modo == 5 ? 0xff0000ff : 0xff000000, 0 } };
    int r = comprobar(nombre, out.p, ps, 4);
    vkDestroyPipeline(dev, p, NULL);
    vkDestroyFramebuffer(dev, fb, NULL);
@@ -1041,8 +1048,13 @@ main(int argc, char **argv)
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio },
         .pEnabledFeatures = &(VkPhysicalDeviceFeatures){ .imageCubeArray = true,
-                                                         .shaderImageGatherExtended = true } },
+                                                         .shaderImageGatherExtended = true },
+        .enabledExtensionCount = 1,
+        .ppEnabledExtensionNames = (const char *[]){ VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME } },
         NULL, &dev));
+   draw_indirect_count = (PFN_vkCmdDrawIndirectCountKHR)vkGetDeviceProcAddr(dev, "vkCmdDrawIndirectCountKHR");
+   draw_indexed_indirect_count =
+      (PFN_vkCmdDrawIndexedIndirectCountKHR)vkGetDeviceProcAddr(dev, "vkCmdDrawIndexedIndirectCountKHR");
    vkGetDeviceQueue(dev, 0, 0, &q);
    MIRA(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO },
         NULL, &pool));
@@ -1067,6 +1079,8 @@ main(int argc, char **argv)
    if (SI("inst_indices")) fallos += p_instancias("inst_indices", 1);
    if (SI("indirecto")) fallos += p_instancias("indirecto", 2);
    if (SI("indirecto_idx")) fallos += p_instancias("indirecto_idx", 3);
+   if (SI("ind_cuenta")) fallos += p_instancias("ind_cuenta", 4);
+   if (SI("ind_cuenta_idx")) fallos += p_instancias("ind_cuenta_idx", 5);
    if (SI("mezcla")) fallos += p_geometria("mezcla");
    if (SI("plantilla")) fallos += p_geometria("plantilla");
    if (SI("consultas")) fallos += p_geometria("consultas");
