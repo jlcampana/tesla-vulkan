@@ -166,4 +166,6 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   los juegos se leen al grabar, así que reescribirlo no cambia los draws anteriores); prueba v11 `push`.
   vertex_attribute_divisor: el divisor ya venía del runtime; el 0 se escribe como UINT32_MAX (prueba extensiones
   `divisor`).
+  sampler_mirror_clamp_to_edge: el TSC ya tenía MIRROR_ONCE_CLAMP_TO_EDGE; solo faltaba anunciarlo (prueba estado
+  `espejo`).
 

@@ -8,6 +8,7 @@
  *   logic_op        XOR con lo que había
  *   depth_bounds    la profundidad guardada (0.5) dentro o fuera de los límites
  *   anisotropia     sampler con anisotropía 16 sobre una textura de un color
+ *   espejo          VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE (VK_KHR_sampler_mirror_clamp_to_edge)
  *   puntos          puntos de 8 píxeles (gl_PointSize) con gl_PointCoord
  *   recorte         gl_ClipDistance quita la mitad izquierda
  *   eliminacion     gl_CullDistance negativa en los tres vértices quita el triángulo
@@ -385,13 +386,13 @@ p_depth_bounds(void)
    return mal;
 }
 
-static int
-p_anisotropia(void)
+/* Dibuja la pantalla con est_tex.frag: textura de 16×16 con datos[], sampler si, coordenadas en v[].r,g */
+static void
+muestrear(const uint32_t *datos, const VkSamplerCreateInfo *si, const struct vtx v[3])
 {
    struct img t = imagen_wh(FMT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 16, 16);
    struct buf sube = buffer(16 * 16 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-   for (int i = 0; i < 16 * 16; i++)
-      ((uint32_t *)sube.p)[i] = 0xff336699;
+   memcpy(sube.p, datos, 16 * 16 * 4);
    VkCommandBuffer cb = empezar();
    barrera(cb, t.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
    vkCmdCopyBufferToImage(cb, sube.b, t.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){
@@ -400,10 +401,7 @@ p_anisotropia(void)
    terminar(cb);
 
    VkSampler smp;
-   MIRA(vkCreateSampler(dev, &(VkSamplerCreateInfo){ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
-        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, .anisotropyEnable = true, .maxAnisotropy = 16,
-        .maxLod = 1 }, NULL, &smp));
+   MIRA(vkCreateSampler(dev, si, NULL, &smp));
    VkDescriptorSetLayout dsl;
    MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1,
@@ -427,16 +425,9 @@ p_anisotropia(void)
                           .pImageInfo = &(VkDescriptorImageInfo){ smp, t.v,
                                                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } },
                           0, NULL);
-   /* un suelo muy inclinado: coordenadas que cambian mucho más en y que en x */
-   const struct vtx v[] = { { -1, -1, 0.5, 0, 0, 0, 1 }, { 3, -1, 0.5, 8, 0, 0, 1 }, { -1, 3, 0.5, 0, 40, 0, 1 } };
    struct pasada p = { .c = { .top = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .pl = pl, .fs = est_tex_frag,
                               .fs_tam = sizeof(est_tex_frag) }, .v = v, .nv = 3 };
    dibujar(1, false, 1, negro, &p, 1, ds);
-   int malos = 0;
-   for (int i = 0; i < L * L; i++)
-      malos += !cerca(px[0][i], 0xff336699, 1);
-   char d[64];
-   snprintf(d, sizeof(d), "%d píxeles distintos de ff336699 (p. ej. %08x)", malos, px[0][0]);
 
    vkDestroyDescriptorPool(dev, dp, NULL);
    vkDestroyPipelineLayout(dev, pl, NULL);
@@ -444,7 +435,58 @@ p_anisotropia(void)
    vkDestroySampler(dev, smp, NULL);
    buffer_fin(&sube);
    imagen_fin(&t);
+}
+
+static int
+p_anisotropia(void)
+{
+   uint32_t datos[16 * 16];
+   for (int i = 0; i < 16 * 16; i++)
+      datos[i] = 0xff336699;
+   /* un suelo muy inclinado: coordenadas que cambian mucho más en y que en x */
+   const struct vtx v[] = { { -1, -1, 0.5, 0, 0, 0, 1 }, { 3, -1, 0.5, 8, 0, 0, 1 }, { -1, 3, 0.5, 0, 40, 0, 1 } };
+   muestrear(datos, &(VkSamplerCreateInfo){ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+             .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+             .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, .anisotropyEnable = true, .maxAnisotropy = 16,
+             .maxLod = 1 }, v);
+   int malos = 0;
+   for (int i = 0; i < L * L; i++)
+      malos += !cerca(px[0][i], 0xff336699, 1);
+   char d[64];
+   snprintf(d, sizeof(d), "%d píxeles distintos de ff336699 (p. ej. %08x)", malos, px[0][0]);
    return resultado("anisotropia", malos == 0, d);
+}
+
+/* VK_KHR_sampler_mirror_clamp_to_edge: textura mitad roja (u < 0.5) y mitad verde, u de -2 a 2 a lo
+ * ancho de la pantalla. Espejo una vez y luego borde: |u| < 0.5 rojo, el resto verde (REPEAT o
+ * CLAMP_TO_EDGE dan otro dibujo) */
+static int
+p_espejo(void)
+{
+   uint32_t datos[16 * 16];
+   for (int i = 0; i < 16 * 16; i++)
+      datos[i] = (i % 16) < 8 ? 0xff0000ff : 0xff00ff00;
+   /* u = 2·x en espacio de recorte */
+   const struct vtx v[] = { { -1, -1, 0.5, -2, 0.5, 0, 1 }, { 3, -1, 0.5, 6, 0.5, 0, 1 },
+                            { -1, 3, 0.5, -2, 0.5, 0, 1 } };
+   muestrear(datos, &(VkSamplerCreateInfo){ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+             .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+             .addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE,
+             .addressModeV = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE,
+             .addressModeW = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE }, v);
+   int malos = 0;
+   for (int y = 0; y < L; y++)
+      for (int x = 0; x < L; x++) {
+         float u = fabsf(2 * (-1 + (x + 0.5f) / (L / 2)));
+         if (fabsf(u - 0.5f) < 0.1f)
+            continue;   /* frontera entre texels */
+         uint32_t esp = u < 0.5f ? 0xff0000ff : 0xff00ff00;
+         malos += px[0][y * L + x] != esp;
+      }
+   char d[96];
+   snprintf(d, sizeof(d), "%d píxeles mal (fila 0: %08x %08x %08x %08x)", malos, px[0][4], px[0][20],
+            px[0][44], px[0][60]);
+   return resultado("espejo", malos == 0, d);
 }
 
 static int
@@ -545,6 +587,9 @@ main(int argc, char **argv)
       .wideLines = true, .logicOp = true, .depthBounds = true, .samplerAnisotropy = true, .largePoints = true,
       .shaderClipDistance = true, .shaderCullDistance = true, .dualSrcBlend = true,
    };
+   static const char *const ext[] = { "VK_KHR_sampler_mirror_clamp_to_edge" };
+   ext_dispositivo = ext;
+   n_ext_dispositivo = 1;
    iniciar(&f);
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl_vacio));
@@ -561,6 +606,7 @@ main(int argc, char **argv)
    if (SI("logic_op")) fallos += p_logic_op();
    if (SI("depth_bounds")) fallos += p_depth_bounds();
    if (SI("anisotropia")) fallos += p_anisotropia();
+   if (SI("espejo")) fallos += p_espejo();
    if (SI("puntos")) fallos += p_puntos();
    if (SI("recorte")) fallos += p_recorte(false);
    if (SI("eliminacion")) fallos += p_recorte(true);

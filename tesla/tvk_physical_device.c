@@ -77,6 +77,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_maintenance3 = true,
       .KHR_multiview = true,
       .KHR_relaxed_block_layout = true,
+      .KHR_sampler_mirror_clamp_to_edge = true, /* estado: espejo */
       .KHR_shader_draw_parameters = true,
       .KHR_storage_buffer_storage_class = true,
       .KHR_variable_pointers = true,      /* sin las features: solo la extensión */
@@ -146,6 +147,7 @@ tvk_get_device_features(struct vk_features *f)
       .extendedDynamicState = true,       /* dinamico */
       .extendedDynamicState2 = true,      /* dinamico: descarte, reinicio */
       .timelineSemaphore = true,          /* timeline */
+      .samplerMirrorClampToEdge = true,   /* estado: espejo */
       .hostQueryReset = true,             /* reset */
       .indexTypeUint8 = true,             /* u8 */
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */
