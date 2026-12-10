@@ -564,6 +564,20 @@ tvk_tex_gather_comp(struct tvk_shader *sh, nir_tex_instr *tex)
       sh->tex[sh->tex_count++] = slot;
    if (u < sh->tex_count) {
       tex->texture_index = u;
+      /* y su propia unidad de sampler: el borde va en la TSC y para el gather tiene que llevar ese componente en X
+       * (tvk_borde_gather), distinto del de los accesos normales con el mismo sampler */
+      if (tex->sampler_index < sh->smp_count) {
+         struct tvk_slot s2 = sh->smp[tex->sampler_index];
+         s2.comp = tex->component;
+         unsigned v;
+         for (v = 0; v < sh->smp_count; v++)
+            if (sh->smp[v].set == s2.set && sh->smp[v].desc_index == s2.desc_index && sh->smp[v].comp == s2.comp)
+               break;
+         if (v == sh->smp_count && sh->smp_count < TVK_MAX_TEXTURES)
+            sh->smp[sh->smp_count++] = s2;
+         if (v < sh->smp_count)
+            tex->sampler_index = v;
+      }
       tex->component = 0;
    }
 }
@@ -628,14 +642,15 @@ tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
    }
    tex->texture_index = d.t.unit;
    tex->sampler_index = d.s.unit;
-   /* con qué sampler se usa la textura (coordenadas no normalizadas: otra TIC al enlazar) */
-   if (idx >= 0 && !d.t.dyn && !d.s.dyn && d.t.unit < map->sh->tex_count) {
-      uint8_t *par = &map->sh->tex[d.t.unit].smp_par;
-      *par = !*par || *par == d.s.unit + 1 ? d.s.unit + 1 : 0xff;
-   }
-
    if (!d.t.dyn && !d.s.dyn) {
       tvk_tex_gather_comp(map->sh, tex);
+      /* con qué sampler se usa la unidad final (coordenadas no normalizadas y color de borde según la vista: se
+       * eligen TIC y TSC al enlazar) */
+      if (idx >= 0 && tex->texture_index < map->sh->tex_count) {
+         uint8_t *par = &map->sh->tex[tex->texture_index].smp_par;
+         const unsigned su = tex->sampler_index;
+         *par = !*par || *par == su + 1 ? su + 1 : 0xff;
+      }
       return true;
    }
    b->cursor = nir_before_instr(&tex->instr);

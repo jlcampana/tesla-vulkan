@@ -370,3 +370,15 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   varias) y `dev->tsc_unnorm` marca los samplers no normalizados; al enlazar, con uno de esos va
   `tvk_view_unnorm_tic`: sin NORMALIZED_COORDS y **como RECT de GL** (TWO_D_NO_MIPMAP con la dirección, el tamaño y
   el mosaico del nivel de la vista; solo quitar el bit no hacía nada). CTS pipeline.sampler: 23 arreglados.
+- Muestrear profundidad da (D, 0, 0, 1) (antes (D, D, D, 1) como en GL): todos los casos de pipeline.sampler con
+  formatos de profundidad fallaban.
+- Color de borde según la vista (como PIPE_QUIRK_TEXTURE_BORDER_COLOR_SWIZZLE_NV50 de GL). Visto en el hardware con
+  bordes de prueba: sin gather devuelve el borde XYZW **sin reordenar** (solo aplica las fuentes ZERO/ONE de la TIC);
+  textureGather devuelve siempre borde.x; en texturas enteras el componente del borde sale 0 (ni en crudo ni como
+  float: sin arreglo, ~500 casos de border_swizzle con enteros). Cada vista guarda `borde_clave` (de dónde sale cada
+  salida: 0, 1 o R..A del borde, tras el swizzle y con 0/1 donde el formato no tiene componente) y cada sampler con
+  CLAMP_TO_BORDER crea TSC variantes por clave (`tvk_sampler_tsc_borde`, hasta 8; `dev->tsc_smp` entrada →
+  sampler). Al enlazar, cada unidad de sampler toma la clave de la unidad de textura con la que va (`smp_par`, que
+  ahora se apunta en la unidad final, tras el gather). Los gather de un componente ≠ 0 tienen también su propia unidad
+  de sampler (borde con ese componente en X, `tvk_borde_gather`). CTS border_swizzle (1/8): 2507 bien, 533 mal (todo
+  enteros salvo 1).

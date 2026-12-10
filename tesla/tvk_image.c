@@ -398,6 +398,58 @@ tvk_view_tic(const struct tvk_image_view *view, uint32_t tic[8])
    tic[7] = (last << 4) | first;
 }
 
+/* Color de borde de una vista: para cada salida RGBA, de dónde sale (0 cero, 1 uno, 2..5 el componente R..A del
+ * borde) tras el swizzle de la vista, con 0/1 en los componentes que el formato no tiene (como st_translate_color +
+ * util_format_apply_color_swizzle del GL de nv50, PIPE_QUIRK_TEXTURE_BORDER_COLOR_SWIZZLE_NV50). 0 si queda como el
+ * borde tal cual. Visto en el hardware: sin gather da el borde XYZW sin reordenar (solo aplica las fuentes ZERO/ONE
+ * de la TIC); el gather da siempre borde.x; en texturas enteras el componente del borde sale 0 (ni en crudo ni como
+ * float: sin arreglo). */
+static uint16_t
+tvk_borde_clave(const struct tvk_image_view *view)
+{
+   const bool estarcido = view->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT;
+   const enum pipe_format pf = vk_format_to_pipe_format(view->vk.format);
+   const struct util_format_description *desc = util_format_description(pf);
+   bool tiene[4];
+   for (unsigned c = 0; c < 4; c++)
+      tiene[c] = estarcido ? c == 0 : desc && desc->swizzle[c] <= PIPE_SWIZZLE_W;
+   const VkComponentSwizzle sw[4] = { view->vk.swizzle.r, view->vk.swizzle.g, view->vk.swizzle.b,
+                                      view->vk.swizzle.a };
+   uint16_t clave = 0;
+   bool tal_cual = true;
+   for (unsigned i = 0; i < 4; i++) {
+      unsigned sel;
+      switch (sw[i]) {
+      case VK_COMPONENT_SWIZZLE_ZERO: sel = 0; break;
+      case VK_COMPONENT_SWIZZLE_ONE: sel = 1; break;
+      case VK_COMPONENT_SWIZZLE_R: case VK_COMPONENT_SWIZZLE_G:
+      case VK_COMPONENT_SWIZZLE_B: case VK_COMPONENT_SWIZZLE_A: {
+         const unsigned c = sw[i] - VK_COMPONENT_SWIZZLE_R;
+         sel = tiene[c] ? 2 + c : c == 3 ? 1 : 0;
+         break;
+      }
+      default:
+         sel = tiene[i] ? 2 + i : i == 3 ? 1 : 0;
+         break;
+      }
+      tal_cual &= sel == 2 + i;
+      clave |= sel << (3 * i);
+   }
+   return tal_cual ? 0 : clave;
+}
+
+/* textureGather de un componente: la TIC lleva su fuente en X, así que el borde también */
+uint16_t
+tvk_borde_gather(uint16_t clave, unsigned comp)
+{
+   if (!comp)
+      return clave;
+   if (!clave)
+      clave = (2 << 0) | (3 << 3) | (4 << 6) | (5 << 9);   /* tal cual */
+   const unsigned sel = (clave >> (3 * comp)) & 7;
+   return (clave & ~7u) | sel;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 tvk_CreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator, VkImageView *pView)
@@ -416,6 +468,7 @@ tvk_CreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
       uint32_t tic[8];
       tvk_view_tic(view, tic);
       view->tic = tvk_txc_alloc(dev, false, tic);
+      view->borde_clave = tvk_borde_clave(view);
       if (!view->tic) {
          vk_image_view_destroy(&dev->vk, pAllocator, &view->vk);
          return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "tabla de texturas llena");
@@ -519,13 +572,6 @@ tvk_wrap(VkSamplerAddressMode m)
    }
 }
 
-static inline uint32_t
-tvk_fui(float f)
-{
-   union { float f; uint32_t u; } x = { .f = f };
-   return x.u;
-}
-
 /* Para las unidades de textura sin sampler (texel buffers, texelFetch): el hardware quiere uno válido */
 uint16_t
 tvk_default_tsc(struct tvk_device *dev)
@@ -537,6 +583,63 @@ tvk_default_tsc(struct tvk_device *dev)
       0, 0, 0, 0, 0, 0,
    };
    return tvk_txc_alloc(dev, true, tsc);
+}
+
+/* Color de borde en la TSC: bytes sRGB (palabras 2 y 3) y los 4 valores crudos (float o entero) */
+static void
+tvk_tsc_borde(uint32_t tsc[8], const uint32_t bc[4])
+{
+   float f[4];
+   memcpy(f, bc, sizeof(f));
+   tsc[2] = (tsc[2] & 0x00ffffff) | (uint32_t)util_format_linear_float_to_srgb_8unorm(f[0]) << 24;
+   tsc[3] = ((uint32_t)util_format_linear_float_to_srgb_8unorm(f[1]) << 12) |
+            ((uint32_t)util_format_linear_float_to_srgb_8unorm(f[2]) << 20);
+   for (unsigned i = 0; i < 4; i++)
+      tsc[4 + i] = bc[i];
+}
+
+/* TSC del sampler de la entrada tsc con el borde recolocado según la clave de la vista (tvk_borde_clave) */
+uint16_t
+tvk_sampler_tsc_borde(struct tvk_device *dev, uint16_t tsc, uint16_t clave)
+{
+   if (!clave || !tsc)
+      return tsc;
+   uint16_t id = tsc;
+   simple_mtx_lock(&dev->txc_lock);
+   struct tvk_sampler *smp = dev->tsc_smp[tsc];
+   if (smp && smp->borde) {
+      unsigned i;
+      for (i = 0; i < smp->nvar && smp->var[i].clave != clave; i++)
+         ;
+      if (i < smp->nvar) {
+         id = smp->var[i].tsc;
+      } else if (smp->nvar < ARRAY_SIZE(smp->var)) {
+         const uint32_t *bc = smp->vk.border_color_value.uint32;
+         uint32_t b[4], w[8];
+         for (unsigned c = 0; c < 4; c++) {
+            const unsigned sel = (clave >> (3 * c)) & 7;
+            /* los unos y ceros los pone la TIC (ONE_INT/ONE_FLOAT): aquí da igual el valor */
+            b[c] = sel == 0 ? 0 : sel == 1 ? 0x3f800000 : bc[sel - 2];
+         }
+
+         memcpy(w, smp->words, sizeof(w));
+         tvk_tsc_borde(w, b);
+         simple_mtx_unlock(&dev->txc_lock);
+         uint16_t n = tvk_txc_alloc(dev, true, w);
+         simple_mtx_lock(&dev->txc_lock);
+         if (n && dev->tsc_smp[tsc] == smp && smp->nvar < ARRAY_SIZE(smp->var)) {
+            smp->var[smp->nvar].clave = clave;
+            smp->var[smp->nvar++].tsc = n;
+            id = n;
+         } else if (n) {
+            simple_mtx_unlock(&dev->txc_lock);
+            tvk_txc_free(dev, true, n);
+            return tsc;
+         }
+      }
+   }
+   simple_mtx_unlock(&dev->txc_lock);
+   return id;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -575,12 +678,11 @@ tvk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
    float minl = CLAMP(ci->minLod, 0.0f, 15.0f), maxl = CLAMP(ci->maxLod, 0.0f, 15.0f);
    tsc[2] = (((int)(maxl * 256.0f) & 0xfff) << 12) | ((int)(minl * 256.0f) & 0xfff);
 
-   const float *bc = smp->vk.border_color_value.float32;
-   tsc[2] |= (uint32_t)util_format_linear_float_to_srgb_8unorm(bc[0]) << 24;
-   tsc[3] = ((uint32_t)util_format_linear_float_to_srgb_8unorm(bc[1]) << 12) |
-            ((uint32_t)util_format_linear_float_to_srgb_8unorm(bc[2]) << 20);
-   for (unsigned i = 0; i < 4; i++)
-      tsc[4 + i] = tvk_fui(bc[i]);
+   tvk_tsc_borde(tsc, smp->vk.border_color_value.uint32);
+   memcpy(smp->words, tsc, sizeof(tsc));
+   smp->borde = ci->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+                ci->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+                ci->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
 
    smp->tsc = tvk_txc_alloc(dev, true, tsc);
    if (!smp->tsc) {
@@ -588,6 +690,7 @@ tvk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "tabla de samplers llena");
    }
    simple_mtx_lock(&dev->txc_lock);
+   dev->tsc_smp[smp->tsc] = smp;
    if (ci->unnormalizedCoordinates)
       BITSET_SET(dev->tsc_unnorm, smp->tsc);
    else
@@ -604,7 +707,12 @@ tvk_DestroySampler(VkDevice device, VkSampler sampler, const VkAllocationCallbac
    VK_FROM_HANDLE(tvk_sampler, smp, sampler);
    if (!smp)
       return;
+   simple_mtx_lock(&dev->txc_lock);
+   dev->tsc_smp[smp->tsc] = NULL;
+   simple_mtx_unlock(&dev->txc_lock);
    tvk_txc_free(dev, true, smp->tsc);
+   for (unsigned i = 0; i < smp->nvar; i++)
+      tvk_txc_free(dev, true, smp->var[i].tsc);
    vk_sampler_destroy(&dev->vk, pAllocator, &smp->vk);
 }
 

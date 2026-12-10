@@ -971,6 +971,7 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
    }
 
    /* texturas y samplers: la unidad u usa la entrada TIC o TSC del descriptor */
+   uint16_t borde[TVK_MAX_TEXTURES] = { 0 };   /* clave del color de borde de la vista de cada unidad */
    for (uint32_t u = 0; u < sh->tex_count; u++) {
       if (sh->tex[u].ssbo)
          continue;
@@ -988,6 +989,8 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
       if (d->bo)
          tvk_cmd_ref_bo(cmd, d->bo, false);
       uint32_t tic = d->tic;
+      if (d->view)
+         borde[u] = tvk_borde_gather(d->view->borde_clave, sh->tex[u].comp);
       if (sh->tex[u].comp && d->view)
          tic = tvk_view_gather_tic(dev, d->view, sh->tex[u].comp);
       else if (sh->tex[u].smp_par && sh->tex[u].smp_par != 0xff && d->view &&
@@ -1025,6 +1028,15 @@ tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const
    for (uint32_t u = 0; u < MAX2(sh->smp_count, sh->tex_count); u++) {
       const struct tvk_descriptor *d = u < sh->smp_count ? tvk_slot_image_desc(ds, &sh->smp[u]) : NULL;
       uint32_t tsc = d && d->tsc ? d->tsc : dev->null_tsc;
+      /* el borde según la vista de la textura con la que se usa este sampler */
+      if (d && d->tsc) {
+         for (uint32_t t = 0; t < sh->tex_count; t++) {
+            if (sh->tex[t].smp_par == u + 1) {
+               tsc = tvk_sampler_tsc_borde(dev, d->tsc, borde[t]);
+               break;
+            }
+         }
+      }
       tvk_cmd_1(cmd, subc, bind_tsc, (tsc << 12) | (u << 4) | 1);
    }
 }

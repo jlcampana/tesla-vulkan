@@ -238,6 +238,7 @@ struct tvk_device {
    uint16_t null_tsc;   /* sampler por defecto (más cercano, recortar al borde) para unidades sin sampler */
    BITSET_DECLARE(tsc_used, TVK_TIC_COUNT);
    BITSET_DECLARE(tsc_unnorm, TVK_TIC_COUNT);   /* samplers con unnormalizedCoordinates (bajo txc_lock) */
+   struct tvk_sampler *tsc_smp[TVK_TIC_COUNT];  /* entrada TSC → sampler (bajo txc_lock) */
 };
 
 VK_DEFINE_HANDLE_CASTS(tvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -491,11 +492,19 @@ struct tvk_image_view {
    uint16_t tic;   /* entrada de la tabla de texturas (0 si no se muestrea) */
    uint16_t tic_comp[3];   /* textureGather de verde, azul, alfa: se crean al usarlas (0 = todavía no) */
    uint16_t tic_unnorm;    /* sin NORMALIZED_COORDS, para samplers no normalizados (se crea al usarla) */
+   /* color de borde: el hardware lo da sin el swizzle de la TIC, así que la TSC lleva el borde ya colocado según la
+    * vista (tvk_borde_clave); 0 = tal cual */
+   uint16_t borde_clave;
 };
 
 struct tvk_sampler {
    struct vk_sampler vk;
    uint16_t tsc;
+   bool borde;              /* algún modo CLAMP_TO_BORDER: el color de borde depende de la vista */
+   uint32_t words[8];       /* la TSC base */
+   /* TSC con el borde recolocado para una vista (clave de tvk_borde_clave), creadas al usarlas (bajo txc_lock) */
+   struct { uint16_t clave, tsc; } var[8];
+   uint8_t nvar;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_sampler, vk.base, VkSampler, VK_OBJECT_TYPE_SAMPLER)
@@ -515,6 +524,8 @@ extern const uint32_t tvk_tic_estarcido;
 uint16_t tvk_default_tsc(struct tvk_device *dev);
 uint16_t tvk_view_gather_tic(struct tvk_device *dev, struct tvk_image_view *view, unsigned comp);
 uint16_t tvk_view_unnorm_tic(struct tvk_device *dev, struct tvk_image_view *view);
+uint16_t tvk_borde_gather(uint16_t clave, unsigned comp);
+uint16_t tvk_sampler_tsc_borde(struct tvk_device *dev, uint16_t tsc, uint16_t clave);
 void tvk_storage_info(const struct tvk_descriptor *d, uint32_t global[5], uint32_t info[12]);
 unsigned tvk_format_storage(VkFormat format);
 unsigned tvk_storage_pipe_formats(enum pipe_format *out, unsigned max);
