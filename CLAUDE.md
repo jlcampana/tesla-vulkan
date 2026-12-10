@@ -79,7 +79,8 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   ONE → ONE_INT en enteros). `pruebas/formatos.c` (lee/escribe/borra/vertices, un formato por línea). A2B10G10R10_SNORM
   como textura sale UNORM en el hardware: solo vértice.
   Features de estado encendidas con `pruebas/estado.c` (independentBlend, fillModeNonSolid, depthClamp, depthBiasClamp,
-  wideLines, logicOp, depthBounds, samplerAnisotropy, largePoints; occlusionQueryPrecise por `consultas`). Puntos:
+  wideLines, logicOp, depthBounds, samplerAnisotropy, largePoints; occlusionQueryPrecise por `consultas`; inheritedQueries por `consulta_sec`: los secundarios
+  se reproducen en el primario, así que la consulta abierta en él los cuenta). Puntos:
   POINT_SIZE 1 al iniciar, POINT_SPRITE_ENABLE en listas de puntos y modo de polígono POINT, gl_PointCoord (entrada
   PCOORD, semántica 20) con POINT_COORD_REPLACE_MAP como nv50_sprite_coords_validate. Lo común de las pruebas nuevas
   está en `pruebas/comun.h`.

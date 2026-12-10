@@ -383,9 +383,12 @@ p_geometria(const char *nombre)
    bool idx = !strcmp(nombre, "indices");
    /* El triángulo 0 va (0,0) → (64,0) → (0,64) en la ventana (Y abajo): en Vulkan es horario */
    const int cara = !strcmp(nombre, "cara_cw") ? 1 : !strcmp(nombre, "cara_ccw") ? 2 : 0;
-   const bool sec = !strcmp(nombre, "secundario");   /* el dibujo va en un command buffer secundario */
+   /* consulta_sec: la consulta de oclusión empieza en el primario y el draw va en un secundario
+    * (inheritedQueries) */
+   const bool occ_sec = !strcmp(nombre, "consulta_sec");
+   const bool sec = !strcmp(nombre, "secundario") || occ_sec;   /* el dibujo va en un command buffer secundario */
    const bool mez = !strcmp(nombre, "mezcla"), pla = !strcmp(nombre, "plantilla");
-   const bool occ = !strcmp(nombre, "consultas");   /* oclusión del cuadrado (índices) y marcas de tiempo */
+   const bool occ = !strcmp(nombre, "consultas") || occ_sec;   /* oclusión del cuadrado (índices) y tiempos */
    if (occ)
       idx = true;
    const int zfmt = pla ? 2 : z ? 1 : 0;
@@ -454,7 +457,7 @@ p_geometria(const char *nombre)
            .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
            .pInheritanceInfo = &(VkCommandBufferInheritanceInfo){
               .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .renderPass = rp, .subpass = 0,
-              .framebuffer = fb } }));
+              .framebuffer = fb, .occlusionQueryEnable = occ_sec } }));
       cb = cb2;
    }
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
@@ -484,10 +487,10 @@ p_geometria(const char *nombre)
    } else if (idx) {
       vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &zv);
       vkCmdBindIndexBuffer(cb, ib.b, 0, VK_INDEX_TYPE_UINT16);
-      if (occ)
+      if (occ && !occ_sec)
          vkCmdBeginQuery(cb, qo, 0, 0);
       vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
-      if (occ)
+      if (occ && !occ_sec)
          vkCmdEndQuery(cb, qo, 0);
    } else {
       vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &zv);
@@ -496,7 +499,11 @@ p_geometria(const char *nombre)
    if (sec) {
       MIRA(vkEndCommandBuffer(cb2));
       cb = prim;
+      if (occ_sec)
+         vkCmdBeginQuery(cb, qo, 0, 0);
       vkCmdExecuteCommands(cb, 1, &cb2);
+      if (occ_sec)
+         vkCmdEndQuery(cb, qo, 0);
    }
    vkCmdEndRenderPass(cb);
    if (occ)
@@ -1047,7 +1054,7 @@ main(int argc, char **argv)
    MIRA(vkCreateDevice(pd, &(VkDeviceCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio },
-        .pEnabledFeatures = &(VkPhysicalDeviceFeatures){ .imageCubeArray = true,
+        .pEnabledFeatures = &(VkPhysicalDeviceFeatures){ .imageCubeArray = true, .inheritedQueries = true,
                                                          .shaderImageGatherExtended = true },
         .enabledExtensionCount = 1,
         .ppEnabledExtensionNames = (const char *[]){ VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME } },
@@ -1084,6 +1091,7 @@ main(int argc, char **argv)
    if (SI("mezcla")) fallos += p_geometria("mezcla");
    if (SI("plantilla")) fallos += p_geometria("plantilla");
    if (SI("consultas")) fallos += p_geometria("consultas");
+   if (SI("consulta_sec")) fallos += p_geometria("consulta_sec");
    if (SI("cubo")) fallos += p_tipos("cubo", 0);
    if (SI("tex3d")) fallos += p_tipos("tex3d", 1);
    if (SI("array")) fallos += p_tipos("array", 2);
