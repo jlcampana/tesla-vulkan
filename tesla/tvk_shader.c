@@ -23,6 +23,7 @@
 #include "tgsi/tgsi_from_mesa.h"
 #include "compiler/nir/nir_xfb_info.h"
 #include "util/blob.h"
+#include "util/format/u_format.h"
 #include "util/log.h"
 #include "util/mesa-blake3.h"
 #include "util/u_atomic.h"
@@ -334,6 +335,53 @@ tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/* imageLoad/imageStore sin formato en el shader (shaderStorage{Read,Write}WithoutFormat): el codegen necesita
+ * el formato al compilar, así que se elige al ejecutar entre los formatos de almacenamiento del mismo tipo
+ * (float, int o uint) con el enum pipe_format de la vista que el driver deja en el bloque de la superficie */
+static nir_def *
+tvk_image_sin_formato(nir_builder *b, nir_intrinsic_instr *intr, nir_def *fmt,
+                      const enum pipe_format *f, unsigned n)
+{
+   const bool dest = nir_intrinsic_infos[intr->intrinsic].has_dest;
+   if (!n)
+      return dest ? nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
+   nir_push_if(b, nir_ieq_imm(b, fmt, f[0]));
+   nir_intrinsic_instr *c = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+   nir_intrinsic_set_format(c, f[0]);
+   nir_builder_instr_insert(b, &c->instr);
+   nir_push_else(b, NULL);
+   nir_def *e = tvk_image_sin_formato(b, intr, fmt, f + 1, n - 1);
+   nir_pop_if(b, NULL);
+   return dest ? nir_if_phi(b, &c->def, e) : NULL;
+}
+
+static void
+tvk_lower_image_sin_formato(nir_builder *b, nir_intrinsic_instr *intr, unsigned g)
+{
+   if ((intr->intrinsic != nir_intrinsic_image_load && intr->intrinsic != nir_intrinsic_image_store) ||
+       nir_intrinsic_format(intr) != PIPE_FORMAT_NONE)
+      return;
+   const nir_alu_type t = nir_alu_type_get_base_type(intr->intrinsic == nir_intrinsic_image_load
+                                                        ? nir_intrinsic_dest_type(intr)
+                                                        : nir_intrinsic_src_type(intr));
+   enum pipe_format todos[64], f[64];
+   const unsigned total = tvk_storage_pipe_formats(todos, ARRAY_SIZE(todos));
+   unsigned n = 0;
+   for (unsigned i = 0; i < total; i++) {
+      const bool u = util_format_is_pure_uint(todos[i]), si = util_format_is_pure_sint(todos[i]);
+      if (t == nir_type_uint ? u : t == nir_type_int ? si : !u && !si)
+         f[n++] = todos[i];
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *fmt = nir_load_ubo(b, 1, 32, nir_imm_int(b, 15),
+                               nir_imm_int(b, TVK_CB_AUX_BUF_INFO(g) + TVK_SU_INFO_FORMAT),
+                               .align_mul = 4, .align_offset = 0, .range_base = 0, .range = ~0);
+   nir_def *r = tvk_image_sin_formato(b, intr, fmt, f, n);
+   if (r)
+      nir_def_rewrite_uses(&intr->def, r);
+   nir_instr_remove(&intr->instr);
+}
+
 /* Imágenes de almacenamiento. En cálculo, image_deref_* → image_* con el índice de la imagen (el codegen
  * le suma num_ssbos para la ranura g[]). En gráficos no hay memoria global: imageLoad → texelFetch e
  * imageSize → textureSize con la TIC de la vista; las escrituras y atómicos no se pueden (las features
@@ -361,6 +409,7 @@ tvk_lower_image_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          mesa_logw("tesla: demasiados SSBO e imágenes de almacenamiento (%u + %u)", map->sh->ssbo_count,
                    unit + 1);
       nir_rewrite_image_intrinsic(intr, nir_imm_int(b, unit), false);
+      tvk_lower_image_sin_formato(b, intr, map->sh->ssbo_count + unit);
       return true;
    }
 

@@ -137,6 +137,8 @@ tvk_get_device_features(struct vk_features *f)
       .alphaToOne = true,                 /* muestras: alfa_uno, alfa_uno_1 */
       .shaderImageGatherExtended = true,  /* triangulo: gather (desplazamiento calculado) */
       .shaderStorageImageExtendedFormats = true, /* imagenes: formatos */
+      .shaderStorageImageReadWithoutFormat = true,  /* imagenes: sin_formato (se elige al ejecutar) */
+      .shaderStorageImageWriteWithoutFormat = true, /* imagenes: sin_formato */
       .occlusionQueryPrecise = true,      /* triangulo: consultas (cuenta exacta) */
       .inheritedQueries = true,           /* triangulo: consulta_sec (los secundarios se reproducen en el primario) */
       .pipelineStatisticsQuery = true,    /* geometria y v11: estadisticas */

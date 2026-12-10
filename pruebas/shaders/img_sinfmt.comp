@@ -1,0 +1,27 @@
+#version 450
+#extension GL_EXT_shader_image_load_formatted : require
+// como img_fmt.comp pero sin formato en el shader (shaderStorageImage{Read,Write}WithoutFormat): escribe valores conocidos en (x, y) y los vuelve a leer en o[]
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform image2D a;
+layout(set = 0, binding = 1) uniform image2D b;
+layout(set = 0, binding = 2) uniform iimage2D c;
+layout(set = 0, binding = 3) uniform image2D d;
+layout(set = 0, binding = 4) uniform image2D e;
+layout(set = 0, binding = 5) buffer B { vec4 o[]; };
+void main()
+{
+   ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+   int i = p.y * 8 + p.x;
+   imageStore(a, p, vec4(p.x, -p.y, 0.5, 1024.0));
+   imageStore(b, p, vec4(float(i) / 64.0));
+   imageStore(c, p, ivec4(-i, i * 1000, 0, 0));
+   imageStore(d, p, vec4(p.x * 0.5, p.y * 2.0, 0.25, 0.0));
+   imageStore(e, p, vec4(-1.0, 0.5, float(p.x) / 8.0, -float(p.y) / 8.0));
+   memoryBarrierImage();
+   barrier();
+   o[i * 5 + 0] = imageLoad(a, p);
+   o[i * 5 + 1] = imageLoad(b, p);
+   o[i * 5 + 2] = vec4(imageLoad(c, p));
+   o[i * 5 + 3] = imageLoad(d, p);
+   o[i * 5 + 4] = imageLoad(e, p);
+}

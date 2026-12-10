@@ -17,6 +17,7 @@
 #include "vk_graphics_state.h"
 #include "vk_command_buffer.h"
 #include "util/u_dynarray.h"
+#include "util/format/u_formats.h"
 #include "vk_device.h"
 #include "vk_device_memory.h"
 #include "vk_instance.h"
@@ -81,6 +82,7 @@
 #define TVK_TIC_COUNT 2048
 #define TVK_TSC_OFFSET 0x10000
 #define TVK_CB_AUX_BUF_INFO(i) (0x3c4 + (i) * 12 * 4)
+#define TVK_SU_INFO_FORMAT 0x14   /* palabra libre del bloque de la superficie: enum pipe_format de la vista */
 #define TVK_MAX_SSBOS 15   /* g[0..14]; g[15] es toda la memoria (lo usa el compilador para las barreras) */
 #define TVK_MAX_UBOS  14   /* c1..c14 */
 #define TVK_MAX_IMAGES 8   /* de almacenamiento: en cálculo, ranuras g[] tras los SSBO */
@@ -267,6 +269,7 @@ struct tvk_descriptor {
    uint16_t tic, tsc;   /* imágenes con sampler: entradas de las tablas (0 = ninguna) */
    struct tvk_image_view *view;   /* imágenes: para las TIC de textureGather de otro componente */
    uint8_t bpp;                   /* texel buffers de almacenamiento: bytes por elemento */
+   uint16_t pformat;              /* texel buffers de almacenamiento: enum pipe_format */
 };
 
 struct tvk_descriptor_set_binding {
@@ -454,6 +457,7 @@ uint16_t tvk_default_tsc(struct tvk_device *dev);
 uint16_t tvk_view_gather_tic(struct tvk_device *dev, struct tvk_image_view *view, unsigned comp);
 void tvk_storage_info(const struct tvk_descriptor *d, uint32_t global[5], uint32_t info[12]);
 unsigned tvk_format_storage(VkFormat format);
+unsigned tvk_storage_pipe_formats(enum pipe_format *out, unsigned max);
 
 struct tvk_buffer_view {
    struct vk_buffer_view vk;

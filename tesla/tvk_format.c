@@ -8,6 +8,7 @@
 #include "nv50/g80_defs.xml.h"
 #include "nv50/g80_texture.xml.h"
 #include "nv50/nv50_3d.xml.h"
+#include "vk_format.h"
 
 #define TIC(sz, t0, t1, t2, t3, r, g, b, a)                                 \
    (sz | (G80_TIC_TYPE_##t0 << G80_TIC_0_R_DATA_TYPE__SHIFT) |               \
@@ -211,6 +212,18 @@ tvk_format_storage(VkFormat format)
    default:
       return 0;
    }
+}
+
+/* Formatos de almacenamiento como enum pipe_format (para las imágenes sin formato del shader) */
+unsigned
+tvk_storage_pipe_formats(enum pipe_format *out, unsigned max)
+{
+   unsigned n = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(tvk_formats) && n < max; i++) {
+      if ((tvk_formats[i].flags & TVK_FMT_TEX) && tvk_format_storage(tvk_formats[i].vk))
+         out[n++] = vk_format_to_pipe_format(tvk_formats[i].vk);
+   }
+   return n;
 }
 
 static VkFormatFeatureFlags2

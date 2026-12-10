@@ -106,6 +106,11 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   (las features de almacenamiento no salen en lineal). Texel buffers de almacenamiento: g[] lineal, por eso
   minTexelBufferOffsetAlignment = 256. En gráficos no hay memoria global: imageLoad → txf e imageSize → txs con la TIC de
   la vista (las vistas con uso STORAGE también tienen TIC); escrituras y atómicos se quitan con aviso.
+  Sin formato en el shader (shaderStorageImage{Read,Write}WithoutFormat, que DXVK 1.10 exige): el codegen
+  (handleSUSTP/SULDP) necesita el formato al compilar, así que `tvk_lower_image_sin_formato` hace una cadena de if
+  sobre los formatos de almacenamiento del mismo tipo (float/int/uint) comparando con el enum pipe_format que el
+  driver deja en la palabra libre 0x14 del bloque de la superficie (TVK_SU_INFO_FORMAT; texel buffers: d->pformat).
+  Pruebas imagenes `sin_formato` y `texel_sin_fmt`.
   vkmark (extraído en ~/vk/raiz, LD_LIBRARY_PATH a su lib) va entero sin ventana (`--winsys headless`, 129 puntos);
   con `--winsys wayland` se cae su plugin al crear la ventana con niri (wl_proxy_get_version de NULL), no el driver.
   robustBufferAccess (`pruebas/robusto.c`): las ranuras g[] ya cortan en su límite, pero cada acceso fuera da una

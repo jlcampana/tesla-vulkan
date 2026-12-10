@@ -347,6 +347,7 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
             d->addr = buf->addr + view->vk.offset;
             d->range = view->vk.range;
             d->bpp = vk_format_get_blocksize(view->vk.format);
+            d->pformat = vk_format_to_pipe_format(view->vk.format);
          }
          break;
       default:

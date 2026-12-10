@@ -557,6 +557,7 @@ tvk_storage_info(const struct tvk_descriptor *d, uint32_t g[5], uint32_t info[12
       g[4] = NV50_COMPUTE_GLOBAL_MODE_LINEAR;
       info[0] = d->bpp ? d->range / d->bpp : 0;
       info[3] = d->bpp;
+      info[TVK_SU_INFO_FORMAT / 4] = d->pformat;
       return;
    }
 
@@ -602,6 +603,7 @@ tvk_storage_info(const struct tvk_descriptor *d, uint32_t g[5], uint32_t info[12
    info[2] = depth;
    info[3] = vk_format_get_blocksize(view->vk.view_format);
    info[4] = rows_layer;
+   info[TVK_SU_INFO_FORMAT / 4] = vk_format_to_pipe_format(view->vk.view_format);
    info[8] = 6;
    info[9] = img->linear ? 0 : ((lvl->tile_mode >> 4) & 0xf) + 2;
    info[10] = 0;

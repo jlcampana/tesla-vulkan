@@ -1,0 +1,13 @@
+#version 450
+#extension GL_EXT_shader_image_load_formatted : require
+// como img_buf.comp sin formato en el shader (la vista es r32ui): v → 2v + 1
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform uimageBuffer tb;
+void main()
+{
+   int i = int(gl_GlobalInvocationID.x);
+   if (i >= imageSize(tb))
+      return;
+   uint v = imageLoad(tb, i).x;
+   imageStore(tb, i, uvec4(2u * v + 1u));
+}

@@ -15,6 +15,8 @@
  *   texel_buf   texel buffer de almacenamiento r32ui con desplazamiento
  *   formatos    rgba16f, r8, rg32i, r11f_g11f_b10f y rgba8_snorm: escritura y lectura
  *   fragmento   imageLoad e imageSize en un fragment shader
+ *   sin_formato formatos sin formato en el shader (shaderStorageImage{Read,Write}WithoutFormat)
+ *   texel_sin_fmt  texel_buf sin formato en el shader
  * SPDX-License-Identifier: MIT
  */
 #define L 64
@@ -28,6 +30,8 @@
 #include "img_tam.spv.h"
 #include "img_buf.spv.h"
 #include "img_fmt.spv.h"
+#include "img_sinfmt.spv.h"
+#include "img_bufsf.spv.h"
 #include "img_frag_frag.spv.h"
 #include "fmt_vert.spv.h"
 
@@ -435,7 +439,7 @@ p_tamano(void)
 }
 
 static int
-p_texel_buf(void)
+p_texel_buf(const char *nombre, const uint32_t *spv, size_t tam)
 {
    const uint32_t N = 1000, DESDE = 256;
    struct buf tb = buffer(DESDE + N * 4 + 256, VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT);
@@ -446,7 +450,7 @@ p_texel_buf(void)
    struct conj c = conjunto(1, &(struct lig){ VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, .bv = bv },
                             VK_SHADER_STAGE_COMPUTE_BIT);
    VkCommandBuffer cb = empezar();
-   despachar(cb, img_buf, sizeof(img_buf), &c, (N + 63) / 64, 1, 1);
+   despachar(cb, spv, tam, &c, (N + 63) / 64, 1, 1);
    terminar(cb);
    limpiar();
 
@@ -461,7 +465,7 @@ p_texel_buf(void)
    conjunto_fin(&c);
    vkDestroyBufferView(dev, bv, NULL);
    buffer_fin(&tb);
-   return resultado("texel_buf", malos, primero);
+   return resultado(nombre, malos, primero);
 }
 
 static bool
@@ -471,7 +475,7 @@ cerca4(const float *a, float x, float y, float z, float w, float tol)
 }
 
 static int
-p_formatos(void)
+p_formatos(const char *nombre, const uint32_t *spv, size_t tam)
 {
    static const VkFormat f[5] = { VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8_UNORM, VK_FORMAT_R32G32_SINT,
                                   VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R8G8B8A8_SNORM };
@@ -487,7 +491,7 @@ p_formatos(void)
    l[5] = (struct lig){ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .b = sal.b };
    struct conj c = conjunto(6, l, VK_SHADER_STAGE_COMPUTE_BIT);
    VkCommandBuffer cb = empezar();
-   despachar(cb, img_fmt, sizeof(img_fmt), &c, 1, 1, 1);
+   despachar(cb, spv, tam, &c, 1, 1, 1);
    for (unsigned i = 0; i < 5; i++) {
       crudo[i] = buffer(64 * bpp[i], VK_BUFFER_USAGE_TRANSFER_DST_BIT);
       copiar(cb, im[i].i, crudo[i].b, true, 0, 1, (VkExtent3D){ 8, 8, 1 });
@@ -531,7 +535,7 @@ p_formatos(void)
       buffer_fin(&crudo[i]);
       imagen_g_fin(&im[i]);
    }
-   return resultado("formatos", malos, primero);
+   return resultado(nombre, malos, primero);
 }
 
 static int
@@ -584,7 +588,9 @@ p_fragmento(void)
 int
 main(int argc, char **argv)
 {
-   iniciar(&(VkPhysicalDeviceFeatures){ .shaderStorageImageExtendedFormats = VK_TRUE });
+   iniciar(&(VkPhysicalDeviceFeatures){ .shaderStorageImageExtendedFormats = VK_TRUE,
+                                        .shaderStorageImageReadWithoutFormat = VK_TRUE,
+                                        .shaderStorageImageWriteWithoutFormat = VK_TRUE });
    if (!soporta(VK_FORMAT_R32_UINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
       printf("sin imágenes de almacenamiento\n");
       return 1;
@@ -598,8 +604,10 @@ main(int argc, char **argv)
    if (SI("array")) fallos += p_array();
    if (SI("tex3d")) fallos += p_tex3d();
    if (SI("tamano")) fallos += p_tamano();
-   if (SI("texel_buf")) fallos += p_texel_buf();
-   if (SI("formatos")) fallos += p_formatos();
+   if (SI("texel_buf")) fallos += p_texel_buf("texel_buf", img_buf, sizeof(img_buf));
+   if (SI("texel_sin_fmt")) fallos += p_texel_buf("texel_sin_fmt", img_bufsf, sizeof(img_bufsf));
+   if (SI("formatos")) fallos += p_formatos("formatos", img_fmt, sizeof(img_fmt));
+   if (SI("sin_formato")) fallos += p_formatos("sin_formato", img_sinfmt, sizeof(img_sinfmt));
    if (SI("fragmento")) fallos += p_fragmento();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    acabar();
