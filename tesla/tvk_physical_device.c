@@ -95,6 +95,7 @@ tvk_get_device_features(struct vk_features *f)
       .imageCubeArray = true,             /* triangulo: cubo_array */
       .dualSrcBlend = true,               /* estado: doble_fuente */
       .shaderImageGatherExtended = true,  /* triangulo: gather (desplazamiento calculado) */
+      .shaderStorageImageExtendedFormats = true, /* imagenes: formatos */
       .occlusionQueryPrecise = true,      /* triangulo: consultas (cuenta exacta) */
    };
 }
@@ -172,7 +173,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .viewportBoundsRange = { -16384, 16384 },
       .viewportSubPixelBits = 8,
       .minMemoryMapAlignment = page,
-      .minTexelBufferOffsetAlignment = 64,
+      .minTexelBufferOffsetAlignment = 256,     /* los de almacenamiento van en ranuras g[] */
       .minUniformBufferOffsetAlignment = 256,
       .minStorageBufferOffsetAlignment = 256,   /* las ranuras g[] del cálculo, como los UBO */
       .minTexelOffset = -8,

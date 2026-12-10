@@ -1,0 +1,11 @@
+#version 450
+// imageStore en una imagen 3D r32ui: x + 100·y + 10000·z
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(r32ui, set = 0, binding = 0) uniform writeonly uimage3D im;
+void main()
+{
+   ivec3 p = ivec3(gl_GlobalInvocationID);
+   if (any(greaterThanEqual(p, imageSize(im))))
+      return;
+   imageStore(im, p, uvec4(p.x + 100 * p.y + 10000 * p.z));
+}

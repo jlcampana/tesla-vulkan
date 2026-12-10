@@ -20,9 +20,10 @@ podman run --rm -v "$PWD:/v:Z" tesla-mesa bash -euc "
   gcc -O1 -g -Wall -I/v/fuentes/salida/spv -o /v/fuentes/salida/triangulo /v/pruebas/triangulo.c -lvulkan
   gcc -O1 -g -Wall -I/v/fuentes/salida/spv -o /v/fuentes/salida/formatos /v/pruebas/formatos.c -lvulkan -lm
   gcc -O1 -g -Wall -I/v/fuentes/salida/spv -o /v/fuentes/salida/estado /v/pruebas/estado.c -lvulkan -lm
+  gcc -O1 -g -Wall -I/v/fuentes/salida/spv -o /v/fuentes/salida/imagenes /v/pruebas/imagenes.c -lvulkan -lm
   gcc -O1 -g -Wall -shared -fPIC -o /v/fuentes/salida/pila.so /v/pruebas/pila.c
   gcc -O1 -g -Wall -o /v/fuentes/salida/memoria /v/pruebas/memoria.c -lvulkan
   gcc -O1 -g -Wall -o /v/fuentes/salida/copia /v/pruebas/copia.c -lvulkan
   gcc -O1 -g -Wall $INC -o /v/fuentes/salida/m2mf /v/pruebas/m2mf.c /v/tesla/tvk_drm.c -ldrm
 "
-scp -q fuentes/salida/memoria fuentes/salida/m2mf fuentes/salida/copia fuentes/salida/calculo fuentes/salida/triangulo fuentes/salida/formatos fuentes/salida/estado fuentes/salida/pila.so "$MAC":vk/
+scp -q fuentes/salida/memoria fuentes/salida/m2mf fuentes/salida/copia fuentes/salida/calculo fuentes/salida/triangulo fuentes/salida/formatos fuentes/salida/estado fuentes/salida/imagenes fuentes/salida/pila.so "$MAC":vk/

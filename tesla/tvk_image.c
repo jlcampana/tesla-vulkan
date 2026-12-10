@@ -16,6 +16,8 @@
 
 #include "nv50/g80_defs.xml.h"
 #include "nv50/g80_texture.xml.h"
+#include "nv50/nv50_compute.xml.h"
+#include "util/log.h"
 
 static uint32_t
 tvk_choose_tile_mode(uint32_t height)
@@ -71,6 +73,12 @@ tvk_image_layout(struct tvk_image *img)
    if (img->vk.array_layers > 1) {
       uint32_t tm = img->level[0].tile_mode;
       img->layer_stride = align64(total, TVK_TILE_W(tm) * TVK_TILE_H(tm) * TVK_TILE_D(tm));
+      /* almacenamiento: el shader llega a la capa k sumando k·layer_stride/pitch filas al y del nivel 0,
+       * así que el paso entre capas tiene que ser un número entero de filas de bloques */
+      if (img->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+         uint64_t fila = (uint64_t)img->level[0].pitch * TVK_TILE_H(tm);
+         img->layer_stride = DIV_ROUND_UP(img->layer_stride, fila) * fila;
+      }
       img->size = img->layer_stride * img->vk.array_layers;
    } else {
       img->layer_stride = total;
@@ -367,7 +375,9 @@ tvk_CreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    const struct tvk_format *fmt = tvk_format(view->vk.format);
-   if ((view->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && fmt && (fmt->flags & TVK_FMT_TEX)) {
+   /* almacenamiento también: en los shaders gráficos imageLoad se lee como texelFetch */
+   if ((view->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) && fmt &&
+       (fmt->flags & TVK_FMT_TEX)) {
       uint32_t tic[8];
       tvk_view_tic(view, tic);
       view->tic = tvk_txc_alloc(dev, false, tic);
@@ -517,4 +527,71 @@ tvk_DestroySampler(VkDevice device, VkSampler sampler, const VkAllocationCallbac
       return;
    tvk_txc_free(dev, true, smp->tsc);
    vk_sampler_destroy(&dev->vk, pAllocator, &smp->vk);
+}
+
+/* Imagen o texel buffer de almacenamiento en una ranura g[] del cálculo (como nv50_compute_validate_surfaces):
+ * GLOBAL(i) = dirección, paso de una fila de bloques, límite (filas, bytes por fila) y modo de mosaico;
+ * info = lo que lee el codegen de AUX (tamaño, bytes por texel, filas entre capas, desplazamientos del mosaico) */
+void
+tvk_storage_info(const struct tvk_descriptor *d, uint32_t g[5], uint32_t info[12])
+{
+   memset(info, 0, 12 * sizeof(uint32_t));
+   if (!d->view) {
+      /* texel buffer: memoria lineal, coordenada = desplazamiento en bytes */
+      g[0] = d->addr >> 32;
+      g[1] = d->addr;
+      g[2] = 0;
+      g[3] = align(MAX2(d->range, 1), 256) - 1;
+      g[4] = NV50_COMPUTE_GLOBAL_MODE_LINEAR;
+      info[0] = d->bpp ? d->range / d->bpp : 0;
+      info[3] = d->bpp;
+      return;
+   }
+
+   const struct tvk_image_view *view = d->view;
+   const struct tvk_image *img = tvk_view_image(view);
+   const uint32_t level = view->vk.base_mip_level;
+   const struct tvk_image_level *lvl = &img->level[level];
+   const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
+   const uint32_t w = u_minify(img->vk.extent.width, level);
+   const uint32_t h = u_minify(img->vk.extent.height, level);
+   const uint32_t th = img->linear ? 1 : TVK_TILE_H(lvl->tile_mode);
+   uint32_t depth, rows_layer;
+
+   if (is_3d) {
+      /* rebanadas seguidas (mosaico sin profundidad): como un array de rebanadas de un bloque de alto */
+      depth = u_minify(img->vk.extent.depth, level);
+      rows_layer = align(h, th);
+   } else {
+      depth = view->vk.layer_count;
+      rows_layer = img->layer_stride / lvl->pitch;
+      if (depth > 1 && (img->layer_stride % ((uint64_t)lvl->pitch * th)))
+         mesa_logw_once("tesla: imagen de almacenamiento con capas en un nivel > 0: el paso entre capas "
+                        "no es un número entero de filas de bloques");
+   }
+   const uint64_t addr = tvk_image_addr(img, level, is_3d ? 0 : view->vk.base_array_layer);
+   const uint32_t rows = MIN2((uint64_t)rows_layer * (depth - 1) + align(h, th), 0x10000);
+
+   g[0] = addr >> 32;
+   g[1] = addr;
+   if (img->linear) {
+      g[2] = lvl->pitch;
+      g[3] = align(lvl->pitch * h, 0x100) - 1;
+      g[4] = NV50_COMPUTE_GLOBAL_MODE_LINEAR;
+   } else {
+      g[2] = lvl->pitch * th;
+      g[3] = ((rows - 1) << 16) | (lvl->pitch - 1);
+      g[4] = (lvl->tile_mode & 0xff) << 4;
+   }
+
+   info[0] = w;
+   info[1] = view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ||
+             view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? 1 : h;
+   info[2] = depth;
+   info[3] = vk_format_get_blocksize(view->vk.view_format);
+   info[4] = rows_layer;
+   info[8] = 6;
+   info[9] = img->linear ? 0 : ((lvl->tile_mode >> 4) & 0xf) + 2;
+   info[10] = 0;
+   info[11] = 0;
 }

@@ -25,9 +25,11 @@ Vulkan 1.0 parcial. Funciona `vkcube` (Wayland), unos 90 fotogramas por segundo 
   Estado: blend independiente, polígonos en líneas o puntos, depth clamp, depth bias (con límite), líneas anchas,
   logic op, depth bounds, mezcla de doble fuente, anisotropía, puntos con `gl_PointSize` y `gl_PointCoord`, `gl_ClipDistance` y
   `gl_CullDistance` (`pruebas/estado.c`), caché de shaders (de pipelines y en disco), arrays de cubos y `textureGather` (cualquier componente, desplazamientos
-  calculados).
+  calculados). Imágenes y texel buffers de almacenamiento en los shaders de cálculo (`imageLoad`, `imageStore`,
+  atómicos en r32, `imageSize`; 2D, mip, arrays, 3D, formatos extendidos) y lectura de imágenes de almacenamiento en
+  los gráficos (`pruebas/imagenes.c`). `vkmark` completa todas las escenas (129 puntos, sin ventana).
 - **Escrito pero sin probar**: presentación en X11, importar memoria dma-buf, `ClearDepthStencilImage`.
-- **Falta**: imágenes de almacenamiento, multimuestreo, shaders de geometría, `robustBufferAccess`.
+- **Falta**: escrituras y atómicos en shaders gráficos (Tesla solo tiene memoria global en cálculo), multimuestreo, shaders de geometría, `robustBufferAccess`.
   El envío a la gráfica es síncrono (se espera a que termine cada envío).
 
 ## Cómo está hecho
@@ -55,7 +57,7 @@ En el equipo de pruebas (usuario en el grupo `render`):
 ```sh
 VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vulkaninfo --summary
 VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json vkcube --wsi wayland
-cd ~/vk && VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo   # y ./formatos, ./estado, ./calculo, ./copia, ./memoria
+cd ~/vk && VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./triangulo   # y ./formatos, ./estado, ./imagenes, ./calculo, ./copia, ./memoria
 ```
 
 Depuración: `TVK_DEBUG_SHADER=1` (código de los shaders), `TVK_DEBUG_PUSH=1` (órdenes enviadas), `TVK_DEBUG_CACHE=1` (shaders cargados de la caché),

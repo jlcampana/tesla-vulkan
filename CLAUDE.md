@@ -97,5 +97,15 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   RelocEntry de 20 B; RelocEntry::apply borra los bits, así que se recoloca otra vez en la nueva posición);
   `dev->vk.mem_cache` (la de los pipelines sin caché) y disco (`disk_cache_create("tesla_af", sha de compilación)`).
   Prueba estado `cache` (shader con bucle cargado en otra posición); `TVK_DEBUG_CACHE=1` avisa al cargar.
-  Falta: storage images, multimuestreo, shaders de geometría, robustBufferAccess.
+  Imágenes de almacenamiento (`pruebas/imagenes.c`): en cálculo, ranuras g[] detrás de los SSBO (el codegen suma
+  `num_ssbos` = `sh->ssbo_count` al índice de `image_*`; `sh->img[]`), GLOBAL(i) con el modo de mosaico y los 12 datos
+  de superficie en AUX BUF_INFO (`tvk_storage_info`, como nv50_compute_validate_surfaces); 3D = rebanadas apiladas en y
+  (mosaico sin profundidad); arrays: filas entre capas = layer_stride/pitch, así que con uso STORAGE el layer_stride se
+  alinea a una fila de bloques del nivel 0 (en niveles > 0 con varias capas puede no cuadrar: aviso). Solo en mosaico
+  (las features de almacenamiento no salen en lineal). Texel buffers de almacenamiento: g[] lineal, por eso
+  minTexelBufferOffsetAlignment = 256. En gráficos no hay memoria global: imageLoad → txf e imageSize → txs con la TIC de
+  la vista (las vistas con uso STORAGE también tienen TIC); escrituras y atómicos se quitan con aviso.
+  vkmark (extraído en ~/vk/raiz, LD_LIBRARY_PATH a su lib) va entero sin ventana (`--winsys headless`, 129 puntos);
+  con `--winsys wayland` se cae su plugin al crear la ventana con niri (wl_proxy_get_version de NULL), no el driver.
+  Falta: multimuestreo, shaders de geometría, robustBufferAccess.
 

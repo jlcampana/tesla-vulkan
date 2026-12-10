@@ -1,0 +1,15 @@
+#version 450
+// imageSize de varios tipos
+layout(local_size_x = 1) in;
+layout(rgba8, set = 0, binding = 0) uniform readonly image2D a;
+layout(rgba32f, set = 0, binding = 1) uniform readonly image2DArray b;
+layout(r32ui, set = 0, binding = 2) uniform readonly uimage3D c;
+layout(r32ui, set = 0, binding = 3) uniform readonly uimageBuffer d;
+layout(set = 0, binding = 4) buffer B { int o[]; };
+void main()
+{
+   o[0] = imageSize(a).x; o[1] = imageSize(a).y;
+   o[2] = imageSize(b).x; o[3] = imageSize(b).y; o[4] = imageSize(b).z;
+   o[5] = imageSize(c).x; o[6] = imageSize(c).y; o[7] = imageSize(c).z;
+   o[8] = imageSize(d);
+}

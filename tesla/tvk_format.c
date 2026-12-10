@@ -184,6 +184,49 @@ tvk_format(VkFormat format)
    return NULL;
 }
 
+/* Imágenes de almacenamiento: los formatos que el codegen sabe empaquetar (TexInstruction::formatTable).
+ * 1 = carga y escritura, 2 = también atómicos */
+unsigned
+tvk_format_storage(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+      return 2;
+   case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R16_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+   case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R16G16_UINT:
+   case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R8_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R8G8B8A8_SINT:
+   case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R8G8_SINT:
+   case VK_FORMAT_R16_SINT: case VK_FORMAT_R8_SINT:
+   case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_R16G16_SNORM:
+   case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R8_SNORM:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+      return 1;
+   default:
+      return 0;
+   }
+}
+
+static VkFormatFeatureFlags2
+tvk_storage_features(const struct tvk_format *f, bool image)
+{
+   unsigned s = f && (f->flags & TVK_FMT_TEX) ? tvk_format_storage(f->vk) : 0;
+   if (!s)
+      return 0;
+   VkFormatFeatureFlags2 feat = image ? VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT
+                                      : VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT;
+   if (s == 2)
+      feat |= image ? VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT
+                    : VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
+   return feat;
+}
+
 /* Tipos de memoria con mosaico (además de los lineales) */
 const uint8_t tvk_tiled_kinds[TVK_TILED_KIND_COUNT] = { 0x70, 0x74, 0x6c, 0x18, 0x40 };
 
@@ -218,6 +261,9 @@ tvk_format_features(const struct tvk_format *f, bool linear)
          feat |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
                  ((f->flags & TVK_FMT_RT) ? VK_FORMAT_FEATURE_2_BLIT_DST_BIT : 0);
    }
+   /* almacenamiento: solo en mosaico (la ranura g[] en modo lineal no tiene filas) */
+   if (!linear)
+      feat |= tvk_storage_features(f, true);
    return feat;
 }
 
@@ -232,6 +278,7 @@ tvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat
                                VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT : 0;
    if (f && (f->flags & TVK_FMT_TEX) && !(f->flags & TVK_FMT_ZS) && !f->blk)
       buf |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+   buf |= tvk_storage_features(f, false);
 
    pFormatProperties->formatProperties = (VkFormatProperties) {
       .linearTilingFeatures = (VkFormatFeatureFlags)lin,
@@ -276,7 +323,9 @@ tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    if ((u & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
        !(feat & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if (u & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+   if ((u & VK_IMAGE_USAGE_STORAGE_BIT) && !(feat & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if (u & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    /* lineal: solo 2D de un nivel (la pantalla y las copias); en mosaico 1D, 2D (y cubos) y 3D */
    if (linear && pInfo->type != VK_IMAGE_TYPE_2D)

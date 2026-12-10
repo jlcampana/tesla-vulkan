@@ -79,6 +79,7 @@
 #define TVK_CB_AUX_BUF_INFO(i) (0x3c4 + (i) * 12 * 4)
 #define TVK_MAX_SSBOS 15   /* g[0..14]; g[15] es toda la memoria (lo usa el compilador para las barreras) */
 #define TVK_MAX_UBOS  14   /* c1..c14 */
+#define TVK_MAX_IMAGES 8   /* de almacenamiento: en cálculo, ranuras g[] tras los SSBO */
 #define TVK_MAX_TEXTURES 16  /* unidades de textura por etapa (TEX_LIMITS 0x54: 16 TIC, 16 TSC) */
 #define TVK_MAX_SETS  4
 #define TVK_MAX_PUSH  128
@@ -254,6 +255,7 @@ struct tvk_descriptor {
    struct tvk_bo *bo;
    uint16_t tic, tsc;   /* imágenes con sampler: entradas de las tablas (0 = ninguna) */
    struct tvk_image_view *view;   /* imágenes: para las TIC de textureGather de otro componente */
+   uint8_t bpp;                   /* texel buffers de almacenamiento: bytes por elemento */
 };
 
 struct tvk_descriptor_set_binding {
@@ -357,6 +359,8 @@ struct tvk_shader {
    struct tvk_slot tex[TVK_MAX_TEXTURES];
    uint8_t smp_count;      /* unidades de sampler (TSC) */
    struct tvk_slot smp[TVK_MAX_TEXTURES];
+   uint8_t img_count;      /* imágenes de almacenamiento del cálculo: g[ssbo_count + i] */
+   struct tvk_slot img[TVK_MAX_IMAGES];
    struct tvk_gfx_prog gfx;
 };
 
@@ -418,6 +422,8 @@ void tvk_txc_free(struct tvk_device *dev, bool tsc, uint16_t id);
 bool tvk_format_eng2d(const struct tvk_format *f);
 uint16_t tvk_default_tsc(struct tvk_device *dev);
 uint16_t tvk_view_gather_tic(struct tvk_device *dev, struct tvk_image_view *view, unsigned comp);
+void tvk_storage_info(const struct tvk_descriptor *d, uint32_t global[5], uint32_t info[12]);
+unsigned tvk_format_storage(VkFormat format);
 
 struct tvk_buffer_view {
    struct vk_buffer_view vk;

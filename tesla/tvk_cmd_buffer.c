@@ -397,6 +397,24 @@ tvk_flush_compute(struct tvk_cmd_buffer *cmd)
       p[0] = range;
    }
 
+   /* imágenes y texel buffers de almacenamiento → g[ssbo_count + i] (+ su información en AUX) */
+   for (uint32_t i = 0; i < sh->img_count; i++) {
+      const unsigned g = sh->ssbo_count + i;
+      uint64_t addr;
+      uint32_t global[5] = { 0 }, info[12] = { 0 };
+      const struct tvk_descriptor *d = tvk_cmd_slot_desc(&cmd->cs.d, &sh->img[i], &addr);
+      if (d) {
+         tvk_cmd_ref_bo(cmd, d->bo, true);
+         tvk_storage_info(d, global, info);
+      }
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GLOBAL(g), 5);
+      memcpy(p, global, sizeof(global));
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_ADDR, 1);
+      p[0] = (TVK_CB_AUX_BUF_INFO(g) << (8 - 2)) | TVK_CB_AUX;
+      p = tvk_cmd_mthd_ni(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_DATA(0), 12);
+      memcpy(p, info, sizeof(info));
+   }
+
    /* UBO → buffer de constantes 96+j → c(1+j) */
    for (uint32_t j = 0; j < sh->ubo_count; j++) {
       uint64_t addr = 0;

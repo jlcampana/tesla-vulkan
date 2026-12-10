@@ -20,6 +20,7 @@
 #include "nv50/nv50_3d.xml.h"
 #include "pipe/p_shader_tokens.h"
 #include "util/blob.h"
+#include "util/log.h"
 #include "util/mesa-blake3.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -99,6 +100,7 @@ struct tvk_slot_map {
    /* unidad de textura (TIC) y de sampler (TSC) por (conjunto, enlace); -1 si no tiene */
    int16_t tex[TVK_MAX_SETS][64];
    int16_t smp[TVK_MAX_SETS][64];
+   int16_t img[TVK_MAX_SETS][64];   /* almacenamiento: en cálculo índice en sh->img, en gráficos unidad TIC */
    struct tvk_shader *sh;   /* para añadir unidades de textureGather de otro componente */
 };
 
@@ -136,6 +138,17 @@ tvk_build_slots(struct tvk_shader *sh, struct tvk_slot_map *map,
          }
          if (has_tex || has_smp)
             continue;
+         if (bd->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+             bd->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+            const bool cs = sh->vk.stage == MESA_SHADER_COMPUTE;
+            uint8_t *count = cs ? &sh->img_count : &sh->tex_count;
+            struct tvk_slot *slots = cs ? sh->img : sh->tex;
+            const uint32_t max = cs ? TVK_MAX_IMAGES : TVK_MAX_TEXTURES;
+            map->img[s][b] = *count;
+            for (uint32_t i = 0; i < bd->count && *count < max; i++)
+               slots[(*count)++] = (struct tvk_slot) { .set = s, .desc_index = bd->desc_index + i };
+            continue;
+         }
          if (!ssbo && !ubo)
             continue;
          uint8_t *count = ssbo ? &sh->ssbo_count : &sh->ubo_count;
@@ -248,6 +261,89 @@ tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/* Imágenes de almacenamiento. En cálculo, image_deref_* → image_* con el índice de la imagen (el codegen
+ * le suma num_ssbos para la ranura g[]). En gráficos no hay memoria global: imageLoad → texelFetch e
+ * imageSize → textureSize con la TIC de la vista; las escrituras y atómicos no se pueden (las features
+ * fragmentStoresAndAtomics y vertexPipelineStoresAndAtomics están apagadas). */
+static bool
+tvk_lower_image_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct tvk_slot_map *map = data;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
+      break;
+   default:
+      return false;
+   }
+   const unsigned unit = tvk_tex_unit(intr->src[0], map->img);
+   b->cursor = nir_before_instr(&intr->instr);
+
+   if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
+      if (map->sh->ssbo_count + unit >= TVK_MAX_SSBOS)
+         mesa_logw("tesla: demasiados SSBO e imágenes de almacenamiento (%u + %u)", map->sh->ssbo_count,
+                   unit + 1);
+      nir_rewrite_image_intrinsic(intr, nir_imm_int(b, unit), false);
+      return true;
+   }
+
+   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   const bool cube = dim == GLSL_SAMPLER_DIM_CUBE;
+   bool array = nir_intrinsic_image_array(intr);
+   if (cube) {
+      dim = GLSL_SAMPLER_DIM_2D;
+      array = true;
+   }
+   const bool buf = dim == GLSL_SAMPLER_DIM_BUF;
+   nir_def *res;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_size: {
+      const bool load = intr->intrinsic == nir_intrinsic_image_deref_load;
+      const unsigned n = glsl_get_sampler_dim_coordinate_components(dim) + array;
+      nir_tex_instr *tex = nir_tex_instr_create(b->shader, (load ? 1 : 0) + (buf ? 0 : 1));
+      tex->op = load ? nir_texop_txf : nir_texop_txs;
+      tex->sampler_dim = dim;
+      tex->is_array = array;
+      tex->dest_type = load ? nir_intrinsic_dest_type(intr) : nir_type_int32;
+      tex->coord_components = load ? n : 0;
+      tex->texture_index = unit;
+      tex->sampler_index = 0;
+      unsigned s = 0;
+      if (load)
+         tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(b, intr->src[1].ssa, n));
+      if (!buf)
+         tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_lod, load ? intr->src[3].ssa : intr->src[1].ssa);
+      nir_def_init(&tex->instr, &tex->def, load ? 4 : n, 32);
+      nir_builder_instr_insert(b, &tex->instr);
+      res = &tex->def;
+      if (!load && cube && nir_intrinsic_image_array(intr))
+         res = nir_vec3(b, nir_channel(b, res, 0), nir_channel(b, res, 1),
+                        nir_udiv_imm(b, nir_channel(b, res, 2), 6));
+      res = nir_pad_vector_imm_int(b, res, 0, MAX2(res->num_components, intr->def.num_components));
+      res = nir_trim_vector(b, res, intr->def.num_components);
+      break;
+   }
+   case nir_intrinsic_image_deref_samples:
+      res = nir_imm_int(b, 1);
+      break;
+   default:
+      mesa_logw_once("tesla: escritura o atómico de imagen en un shader gráfico (no se puede)");
+      res = nir_intrinsic_infos[intr->intrinsic].has_dest ?
+            nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
+      break;
+   }
+   if (res)
+      nir_def_rewrite_uses(&intr->def, res);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 /* nv50 solo sabe leer el grupo y el hilo local: el ID global se calcula */
 static bool
 tvk_lower_global_id_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -349,6 +445,8 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map)
             nir_metadata_control_flow, (void *)map);
    NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_tex_instr,
             nir_metadata_control_flow, (void *)map);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_image_instr,
+            nir_metadata_control_flow, (void *)map);
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
@@ -387,8 +485,8 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map)
             nir_var_shader_temp | nir_var_function_temp | nir_var_mem_shared |
             nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_push_const, NULL);
 
-   /* el compilador nv50 cuenta las ranuras g[] con num_ssbos */
-   nir->info.num_ssbos = TVK_MAX_SSBOS;
+   /* el compilador nv50 pone las imágenes de almacenamiento tras los num_ssbos primeros g[] */
+   nir->info.num_ssbos = map->sh->ssbo_count;
 
    /* E/S: el compilador usa driver_location como índice. En los vértices, el atributo i del
     * hardware = location i de Vulkan; el resto, por orden de location. */

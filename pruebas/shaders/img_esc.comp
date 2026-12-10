@@ -1,0 +1,11 @@
+#version 450
+// imageStore en una imagen 2D rgba8: (x, y, x^y, 255)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba8, set = 0, binding = 0) uniform writeonly image2D im;
+void main()
+{
+   ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+   if (any(greaterThanEqual(p, imageSize(im))))
+      return;
+   imageStore(im, p, vec4(p.x, p.y, (p.x ^ p.y) & 255, 255) / 255.0);
+}

@@ -11,6 +11,7 @@
 #include "util/mesa-blake3.h"
 #include "vk_alloc.h"
 #include "vk_descriptors.h"
+#include "vk_format.h"
 
 static bool
 tvk_descriptor_has_sampler(VkDescriptorType type)
@@ -283,18 +284,40 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
             }
          }
          break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         /* en cálculo, una ranura g[] (tvk_storage_info); en gráficos se lee con la TIC */
+         for (uint32_t i = 0; i < wr->descriptorCount; i++) {
+            struct tvk_descriptor *d = tvk_set_desc(set, wr->dstBinding, wr->dstArrayElement + i);
+            VK_FROM_HANDLE(tvk_image_view, view, wr->pImageInfo[i].imageView);
+            if (!d)
+               continue;
+            *d = (struct tvk_descriptor) { 0 };
+            if (!view)
+               continue;
+            struct tvk_image *img = tvk_view_image(view);
+            d->bo = img->mem ? &img->mem->bo : NULL;
+            d->tic = view->tic;
+            d->view = view;
+         }
+         break;
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
          for (uint32_t i = 0; i < wr->descriptorCount; i++) {
             struct tvk_descriptor *d = tvk_set_desc(set, wr->dstBinding, wr->dstArrayElement + i);
             VK_FROM_HANDLE(tvk_buffer_view, view, wr->pTexelBufferView[i]);
             if (!d)
                continue;
             *d = (struct tvk_descriptor) { 0 };
-            if (!view || !view->tic)
+            if (!view)
                continue;
             struct tvk_buffer *buf = container_of(view->vk.buffer, struct tvk_buffer, vk);
-            d->bo = buf->mem ? &buf->mem->bo : NULL;
+            if (!buf->mem)
+               continue;
+            d->bo = &buf->mem->bo;
             d->tic = view->tic;
+            d->addr = buf->addr + view->vk.offset;
+            d->range = view->vk.range;
+            d->bpp = vk_format_get_blocksize(view->vk.format);
          }
          break;
       default:

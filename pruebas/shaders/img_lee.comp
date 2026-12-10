@@ -1,0 +1,13 @@
+#version 450
+// imageLoad de una imagen 2D r32ui → o[y·ancho + x]
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(r32ui, set = 0, binding = 0) uniform readonly uimage2D im;
+layout(set = 0, binding = 1) buffer B { uint o[]; };
+void main()
+{
+   ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+   ivec2 t = imageSize(im);
+   if (any(greaterThanEqual(p, t)))
+      return;
+   o[p.y * t.x + p.x] = imageLoad(im, p).x;
+}
