@@ -498,6 +498,15 @@ tvk_flush_compute(struct tvk_cmd_buffer *cmd)
       memcpy(p, info, sizeof(info));
    }
 
+   /* texturas y samplers (en cálculo, la etapa 3 del hardware) */
+   if (sh->tex_count || sh->smp_count) {
+      tvk_emit_textures(cmd, sh, &cmd->cs.d, 3);
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_TIC_FLUSH, 1);
+      p[0] = 0;
+      p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_TSC_FLUSH, 1);
+      p[0] = 0;
+   }
+
    /* UBO → buffer de constantes 96+j → c(1+j) */
    for (uint32_t j = 0; j < sh->ubo_count; j++) {
       uint64_t addr = 0;

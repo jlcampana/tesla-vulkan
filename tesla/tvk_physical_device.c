@@ -131,6 +131,11 @@ tvk_get_device_features(struct vk_features *f)
       .samplerAnisotropy = true,          /* estado: anisotropia */
       .largePoints = true,                /* estado: puntos */
       .shaderClipDistance = true,         /* estado: recorte */
+      /* índices calculados en arrays de descriptores: cadena de if en NIR (imagenes: indices) */
+      .shaderUniformBufferArrayDynamicIndexing = true,
+      .shaderSampledImageArrayDynamicIndexing = true,
+      .shaderStorageBufferArrayDynamicIndexing = true,
+      .shaderStorageImageArrayDynamicIndexing = true,
       .shaderCullDistance = true,         /* estado: eliminacion */
       .imageCubeArray = true,             /* triangulo: cubo_array */
       .textureCompressionBC = true,       /* triangulo: bc1; formatos: bc7, bc6h (BC6H/BC7 emulados) */

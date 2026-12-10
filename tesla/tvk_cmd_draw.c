@@ -17,6 +17,7 @@
 #include "vk_graphics_state.h"
 
 #include "nv50/nv50_3d.xml.h"
+#include "nv50/nv50_compute.xml.h"
 #include "pipe/p_shader_tokens.h"
 #include "nv50/nv50_3ddefs.xml.h"
 #include "nv_object.xml.h"
@@ -903,6 +904,62 @@ tvk_slot_image_desc(const struct tvk_desc_state *ds, const struct tvk_slot *slot
    return &set->desc[slot->desc_index];
 }
 
+/* Texturas y samplers de un shader. stage: etapa del hardware (0 VP, 1 GP, 2 FP; 3 cálculo, en el objeto de
+ * cálculo, que tiene sus propios métodos y una sola etapa) */
+void
+tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const struct tvk_desc_state *ds,
+                  unsigned stage)
+{
+   struct tvk_device *dev = container_of(cmd->vk.base.device, struct tvk_device, vk);
+   const bool cp = stage == 3;
+   const unsigned subc = cp ? TVK_SUBC_CP : S3D;
+   const uint32_t cb_addr = cp ? NV50_COMPUTE_CB_ADDR : NV50_3D_CB_ADDR;
+   const uint32_t cb_data = cp ? NV50_COMPUTE_CB_DATA(0) : NV50_3D_CB_DATA(0);
+   const uint32_t bind_tic = cp ? NV50_COMPUTE_BIND_TIC : NV50_3D_BIND_TIC(stage);
+   const uint32_t bind_tsc = cp ? NV50_COMPUTE_BIND_TSC : NV50_3D_BIND_TSC(stage);
+   uint32_t *p;
+
+   /* imágenes con muestras: (ms_x, ms_y) de cada unidad en AUX para texelFetch (el compilador las busca
+    * en suInfoBase + 2·16·8 por etapa anterior: el FP va tras el VP y el GP) */
+   bool hay_ms = false;
+   uint32_t ms_info[2 * TVK_MAX_TEXTURES] = { 0 };
+   for (uint32_t u = 0; u < sh->tex_count; u++) {
+      const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->tex[u]);
+      if (d && d->tic && d->view && tvk_view_image(d->view)->ms_x) {
+         ms_info[2 * u] = tvk_view_image(d->view)->ms_x;
+         ms_info[2 * u + 1] = tvk_view_image(d->view)->ms_y;
+         hay_ms = true;
+      }
+   }
+   if (hay_ms) {
+      tvk_cmd_1(cmd, subc, cb_addr,
+                ((TVK_CB_AUX_TEX_MS_OFFSET + stage * 16 * 2 * 4) << (8 - 2)) | TVK_CB_AUX);
+      p = tvk_cmd_mthd_ni(cmd, subc, cb_data, 2 * sh->tex_count);
+      memcpy(p, ms_info, 2 * sh->tex_count * sizeof(uint32_t));
+   }
+
+   /* texturas y samplers: la unidad u usa la entrada TIC o TSC del descriptor */
+   for (uint32_t u = 0; u < sh->tex_count; u++) {
+      const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->tex[u]);
+      if (!d || !d->tic) {
+         tvk_cmd_1(cmd, subc, bind_tic, u << 1);
+         continue;
+      }
+      if (d->bo)
+         tvk_cmd_ref_bo(cmd, d->bo, false);
+      uint32_t tic = d->tic;
+      if (sh->tex[u].comp && d->view)
+         tic = tvk_view_gather_tic(dev, d->view, sh->tex[u].comp);
+      tvk_cmd_1(cmd, subc, bind_tic, (tic << 9) | (u << 1) | 1);
+   }
+   /* las unidades sin sampler (texel buffers) llevan el de por defecto: sin TSC válido no leen nada */
+   for (uint32_t u = 0; u < MAX2(sh->smp_count, sh->tex_count); u++) {
+      const struct tvk_descriptor *d = u < sh->smp_count ? tvk_slot_image_desc(ds, &sh->smp[u]) : NULL;
+      uint32_t tsc = d && d->tsc ? d->tsc : dev->null_tsc;
+      tvk_cmd_1(cmd, subc, bind_tsc, (tsc << 12) | (u << 4) | 1);
+   }
+}
+
 static void
 tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsigned stage)
 {
@@ -941,47 +998,7 @@ tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsi
    tvk_cmd_1(cmd, S3D, NV50_3D_SET_PROGRAM_CB,
              (pcb << 12) | (0 << 8) | prog | NV50_3D_SET_PROGRAM_CB_VALID);
 
-   /* imágenes con muestras: (ms_x, ms_y) de cada unidad en AUX para texelFetch (el compilador las busca
-    * en suInfoBase + 2·16·8 por etapa anterior: el FP va tras el VP y el GP) */
-   bool hay_ms = false;
-   uint32_t ms_info[2 * TVK_MAX_TEXTURES] = { 0 };
-   for (uint32_t u = 0; u < sh->tex_count; u++) {
-      const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->tex[u]);
-      if (d && d->tic && d->view && tvk_view_image(d->view)->ms_x) {
-         ms_info[2 * u] = tvk_view_image(d->view)->ms_x;
-         ms_info[2 * u + 1] = tvk_view_image(d->view)->ms_y;
-         hay_ms = true;
-      }
-   }
-   if (hay_ms) {
-      tvk_cmd_1(cmd, S3D, NV50_3D_CB_ADDR,
-                ((TVK_CB_AUX_TEX_MS_OFFSET + stage * 16 * 2 * 4) << (8 - 2)) | TVK_CB_AUX);
-      p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), 2 * sh->tex_count);
-      memcpy(p, ms_info, 2 * sh->tex_count * sizeof(uint32_t));
-   }
-
-   /* texturas y samplers: la unidad u usa la entrada TIC o TSC del descriptor */
-   const unsigned tstage = stage;
-   for (uint32_t u = 0; u < sh->tex_count; u++) {
-      const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->tex[u]);
-      if (!d || !d->tic) {
-         tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TIC(tstage), u << 1);
-         continue;
-      }
-      if (d->bo)
-         tvk_cmd_ref_bo(cmd, d->bo, false);
-      uint32_t tic = d->tic;
-      if (sh->tex[u].comp && d->view)
-         tic = tvk_view_gather_tic(container_of(cmd->vk.base.device, struct tvk_device, vk), d->view,
-                                   sh->tex[u].comp);
-      tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TIC(tstage), (tic << 9) | (u << 1) | 1);
-   }
-   /* las unidades sin sampler (texel buffers) llevan el de por defecto: sin TSC válido no leen nada */
-   for (uint32_t u = 0; u < MAX2(sh->smp_count, sh->tex_count); u++) {
-      const struct tvk_descriptor *d = u < sh->smp_count ? tvk_slot_image_desc(ds, &sh->smp[u]) : NULL;
-      uint32_t tsc = d && d->tsc ? d->tsc : dev->null_tsc;
-      tvk_cmd_1(cmd, S3D, NV50_3D_BIND_TSC(tstage), (tsc << 12) | (u << 4) | 1);
-   }
+   tvk_emit_textures(cmd, sh, ds, stage);
    (void)dev;
 }
 

@@ -17,6 +17,7 @@
  *   fragmento   imageLoad e imageSize en un fragment shader
  *   sin_formato formatos sin formato en el shader (shaderStorageImage{Read,Write}WithoutFormat)
  *   texel_sin_fmt  texel_buf sin formato en el shader
+ *   indices     índices calculados en arrays de UBO, SSBO, texturas e imágenes (y length() de un SSBO del array)
  * SPDX-License-Identifier: MIT
  */
 #define L 64
@@ -32,6 +33,7 @@
 #include "img_fmt.spv.h"
 #include "img_sinfmt.spv.h"
 #include "img_bufsf.spv.h"
+#include "img_idx.spv.h"
 #include "img_frag_frag.spv.h"
 #include "fmt_vert.spv.h"
 
@@ -47,7 +49,7 @@ imagen_g(VkImageType tipo, VkFormat f, VkExtent3D e, uint32_t niveles, uint32_t 
    MIRA(vkCreateImage(dev, &(VkImageCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = tipo, .format = f, .extent = e, .mipLevels = niveles, .arrayLayers = capas,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                  VK_IMAGE_USAGE_TRANSFER_DST_BIT }, NULL, &r.i));
    VkMemoryRequirements req;
    vkGetImageMemoryRequirements(dev, r.i, &req);
@@ -585,12 +587,141 @@ p_fragmento(void)
    return resultado("fragmento", malos, primero);
 }
 
+static int
+p_indices(void)
+{
+   struct buf ubo[3], ssbo[2];
+   struct imgv tex[3], im[2];
+   struct buf sal = buffer(16 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   struct buf ent = buffer(4 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   struct buf baja = buffer(2 * 2 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   uint32_t *e = ent.p;
+   for (int k = 0; k < 3; k++) {
+      ubo[k] = buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+      ((uint32_t *)ubo[k].p)[0] = 100 * (k + 1);
+      tex[k] = imagen_g(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, (VkExtent3D){ 1, 1, 1 }, 1, 1,
+                        VK_IMAGE_VIEW_TYPE_2D, 0);
+      e[k] = 10 * (k + 1);
+   }
+   for (int k = 0; k < 2; k++) {
+      ssbo[k] = buffer(16 * 4 * (k + 1), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+      memset(ssbo[k].p, 0xee, 16 * 4 * (k + 1));
+      im[k] = imagen_g(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, (VkExtent3D){ 2, 1, 1 }, 1, 1,
+                       VK_IMAGE_VIEW_TYPE_2D, 0);
+   }
+   e[3] = 0;
+   memset(sal.p, 0xee, 16 * 4);
+
+   VkSampler smp;
+   MIRA(vkCreateSampler(dev, &(VkSamplerCreateInfo){ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST }, NULL, &smp));
+   const VkDescriptorSetLayoutBinding lb[] = {
+      { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3, VK_SHADER_STAGE_COMPUTE_BIT },
+      { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT },
+      { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3, VK_SHADER_STAGE_COMPUTE_BIT },
+      { 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT },
+      { 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+   };
+   const VkDescriptorPoolSize ps[] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 },
+      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 },
+   };
+   struct conj c;
+   MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 5, .pBindings = lb },
+        NULL, &c.dsl));
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &c.dsl },
+        NULL, &c.pl));
+   MIRA(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 4,
+        .pPoolSizes = ps }, NULL, &c.dp));
+   MIRA(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = c.dp,
+        .descriptorSetCount = 1, .pSetLayouts = &c.dsl }, &c.ds));
+   VkDescriptorBufferInfo bu[3], bs[2], bo = { sal.b, 0, VK_WHOLE_SIZE };
+   VkDescriptorImageInfo it[3], ii[2];
+   for (int k = 0; k < 3; k++) {
+      bu[k] = (VkDescriptorBufferInfo){ ubo[k].b, 0, VK_WHOLE_SIZE };
+      it[k] = (VkDescriptorImageInfo){ smp, tex[k].v, VK_IMAGE_LAYOUT_GENERAL };
+   }
+   for (int k = 0; k < 2; k++) {
+      bs[k] = (VkDescriptorBufferInfo){ ssbo[k].b, 0, VK_WHOLE_SIZE };
+      ii[k] = (VkDescriptorImageInfo){ .imageView = im[k].v, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+   }
+#define W(bnd, n, tipo, campo, info) { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c.ds, \
+      .dstBinding = bnd, .descriptorCount = n, .descriptorType = VK_DESCRIPTOR_TYPE_##tipo, .campo = info }
+   const VkWriteDescriptorSet w[] = {
+      W(0, 3, UNIFORM_BUFFER, pBufferInfo, bu), W(1, 2, STORAGE_BUFFER, pBufferInfo, bs),
+      W(2, 3, COMBINED_IMAGE_SAMPLER, pImageInfo, it), W(3, 2, STORAGE_IMAGE, pImageInfo, ii),
+      W(4, 1, STORAGE_BUFFER, pBufferInfo, &bo),
+   };
+#undef W
+   vkUpdateDescriptorSets(dev, 5, w, 0, NULL);
+
+   VkCommandBuffer cb = empezar();
+   for (int k = 0; k < 3; k++)
+      vkCmdCopyBufferToImage(cb, ent.b, tex[k].i, VK_IMAGE_LAYOUT_GENERAL, 1, &(VkBufferImageCopy){
+                             .bufferOffset = 4 * k, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                             .imageExtent = { 1, 1, 1 } });
+   /* im[k] = { k + 1, 0 } (el texel 1 cuenta los atómicos) */
+   for (int k = 0; k < 2; k++)
+      vkCmdUpdateBuffer(cb, baja.b, 8 * k, 8, (uint32_t[]){ k + 1, 0 });
+   barrera_global(cb);
+   for (int k = 0; k < 2; k++)
+      vkCmdCopyBufferToImage(cb, baja.b, im[k].i, VK_IMAGE_LAYOUT_GENERAL, 1, &(VkBufferImageCopy){
+                             .bufferOffset = 8 * k, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                             .imageExtent = { 2, 1, 1 } });
+   barrera_global(cb);
+   despachar(cb, img_idx, sizeof(img_idx), &c, 1, 1, 1);
+   for (int k = 0; k < 2; k++)
+      vkCmdCopyImageToBuffer(cb, im[k].i, VK_IMAGE_LAYOUT_GENERAL, baja.b, 1, &(VkBufferImageCopy){
+                             .bufferOffset = 8 * k, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                             .imageExtent = { 2, 1, 1 } });
+   terminar(cb);
+   limpiar();
+
+   int malos = 0;
+   char primero[128] = "";
+   for (uint32_t i = 0; i < 16; i++) {
+      const uint32_t esp = 100 * (i % 3 + 1) + 10 * ((i + 1) % 3 + 1) + (i % 2 + 1);
+      if (((uint32_t *)ssbo[i % 2].p)[i] != esp)
+         FALLO("s[%u].v[%u]=%u quería %u", i % 2, i, ((uint32_t *)ssbo[i % 2].p)[i], esp);
+      if (((uint32_t *)ssbo[(i + 1) % 2].p)[i] != 0xeeeeeeee)
+         FALLO("s[%u].v[%u] escrito (%08x)", (i + 1) % 2, i, ((uint32_t *)ssbo[(i + 1) % 2].p)[i]);
+      if (((uint32_t *)sal.p)[i] != 16 * ((i + 1) % 2 + 1))
+         FALLO("length() de s[%u] = %u", (i + 1) % 2, ((uint32_t *)sal.p)[i]);
+   }
+   for (int k = 0; k < 2; k++)
+      if (((uint32_t *)baja.p)[2 * k] != (uint32_t)k + 1 || ((uint32_t *)baja.p)[2 * k + 1] != 8)
+         FALLO("im[%d] = {%u, %u} quería {%d, 8}", k, ((uint32_t *)baja.p)[2 * k], ((uint32_t *)baja.p)[2 * k + 1], k + 1);
+
+   vkDestroySampler(dev, smp, NULL);
+   conjunto_fin(&c);
+   for (int k = 0; k < 3; k++) {
+      buffer_fin(&ubo[k]);
+      imagen_g_fin(&tex[k]);
+   }
+   for (int k = 0; k < 2; k++) {
+      buffer_fin(&ssbo[k]);
+      imagen_g_fin(&im[k]);
+   }
+   buffer_fin(&sal);
+   buffer_fin(&ent);
+   buffer_fin(&baja);
+   return resultado("indices", malos, primero);
+}
+
 int
 main(int argc, char **argv)
 {
    iniciar(&(VkPhysicalDeviceFeatures){ .shaderStorageImageExtendedFormats = VK_TRUE,
                                         .shaderStorageImageReadWithoutFormat = VK_TRUE,
-                                        .shaderStorageImageWriteWithoutFormat = VK_TRUE });
+                                        .shaderStorageImageWriteWithoutFormat = VK_TRUE,
+                                        .shaderUniformBufferArrayDynamicIndexing = VK_TRUE,
+                                        .shaderSampledImageArrayDynamicIndexing = VK_TRUE,
+                                        .shaderStorageBufferArrayDynamicIndexing = VK_TRUE,
+                                        .shaderStorageImageArrayDynamicIndexing = VK_TRUE });
    if (!soporta(VK_FORMAT_R32_UINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
       printf("sin imágenes de almacenamiento\n");
       return 1;
@@ -609,6 +740,7 @@ main(int argc, char **argv)
    if (SI("formatos")) fallos += p_formatos("formatos", img_fmt, sizeof(img_fmt));
    if (SI("sin_formato")) fallos += p_formatos("sin_formato", img_sinfmt, sizeof(img_sinfmt));
    if (SI("fragmento")) fallos += p_fragmento();
+   if (SI("indices")) fallos += p_indices();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    acabar();
    return fallos ? 1 : 0;

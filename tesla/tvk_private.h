@@ -693,6 +693,8 @@ struct tvk_cmd_indirect {
 
 void tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d);
 void tvk_emit_xfb_offset(struct tvk_cmd_buffer *cmd, unsigned b, uint32_t offset);
+void tvk_emit_textures(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, const struct tvk_desc_state *ds,
+                       unsigned stage);
 void tvk_xfb_contar(struct tvk_cmd_buffer *cmd, bool on);
 void tvk_cond_pausa(struct tvk_cmd_buffer *cmd, bool pausa);
 void tvk_emit_dispatch(struct tvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz);

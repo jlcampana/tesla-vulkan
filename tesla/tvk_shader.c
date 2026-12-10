@@ -276,22 +276,114 @@ tvk_lower_descriptors_instr(nir_builder *b, nir_intrinsic_instr *intr, void *dat
    }
 }
 
-/* Texturas: la deref de la variable → unidad de textura (TIC) y de sampler (TSC), las mismas */
-/* Unidad del hardware para un deref de imagen o sampler (los índices dinámicos no: elemento 0) */
-static unsigned
-tvk_tex_unit(nir_src src, const int16_t units[TVK_MAX_SETS][64])
+/* Índices dinámicos en arrays de descriptores (shader*ArrayDynamicIndexing): el hardware lleva la unidad de
+ * textura, la ranura c[] y la g[] en la instrucción, así que se elige al ejecutar con una cadena de if (un
+ * índice fuera del array da el último elemento: el resultado no está definido en Vulkan). emite(b, i, data)
+ * genera el acceso al elemento i y devuelve su resultado (NULL si no tiene). */
+typedef nir_def *(*tvk_emite_fn)(nir_builder *b, unsigned i, void *data);
+
+static nir_def *
+tvk_cadena(nir_builder *b, nir_def *idx, unsigned i, unsigned n, tvk_emite_fn emite, void *data)
+{
+   if (i + 1 >= n)
+      return emite(b, i, data);
+   nir_push_if(b, nir_ieq_imm(b, idx, i));
+   nir_def *a = emite(b, i, data);
+   nir_push_else(b, NULL);
+   nir_def *e = tvk_cadena(b, idx, i + 1, n, emite, data);
+   nir_pop_if(b, NULL);
+   return a ? nir_if_phi(b, a, e) : NULL;
+}
+
+/* Un deref de imagen o sampler: unidad del elemento 0, índice dinámico (NULL si es constante) y longitud */
+struct tvk_deref_unit {
+   unsigned unit;
+   nir_def *dyn;
+   unsigned len;
+};
+
+static struct tvk_deref_unit
+tvk_deref_unit(nir_src src, const int16_t units[TVK_MAX_SETS][64], unsigned max)
 {
    nir_deref_instr *deref = nir_src_as_deref(src);
+   struct tvk_deref_unit r = { 0, NULL, 1 };
    uint32_t elem = 0;
    if (deref->deref_type == nir_deref_type_array) {
       if (nir_src_is_const(deref->arr.index))
          elem = nir_src_as_uint(deref->arr.index);
+      else
+         r.dyn = deref->arr.index.ssa;
       deref = nir_deref_instr_parent(deref);
    }
    nir_variable *var = nir_deref_instr_get_variable(deref);
    uint32_t set = var->data.descriptor_set, binding = var->data.binding;
    int unit = (set < TVK_MAX_SETS && binding < 64) ? units[set][binding] : -1;
-   return unit < 0 ? 0 : unit + elem;
+   r.unit = unit < 0 ? 0 : unit + elem;
+   if (r.dyn) {
+      unsigned len = glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 0;
+      r.len = MAX2(1, MIN2(len ? len : max, max > r.unit ? max - r.unit : 1));
+   }
+   return r;
+}
+
+/* Texturas: la deref de la variable → unidad de textura (TIC) y de sampler (TSC), las mismas */
+/* gather de verde, azul o alfa: otra unidad con la misma imagen y una TIC con ese componente en X */
+static void
+tvk_tex_gather_comp(struct tvk_shader *sh, nir_tex_instr *tex)
+{
+   if (tex->op != nir_texop_tg4 || !tex->component || tex->is_shadow)
+      return;
+   struct tvk_slot slot = sh->tex[tex->texture_index];
+   slot.comp = tex->component;
+   unsigned u;
+   for (u = 0; u < sh->tex_count; u++)
+      if (sh->tex[u].set == slot.set && sh->tex[u].desc_index == slot.desc_index &&
+          sh->tex[u].comp == slot.comp)
+         break;
+   if (u == sh->tex_count && sh->tex_count < TVK_MAX_TEXTURES)
+      sh->tex[sh->tex_count++] = slot;
+   if (u < sh->tex_count) {
+      tex->texture_index = u;
+      tex->component = 0;
+   }
+}
+
+struct tvk_tex_dyn {
+   nir_tex_instr *tex;
+   struct tvk_shader *sh;
+   struct tvk_deref_unit t, s;
+   unsigned ti;            /* elemento de textura ya elegido (cadena de sampler anidada) */
+};
+
+static nir_def *tvk_tex_emite_s(nir_builder *b, unsigned i, void *data);
+
+static nir_def *
+tvk_tex_emite_final(nir_builder *b, struct tvk_tex_dyn *d, unsigned ti, unsigned si)
+{
+   nir_tex_instr *c = nir_instr_as_tex(nir_instr_clone(b->shader, &d->tex->instr));
+   c->texture_index = d->t.unit + ti;
+   c->sampler_index = d->s.unit + si;
+   tvk_tex_gather_comp(d->sh, c);
+   nir_builder_instr_insert(b, &c->instr);
+   return &c->def;
+}
+
+static nir_def *
+tvk_tex_emite_t(nir_builder *b, unsigned i, void *data)
+{
+   struct tvk_tex_dyn *d = data;
+   if (d->s.dyn && d->s.dyn != d->t.dyn) {
+      d->ti = i;
+      return tvk_cadena(b, d->s.dyn, 0, d->s.len, tvk_tex_emite_s, d);
+   }
+   return tvk_tex_emite_final(b, d, i, d->s.dyn ? i : 0);
+}
+
+static nir_def *
+tvk_tex_emite_s(nir_builder *b, unsigned i, void *data)
+{
+   struct tvk_tex_dyn *d = data;
+   return tvk_tex_emite_final(b, d, d->ti, i);
 }
 
 static bool
@@ -305,33 +397,27 @@ tvk_lower_tex_instr(nir_builder *b, nir_instr *instr, void *data)
    int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
    if (idx < 0)
       return false;
-   tex->texture_index = tvk_tex_unit(tex->src[idx].src, map->tex);
+   struct tvk_tex_dyn d = { .tex = tex, .sh = map->sh };
+   d.t = tvk_deref_unit(tex->src[idx].src, map->tex, map->sh->tex_count);
    nir_tex_instr_remove_src(tex, idx);
-
-   /* gather de verde, azul o alfa: otra unidad con la misma imagen y una TIC con ese componente en X */
-   if (tex->op == nir_texop_tg4 && tex->component && !tex->is_shadow) {
-      struct tvk_shader *sh = map->sh;
-      struct tvk_slot slot = sh->tex[tex->texture_index];
-      slot.comp = tex->component;
-      unsigned u;
-      for (u = 0; u < sh->tex_count; u++)
-         if (sh->tex[u].set == slot.set && sh->tex[u].desc_index == slot.desc_index &&
-             sh->tex[u].comp == slot.comp)
-            break;
-      if (u == sh->tex_count && sh->tex_count < TVK_MAX_TEXTURES)
-         sh->tex[sh->tex_count++] = slot;
-      if (u < sh->tex_count) {
-         tex->texture_index = u;
-         tex->component = 0;
-      }
-   }
-
+   d.s = (struct tvk_deref_unit) { 0, NULL, 1 };
    idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
-   tex->sampler_index = 0;
    if (idx >= 0) {
-      tex->sampler_index = tvk_tex_unit(tex->src[idx].src, map->smp);
+      d.s = tvk_deref_unit(tex->src[idx].src, map->smp, map->sh->smp_count);
       nir_tex_instr_remove_src(tex, idx);
    }
+   tex->texture_index = d.t.unit;
+   tex->sampler_index = d.s.unit;
+
+   if (!d.t.dyn && !d.s.dyn) {
+      tvk_tex_gather_comp(map->sh, tex);
+      return true;
+   }
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *r = d.t.dyn ? tvk_cadena(b, d.t.dyn, 0, d.t.len, tvk_tex_emite_t, &d)
+                        : tvk_cadena(b, d.s.dyn, 0, d.s.len, tvk_tex_emite_s, &d);
+   nir_def_rewrite_uses(&tex->def, r);
+   nir_instr_remove(&tex->instr);
    return true;
 }
 
@@ -355,12 +441,12 @@ tvk_image_sin_formato(nir_builder *b, nir_intrinsic_instr *intr, nir_def *fmt,
    return dest ? nir_if_phi(b, &c->def, e) : NULL;
 }
 
-static void
+static nir_def *
 tvk_lower_image_sin_formato(nir_builder *b, nir_intrinsic_instr *intr, unsigned g)
 {
    if ((intr->intrinsic != nir_intrinsic_image_load && intr->intrinsic != nir_intrinsic_image_store) ||
        nir_intrinsic_format(intr) != PIPE_FORMAT_NONE)
-      return;
+      return nir_intrinsic_infos[intr->intrinsic].has_dest ? &intr->def : NULL;
    const nir_alu_type t = nir_alu_type_get_base_type(intr->intrinsic == nir_intrinsic_image_load
                                                         ? nir_intrinsic_dest_type(intr)
                                                         : nir_intrinsic_src_type(intr));
@@ -380,39 +466,17 @@ tvk_lower_image_sin_formato(nir_builder *b, nir_intrinsic_instr *intr, unsigned 
    if (r)
       nir_def_rewrite_uses(&intr->def, r);
    nir_instr_remove(&intr->instr);
+   return r;
 }
 
 /* Imágenes de almacenamiento. En cálculo, image_deref_* → image_* con el índice de la imagen (el codegen
  * le suma num_ssbos para la ranura g[]). En gráficos no hay memoria global: imageLoad → texelFetch e
  * imageSize → textureSize con la TIC de la vista; las escrituras y atómicos no se pueden (las features
  * fragmentStoresAndAtomics y vertexPipelineStoresAndAtomics están apagadas). */
-static bool
-tvk_lower_image_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+/* imageLoad e imageSize de la unidad de textura unit en un shader gráfico */
+static nir_def *
+tvk_image_gfx(nir_builder *b, nir_intrinsic_instr *intr, unsigned unit)
 {
-   const struct tvk_slot_map *map = data;
-   switch (intr->intrinsic) {
-   case nir_intrinsic_image_deref_load:
-   case nir_intrinsic_image_deref_store:
-   case nir_intrinsic_image_deref_atomic:
-   case nir_intrinsic_image_deref_atomic_swap:
-   case nir_intrinsic_image_deref_size:
-   case nir_intrinsic_image_deref_samples:
-      break;
-   default:
-      return false;
-   }
-   const unsigned unit = tvk_tex_unit(intr->src[0], map->img);
-   b->cursor = nir_before_instr(&intr->instr);
-
-   if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
-      if (map->sh->ssbo_count + unit >= TVK_MAX_SSBOS)
-         mesa_logw("tesla: demasiados SSBO e imágenes de almacenamiento (%u + %u)", map->sh->ssbo_count,
-                   unit + 1);
-      nir_rewrite_image_intrinsic(intr, nir_imm_int(b, unit), false);
-      tvk_lower_image_sin_formato(b, intr, map->sh->ssbo_count + unit);
-      return true;
-   }
-
    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    const bool cube = dim == GLSL_SAMPLER_DIM_CUBE;
    bool array = nir_intrinsic_image_array(intr);
@@ -460,12 +524,58 @@ tvk_lower_image_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
       break;
    }
-   if (res)
-      nir_def_rewrite_uses(&intr->def, res);
+   return res;
+}
+
+
+struct tvk_img_dyn {
+   nir_intrinsic_instr *intr;
+   struct tvk_shader *sh;
+   struct tvk_deref_unit u;
+};
+
+/* El acceso al elemento i del array (unit + i): en cálculo, una copia con el índice de la imagen */
+static nir_def *
+tvk_image_emite(nir_builder *b, unsigned i, void *data)
+{
+   struct tvk_img_dyn *d = data;
+   const unsigned unit = d->u.unit + i;
+   if (b->shader->info.stage != MESA_SHADER_COMPUTE)
+      return tvk_image_gfx(b, d->intr, unit);
+   if (d->sh->ssbo_count + unit >= TVK_MAX_SSBOS)
+      mesa_logw("tesla: demasiados SSBO e imágenes de almacenamiento (%u + %u)", d->sh->ssbo_count, unit + 1);
+   nir_def *idx = nir_imm_int(b, unit);   /* antes de la copia, que lo usa */
+   nir_intrinsic_instr *c = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &d->intr->instr));
+   nir_builder_instr_insert(b, &c->instr);
+   nir_rewrite_image_intrinsic(c, idx, false);
+   return tvk_lower_image_sin_formato(b, c, d->sh->ssbo_count + unit);
+}
+
+static bool
+tvk_lower_image_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct tvk_slot_map *map = data;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
+      break;
+   default:
+      return false;
+   }
+   const bool cs = b->shader->info.stage == MESA_SHADER_COMPUTE;
+   struct tvk_img_dyn d = { intr, map->sh };
+   d.u = tvk_deref_unit(intr->src[0], map->img, cs ? map->sh->img_count : map->sh->tex_count);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *r = d.u.dyn ? tvk_cadena(b, d.u.dyn, 0, d.u.len, tvk_image_emite, &d) : tvk_image_emite(b, 0, &d);
+   if (r)
+      nir_def_rewrite_uses(&intr->def, r);
    nir_instr_remove(&intr->instr);
    return true;
 }
-
 /* nv50 solo sabe leer el grupo y el hilo local: el ID global se calcula */
 static bool
 tvk_lower_global_id_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -637,6 +747,57 @@ tvk_robust_filter(const nir_intrinsic_instr *intr, const void *data)
    }
 }
 
+/* UBO y SSBO con índice de buffer calculado: la ranura c[] o g[] va en la instrucción */
+struct tvk_buf_dyn {
+   nir_intrinsic_instr *intr;
+   unsigned base;
+};
+
+static nir_def *
+tvk_buf_emite(nir_builder *b, unsigned i, void *data)
+{
+   struct tvk_buf_dyn *d = data;
+   nir_def *idx = nir_imm_int(b, d->base + i);
+   nir_intrinsic_instr *c = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &d->intr->instr));
+   nir_builder_instr_insert(b, &c->instr);
+   nir_src_rewrite(nir_get_io_index_src(c), idx);
+   return nir_intrinsic_infos[c->intrinsic].has_dest ? &c->def : NULL;
+}
+
+static bool
+tvk_lower_buf_dyn_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct tvk_shader *sh = data;
+   unsigned base, n;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+      base = 1;   /* c0: constantes de empuje */
+      n = sh->ubo_count;
+      break;
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_get_ssbo_size:
+      base = 0;
+      n = sh->ssbo_count;
+      break;
+   default:
+      return false;
+   }
+   nir_src *src = nir_get_io_index_src(intr);
+   if (!src || nir_src_is_const(*src) || !n)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   struct tvk_buf_dyn d = { intr, base };
+   nir_def *idx = nir_iadd_imm(b, src->ssa, -(int)base);
+   nir_def *r = tvk_cadena(b, idx, 0, n, tvk_buf_emite, &d);
+   if (r)
+      nir_def_rewrite_uses(&intr->def, r);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 static void
 tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
 {
@@ -673,6 +834,7 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
                nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_buf_dyn_instr, nir_metadata_none, map->sh);
    /* textureGatherOffsets → cuatro gathers; desplazamientos calculados → coordenadas */
    const nir_lower_tex_options tex_opts = {
       .lower_tg4_offsets = true,

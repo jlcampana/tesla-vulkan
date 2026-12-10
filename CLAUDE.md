@@ -116,6 +116,12 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   sobre los formatos de almacenamiento del mismo tipo (float/int/uint) comparando con el enum pipe_format que el
   driver deja en la palabra libre 0x14 del bloque de la superficie (TVK_SU_INFO_FORMAT; texel buffers: d->pformat).
   Pruebas imagenes `sin_formato` y `texel_sin_fmt`.
+  Índices calculados en arrays de descriptores (shader{UniformBuffer,SampledImage,StorageBuffer,StorageImage}
+  ArrayDynamicIndexing): la unidad de textura y las ranuras c[]/g[] van en la instrucción, así que `tvk_cadena` hace
+  una cadena de if que clona el acceso por elemento (texturas y samplers en tvk_lower_tex_instr, anidadas si van con
+  índices distintos; imágenes en tvk_image_emite; UBO/SSBO en tvk_lower_buf_dyn_instr tras explicit_io, sobre todas
+  las ranuras del shader). Texturas en cálculo: `tvk_emit_textures` (compartida con el 3D, etapa 3 = objeto de cálculo,
+  BIND_TIC/BIND_TSC y TIC/TSC_FLUSH del CP); antes no se ligaban y leían 0. Prueba imagenes `indices`.
   vkmark (extraído en ~/vk/raiz, LD_LIBRARY_PATH a su lib) va entero sin ventana (`--winsys headless`, 129 puntos);
   con `--winsys wayland` se cae su plugin al crear la ventana con niri (wl_proxy_get_version de NULL), no el driver.
   robustBufferAccess (`pruebas/robusto.c`): las ranuras g[] ya cortan en su límite, pero cada acceso fuera da una
