@@ -9,6 +9,8 @@
  *   depth_bounds    la profundidad guardada (0.5) dentro o fuera de los límites
  *   anisotropia     sampler con anisotropía 16 sobre una textura de un color
  *   espejo          VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE (VK_KHR_sampler_mirror_clamp_to_edge)
+ *   borde           CLAMP_TO_BORDER con un color propio (VK_EXT_custom_border_color) en vistas RGBA8 y BGRA8, y
+ *                   con FLOAT_OPAQUE_WHITE
  *   puntos          puntos de 8 píxeles (gl_PointSize) con gl_PointCoord
  *   recorte         gl_ClipDistance quita la mitad izquierda
  *   eliminacion     gl_CullDistance negativa en los tres vértices quita el triángulo
@@ -388,9 +390,9 @@ p_depth_bounds(void)
 
 /* Dibuja la pantalla con est_tex.frag: textura de 16×16 con datos[], sampler si, coordenadas en v[].r,g */
 static void
-muestrear(const uint32_t *datos, const VkSamplerCreateInfo *si, const struct vtx v[3])
+muestrear_f(VkFormat fmt, const uint32_t *datos, const VkSamplerCreateInfo *si, const struct vtx v[3])
 {
-   struct img t = imagen_wh(FMT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 16, 16);
+   struct img t = imagen_wh(fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 16, 16);
    struct buf sube = buffer(16 * 16 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
    memcpy(sube.p, datos, 16 * 16 * 4);
    VkCommandBuffer cb = empezar();
@@ -435,6 +437,12 @@ muestrear(const uint32_t *datos, const VkSamplerCreateInfo *si, const struct vtx
    vkDestroySampler(dev, smp, NULL);
    buffer_fin(&sube);
    imagen_fin(&t);
+}
+
+static void
+muestrear(const uint32_t *datos, const VkSamplerCreateInfo *si, const struct vtx v[3])
+{
+   muestrear_f(FMT, datos, si, v);
 }
 
 static int
@@ -487,6 +495,45 @@ p_espejo(void)
    snprintf(d, sizeof(d), "%d píxeles mal (fila 0: %08x %08x %08x %08x)", malos, px[0][4], px[0][20],
             px[0][44], px[0][60]);
    return resultado("espejo", malos == 0, d);
+}
+
+/* CLAMP_TO_BORDER: textura verde, u de -1 a 5 a lo ancho (dentro de la textura en el tercio central de la
+ * pantalla, más o menos), el resto el color del borde */
+static int
+p_borde(void)
+{
+   uint32_t datos[16 * 16];
+   for (int i = 0; i < 16 * 16; i++)
+      datos[i] = 0xff00ff00;
+   const struct vtx v[] = { { -1, -1, 0.5, -1, 0.5, 0, 1 }, { 3, -1, 0.5, 5, 0.5, 0, 1 },
+                            { -1, 3, 0.5, -1, 0.5, 0, 1 } };
+   int mal = 0;
+   for (int caso = 0; caso < 3; caso++) {
+      const VkFormat f = caso == 1 ? VK_FORMAT_B8G8R8A8_UNORM : FMT;
+      const VkSamplerCustomBorderColorCreateInfoEXT cb = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+         .customBorderColor.float32 = { 0.2f, 0.4f, 0.6f, 0.8f }, .format = f };
+      muestrear_f(f, datos, &(VkSamplerCreateInfo){ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                  .pNext = caso < 2 ? &cb : NULL, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+                  .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                  .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                  .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                  .borderColor = caso < 2 ? VK_BORDER_COLOR_FLOAT_CUSTOM_EXT : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE }, v);
+      const uint32_t borde = caso < 2 ? 0xcc996633 : 0xffffffff;
+      int malos = 0;
+      for (int y = 0; y < L; y++)
+         for (int x = 0; x < L; x++) {
+            const float u = -1 + 1.5f * (1 + (-1 + (x + 0.5f) / (L / 2)));
+            if (fabsf(u) < 0.1f || fabsf(u - 1) < 0.1f)
+               continue;   /* frontera */
+            malos += !cerca(px[0][y * L + x], u > 0 && u < 1 ? 0xff00ff00 : borde, 1);
+         }
+      char d[96];
+      snprintf(d, sizeof(d), "%s: %d píxeles mal (fila 0: %08x %08x)",
+               caso == 0 ? "RGBA8" : caso == 1 ? "BGRA8" : "blanco", malos, px[0][2], px[0][32]);
+      mal += resultado(caso == 0 ? "borde_rgba" : caso == 1 ? "borde_bgra" : "borde_blanco", malos == 0, d);
+   }
+   return mal;
 }
 
 static int
@@ -587,9 +634,12 @@ main(int argc, char **argv)
       .wideLines = true, .logicOp = true, .depthBounds = true, .samplerAnisotropy = true, .largePoints = true,
       .shaderClipDistance = true, .shaderCullDistance = true, .dualSrcBlend = true,
    };
-   static const char *const ext[] = { "VK_KHR_sampler_mirror_clamp_to_edge" };
+   static const char *const ext[] = { "VK_KHR_sampler_mirror_clamp_to_edge", "VK_EXT_custom_border_color" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 1;
+   n_ext_dispositivo = 2;
+   pnext_dispositivo = &(VkPhysicalDeviceCustomBorderColorFeaturesEXT){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, .customBorderColors = VK_TRUE,
+      .customBorderColorWithoutFormat = VK_TRUE };
    iniciar(&f);
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl_vacio));
@@ -607,6 +657,7 @@ main(int argc, char **argv)
    if (SI("depth_bounds")) fallos += p_depth_bounds();
    if (SI("anisotropia")) fallos += p_anisotropia();
    if (SI("espejo")) fallos += p_espejo();
+   if (SI("borde")) fallos += p_borde();
    if (SI("puntos")) fallos += p_puntos();
    if (SI("recorte")) fallos += p_recorte(false);
    if (SI("eliminacion")) fallos += p_recorte(true);

@@ -234,4 +234,6 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   muestra se enciende MULTISAMPLE_ENABLE (los bordes de los triángulos no cambian; prueba muestras `alfa_uno_1`).
   sampler_mirror_clamp_to_edge: el TSC ya tenía MIRROR_ONCE_CLAMP_TO_EDGE; solo faltaba anunciarlo (prueba estado
   `espejo`).
-
+- custom_border_color: el runtime deja el color en `smp->vk.border_color_value` y la TSC lo guarda tal cual (bits
+  crudos, también los enteros). El hardware no le aplica el swizzle de la TIC (de ahí el quirk de nv50 en GL), así
+  que vale sin formato (`customBorderColorWithoutFormat`). Prueba estado `borde` (RGBA8, BGRA8, blanco opaco).

@@ -94,6 +94,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_index_type_uint8 = true,
       .EXT_index_type_uint8 = true,
       .EXT_4444_formats = true,
+      .EXT_custom_border_color = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
       /* de 1.2 que solo declaran (el compilador ya acepta SPIR-V 1.4+ y sus modos; subgrupos de 1 invocación) */
@@ -175,6 +176,8 @@ tvk_get_device_features(struct vk_features *f)
       .indexTypeUint8 = true,             /* u8 */
       .formatA4R4G4B4 = true,             /* 4444_formats */
       .formatA4B4G4R4 = true,
+      .customBorderColors = true,         /* custom_border_color: la TSC guarda el color tal cual */
+      .customBorderColorWithoutFormat = true,
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */
@@ -216,6 +219,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .maxPushConstantsSize = 128,
       .maxMemoryAllocationCount = 4096,
       .maxSamplerAllocationCount = 4000,
+      .maxCustomBorderColorSamplers = 4000,
       .bufferImageGranularity = 0x10000,
       .sparseAddressSpaceSize = 0,
       .maxBoundDescriptorSets = 4,
