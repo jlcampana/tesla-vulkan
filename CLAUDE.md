@@ -51,7 +51,11 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   al crear vista/sampler), copias imagen↔buffer por M2MF (`tvk_cmd_image.c`), render passes del runtime, dibujado
   (`tvk_cmd_draw.c`: todo el estado 3D se reemite en cada draw; índices leídos por el FIFO con una entrada IB),
   varyings y enlace VP→FP portados de nv50_program.c. Cara frontal: el sentido del hardware ya es el de Vulkan.
-  WSI de Mesa con copia a buffer lineal exportado como dma-buf (sin modificadores), BGRA8 primero. Consultas de
+  WSI de Mesa con copia a buffer lineal exportado como dma-buf (sin modificadores), BGRA8 primero.
+  dma-buf: GEM da el mismo handle a cada importación de un BO en el mismo fd, así que los BOs compartidos
+  (exportados o importados) se cuentan en `dev->bo_refs` (handle → memorias) y solo se cierra el handle con la
+  última; GetMemoryFdProperties cierra el suyo si no lo usa ninguna memoria (antes se quedaba abierto). Prueba
+  extensiones `dmabuf` (antes, liberar la importada cerraba el BO de la original: «Unknown handle» al enviar). Consultas de
   oclusión y tiempo (`tvk_query.c`). Pruebas: `pruebas/triangulo.c` (borrado, triángulo, profundidad, índices,
   textura, cara_cw/ccw). `TVK_DEBUG_VOLCAR=f.ppm` guarda un fotograma presentado (con la sesión bloqueada niri no
   enseña la ventana ni deja capturar, y da 1 aviso de fotograma por segundo). `LD_PRELOAD=~/vk/pila.so` imprime la

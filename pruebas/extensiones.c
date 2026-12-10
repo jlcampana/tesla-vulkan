@@ -13,6 +13,8 @@
  *   divisor       VK_EXT_vertex_attribute_divisor: color por instancia con divisor 2 y con divisor 0
  *   aspectos      D24S8: subir y leer la profundidad y el estarcido por separado (cada uno conserva el otro), y
  *                 CopyImage de un solo aspecto entre dos D24S8
+ *   dmabuf        VK_EXT_external_memory_dma_buf: exportar, importar en el mismo dispositivo (el mismo BO de GEM),
+ *                 liberar la importada y seguir usando la original; importar en otro dispositivo y leer
  *   borra_zs      vkCmdClearDepthStencilImage: D24S8 solo la profundidad y solo el estarcido (el otro se conserva),
  *                 D32F y D16 enteras
  *   condicional   VK_EXT_conditional_rendering: draws y ClearAttachments con valores 7, 0, 0 invertido y
@@ -23,6 +25,7 @@
  */
 #define L 32
 #include "comun.h"
+#include <unistd.h>
 
 #include "geo_vert.spv.h"
 #include "geo_frag.spv.h"
@@ -867,6 +870,106 @@ p_borra_zs(void)
    return resultado("borra_zs");
 }
 
+/* memoria visible desde la CPU para un buffer de tam bytes, exportable como dma-buf; el buffer queda ligado */
+static VkDeviceMemory
+memoria_dmabuf(VkDevice d, VkBuffer b, int importar)
+{
+   VkMemoryRequirements req;
+   vkGetBufferMemoryRequirements(d, b, &req);
+   VkDeviceMemory m;
+   const VkExportMemoryAllocateInfo exp = { .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                                            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+   const VkImportMemoryFdInfoKHR imp = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+                                         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                                         .fd = importar };
+   MIRA(vkAllocateMemory(d, &(VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = importar >= 0 ? (const void *)&imp : (const void *)&exp, .allocationSize = req.size,
+        .memoryTypeIndex = tipo_memoria(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) }, NULL, &m));
+   MIRA(vkBindBufferMemory(d, b, m, 0));
+   return m;
+}
+
+static VkBuffer
+buffer_externo(VkDevice d, VkDeviceSize tam)
+{
+   VkBuffer b;
+   MIRA(vkCreateBuffer(d, &(VkBufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = &(VkExternalMemoryBufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                                                      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT },
+        .size = tam, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT },
+        NULL, &b));
+   return b;
+}
+
+static int
+p_dmabuf(void)
+{
+   const VkDeviceSize T = 4096;
+   PFN_vkGetMemoryFdKHR get_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryFdKHR");
+   PFN_vkGetMemoryFdPropertiesKHR fd_props =
+      (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryFdPropertiesKHR");
+   VkBuffer ba = buffer_externo(dev, T), bb = buffer_externo(dev, T);
+   VkDeviceMemory ma = memoria_dmabuf(dev, ba, -1);
+   uint32_t *pa;
+   MIRA(vkMapMemory(dev, ma, 0, VK_WHOLE_SIZE, 0, (void **)&pa));
+   for (uint32_t i = 0; i < T / 4; i++)
+      pa[i] = i * 2654435761u;
+   int fd = -1;
+   MIRA(get_fd(dev, &(VkMemoryGetFdInfoKHR){ .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = ma,
+                                             .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT }, &fd));
+   VkMemoryFdPropertiesKHR fp = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
+   MIRA(fd_props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp));
+   if (!fp.memoryTypeBits)
+      FALLO("GetMemoryFdProperties sin tipos");
+   /* otro dispositivo (otro fd de DRM): la importación es un handle distinto */
+   int fd2 = dup(fd);
+   float prio = 1;
+   VkDevice dev2;
+   static const char *const ext2[] = { "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf" };
+   MIRA(vkCreateDevice(pd, &(VkDeviceCreateInfo){ .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio },
+        .enabledExtensionCount = 2, .ppEnabledExtensionNames = ext2 }, NULL, &dev2));
+   VkBuffer b2 = buffer_externo(dev2, T);
+   VkDeviceMemory m2 = memoria_dmabuf(dev2, b2, fd2);
+   uint32_t *p2;
+   MIRA(vkMapMemory(dev2, m2, 0, VK_WHOLE_SIZE, 0, (void **)&p2));
+   for (uint32_t i = 0; i < T / 4; i += 7)
+      if (p2[i] != i * 2654435761u)
+         FALLO("otro dispositivo [%u] = %08x", i, p2[i]);
+   vkUnmapMemory(dev2, m2);
+   vkDestroyBuffer(dev2, b2, NULL);
+   vkFreeMemory(dev2, m2, NULL);
+   vkDestroyDevice(dev2, NULL);
+
+   /* el mismo dispositivo: GEM da el mismo handle; se copia de la importada a un buffer y se libera */
+   VkDeviceMemory mb = memoria_dmabuf(dev, bb, fd);
+   struct buf sal = buffer(T, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   VkCommandBuffer cb = empezar();
+   vkCmdCopyBuffer(cb, bb, sal.b, 1, &(VkBufferCopy){ 0, 0, T });
+   terminar(cb);
+   for (uint32_t i = 0; i < T / 4; i += 7)
+      if (((uint32_t *)sal.p)[i] != i * 2654435761u)
+         FALLO("importada [%u] = %08x", i, ((uint32_t *)sal.p)[i]);
+   vkDestroyBuffer(dev, bb, NULL);
+   vkFreeMemory(dev, mb, NULL);
+   /* la original sigue viva: la CPU escribe y la gráfica copia */
+   for (uint32_t i = 0; i < T / 4; i++)
+      pa[i] = ~i;
+   memset(sal.p, 0, T);
+   cb = empezar();
+   vkCmdCopyBuffer(cb, ba, sal.b, 1, &(VkBufferCopy){ 0, 0, T });
+   terminar(cb);
+   for (uint32_t i = 0; i < T / 4; i += 7)
+      if (((uint32_t *)sal.p)[i] != ~i)
+         FALLO("original tras liberar la importada [%u] = %08x", i, ((uint32_t *)sal.p)[i]);
+   buffer_fin(&sal);
+   vkUnmapMemory(dev, ma);
+   vkDestroyBuffer(dev, ba, NULL);
+   vkFreeMemory(dev, ma, NULL);
+   return resultado("dmabuf");
+}
+
 static int
 p_resolver_z(void)
 {
@@ -990,6 +1093,7 @@ main(int argc, char **argv)
       "VK_KHR_imageless_framebuffer", "VK_KHR_image_format_list", "VK_KHR_index_type_uint8",
       "VK_KHR_timeline_semaphore", "VK_EXT_extended_dynamic_state", "VK_EXT_extended_dynamic_state2",
       "VK_EXT_host_query_reset", "VK_EXT_vertex_attribute_divisor", "VK_EXT_conditional_rendering",
+      "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
    };
    ext_dispositivo = ext;
    n_ext_dispositivo = sizeof(ext) / sizeof(ext[0]);
@@ -1050,6 +1154,7 @@ main(int argc, char **argv)
    if (SI("resolver_z")) fallos += p_resolver_z();
    if (SI("aspectos")) fallos += p_aspectos();
    if (SI("borra_zs")) fallos += p_borra_zs();
+   if (SI("dmabuf")) fallos += p_dmabuf();
    if (SI("divisor")) fallos += p_divisor();
    if (SI("condicional")) fallos += p_condicional();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);

@@ -18,6 +18,7 @@
 #include "vk_command_buffer.h"
 #include "util/u_dynarray.h"
 #include "util/format/u_formats.h"
+#include "util/hash_table.h"
 #include "vk_device.h"
 #include "vk_device_memory.h"
 #include "vk_instance.h"
@@ -208,6 +209,10 @@ struct tvk_device {
    simple_mtx_t code_lock;
    uint32_t code_used[3];    /* reparto simple de cada segmento VP/FP/GP (sin liberar todavía) */
    simple_mtx_t txc_lock;
+   /* BOs compartidos (exportados o importados): GEM da el mismo handle a cada importación en este fd, así que se
+    * cuentan y solo se cierra con la última memoria (handle → número de memorias) */
+   simple_mtx_t bo_refs_lock;
+   struct hash_table_u64 *bo_refs;
    BITSET_DECLARE(tic_used, TVK_TIC_COUNT);
    struct tvk_shader *fs_vacio;   /* para pipelines sin fragment shader (se compila la primera vez) */
    uint16_t null_tsc;   /* sampler por defecto (más cercano, recortar al borde) para unidades sin sampler */

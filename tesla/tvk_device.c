@@ -10,6 +10,7 @@
 #include "vk_pipeline_cache.h"
 
 #include <errno.h>
+#include <xf86drm.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -547,6 +548,8 @@ tvk_device_init_engines(struct tvk_device *dev)
    dev->null_tsc = tvk_default_tsc(dev);
    simple_mtx_init(&dev->code_lock, mtx_plain);
    simple_mtx_init(&dev->txc_lock, mtx_plain);
+   simple_mtx_init(&dev->bo_refs_lock, mtx_plain);
+   dev->bo_refs = _mesa_hash_table_u64_create(NULL);
 
    uint32_t *p = calloc(4096, sizeof(uint32_t)), c = 0;
    if (!p) {
@@ -857,6 +860,8 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    tvk_device_free_rings(dev);
    simple_mtx_destroy(&dev->code_lock);
    simple_mtx_destroy(&dev->txc_lock);
+   _mesa_hash_table_u64_destroy(dev->bo_refs);
+   simple_mtx_destroy(&dev->bo_refs_lock);
    tvk_channel_free(&dev->chan);
    close(dev->fd);
    vk_device_finish(&dev->vk);
@@ -874,6 +879,42 @@ tvk_memory_type_bits(struct tvk_physical_device *pdev, uint8_t kind)
          bits |= 1u << i;
    }
    return bits;
+}
+
+/* Una memoria más sobre el BO compartido handle */
+static void
+tvk_bo_ref(struct tvk_device *dev, uint32_t handle)
+{
+   simple_mtx_lock(&dev->bo_refs_lock);
+   uintptr_t n = (uintptr_t)_mesa_hash_table_u64_search(dev->bo_refs, handle);
+   _mesa_hash_table_u64_insert(dev->bo_refs, handle, (void *)(n + 1));
+   simple_mtx_unlock(&dev->bo_refs_lock);
+}
+
+/* Si el BO es compartido y aún lo usa otra memoria: no se cierra (devuelve false) */
+static bool
+tvk_bo_unref(struct tvk_device *dev, uint32_t handle)
+{
+   bool cerrar = true;
+   simple_mtx_lock(&dev->bo_refs_lock);
+   uintptr_t n = (uintptr_t)_mesa_hash_table_u64_search(dev->bo_refs, handle);
+   if (n > 1) {
+      _mesa_hash_table_u64_insert(dev->bo_refs, handle, (void *)(n - 1));
+      cerrar = false;
+   } else if (n) {
+      _mesa_hash_table_u64_remove(dev->bo_refs, handle);
+   }
+   simple_mtx_unlock(&dev->bo_refs_lock);
+   return cerrar;
+}
+
+static bool
+tvk_bo_compartido(struct tvk_device *dev, uint32_t handle)
+{
+   simple_mtx_lock(&dev->bo_refs_lock);
+   bool r = _mesa_hash_table_u64_search(dev->bo_refs, handle) != NULL;
+   simple_mtx_unlock(&dev->bo_refs_lock);
+   return r;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -907,6 +948,8 @@ tvk_AllocateMemory(VkDevice device,
          return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE, "importar dma-buf: %s", strerror(-ret));
       }
       mem->kind = (mem->bo.tile_flags >> 8) & 0xff;
+      /* si ya estaba abierto aquí (exportado por este dispositivo), su memoria ya cuenta */
+      tvk_bo_ref(dev, mem->bo.handle);
       close(imp->fd);   /* la especificación: al importar bien, el fd pasa a ser nuestro */
       *pMem = tvk_device_memory_to_handle(mem);
       return VK_SUCCESS;
@@ -932,6 +975,8 @@ tvk_GetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo, int 
    VK_FROM_HANDLE(tvk_device, dev, device);
    VK_FROM_HANDLE(tvk_device_memory, mem, pGetFdInfo->memory);
    int ret = tvk_bo_export(dev->fd, &mem->bo, pFd);
+   if (!ret && !mem->exported && !tvk_bo_compartido(dev, mem->bo.handle))
+      tvk_bo_ref(dev, mem->bo.handle);   /* la propia memoria: 1 */
    mem->exported = true;
    if (ret)
       return vk_errorf(dev, VK_ERROR_TOO_MANY_OBJECTS, "exportar dma-buf: %s", strerror(-ret));
@@ -951,8 +996,12 @@ tvk_GetMemoryFdPropertiesKHR(VkDevice device, VkExternalMemoryHandleTypeFlagBits
    int ret = tvk_bo_import(dev->fd, fd, &bo);
    if (ret)
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
-   /* No cerrar el handle: GEM da el mismo a cada importación del mismo BO y puede estar en uso */
    pMemoryFdProperties->memoryTypeBits = tvk_memory_type_bits(pdev, (bo.tile_flags >> 8) & 0xff);
+   /* GEM da el mismo handle a cada importación del mismo BO: si lo usa una memoria nuestra no se cierra */
+   if (!tvk_bo_compartido(dev, bo.handle)) {
+      struct drm_gem_close c = { .handle = bo.handle };
+      drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &c);
+   }
    return VK_SUCCESS;
 }
 
@@ -986,6 +1035,10 @@ tvk_FreeMemory(VkDevice device, VkDeviceMemory _mem, const VkAllocationCallbacks
       return;
 
    tvk_txc_free(dev, false, mem->ssbo_tic);
+   if (!tvk_bo_unref(dev, mem->bo.handle)) {
+      tvk_bo_unmap(&mem->bo);   /* otra memoria sigue con el BO */
+      mem->bo.handle = 0;
+   }
    tvk_bo_free(dev->fd, &mem->bo);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
