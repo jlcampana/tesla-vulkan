@@ -26,6 +26,19 @@
 #include "nv50/nv50_2d.xml.h"
 #include "nv_object.xml.h"
 #include <unistd.h>
+#include <execinfo.h>
+#include <signal.h>
+
+/* TVK_BACKTRACE=1: traza al abortar (aserciones del codegen); resolver con addr2line -e libvulkan_tesla.so */
+static void
+tvk_traza(int sig)
+{
+   void *f[64];
+   const int n = backtrace(f, 64);
+   backtrace_symbols_fd(f, n, 2);
+   signal(sig, SIG_DFL);
+   raise(sig);
+}
 
 #include "drm-uapi/nouveau_drm.h"
 #include "util/u_math.h"
@@ -770,6 +783,8 @@ tvk_device_init_engines(struct tvk_device *dev)
    OUT1(TVK_SUBC_3D, NV50_3D_CB_ADDR, (TVK_CB_AUX_RUNOUT_OFFSET << (8 - 2)) | TVK_CB_AUX);
    p[c++] = tvk_pkhdr_ni(TVK_SUBC_3D, NV50_3D_CB_DATA(0), 4);
    OUT(0); OUT(0); OUT(0); OUT(0);
+   OUT1(TVK_SUBC_3D, NV50_3D_CB_ADDR, (TVK_CB_AUX_UNOS_OFFSET << (8 - 2)) | TVK_CB_AUX);
+   OUT1(TVK_SUBC_3D, NV50_3D_CB_DATA(0), 0xffffffff);
    OUT_MTHD(TVK_SUBC_3D, NV50_3D_VERTEX_RUNOUT_ADDRESS_HIGH, 2);
    OUT((aux + TVK_CB_AUX_RUNOUT_OFFSET) >> 32); OUT(aux + TVK_CB_AUX_RUNOUT_OFFSET);
    for (unsigned i = 0; i < 3; i++)
@@ -880,6 +895,10 @@ tvk_CreateDevice(VkPhysicalDevice physicalDevice,
                  const VkAllocationCallbacks *pAllocator,
                  VkDevice *pDevice)
 {
+   if (getenv("TVK_BACKTRACE")) {
+      signal(SIGABRT, tvk_traza);
+      signal(SIGSEGV, tvk_traza);
+   }
    VK_FROM_HANDLE(tvk_physical_device, pdev, physicalDevice);
    VkResult result;
 

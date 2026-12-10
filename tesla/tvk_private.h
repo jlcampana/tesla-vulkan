@@ -79,6 +79,7 @@
 #define TVK_CB_AUX_RUNOUT_OFFSET (0x10000 - 0x10)
 #define TVK_CB_AUX_DRAW_OFFSET   0x700   /* first_vertex, base_instance, draw_id, view_index del draw en curso */
 #define TVK_CB_AUX_BASE_WG_OFFSET 0x710  /* base del grid (DispatchBase) del dispatch en curso */
+#define TVK_CB_AUX_UNOS_OFFSET   0x71c  /* 0xffffffff (opaco para el codegen; ver tvk_lower_final_instr) */
 /* SSBO de los shaders gráficos: {desplazamiento en palabras dentro de la memoria, tamaño en bytes} por etapa */
 #define TVK_CB_AUX_SSBO(stage, i) (0x800 + (stage) * 0x80 + (i) * 8)
 /* textureGather con comparación: operación (VkCompareOp) del sampler de cada unidad, por etapa (3 = cálculo) */

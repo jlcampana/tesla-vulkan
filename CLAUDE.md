@@ -400,3 +400,14 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   cualquiera). La ranura global escribe tamaño 0xffffffff en AUX. ssbo.phys: todos pasan. Los BDA de fragmentos
   usan imageStore desde fragmentos (Tesla no puede). `TVK_DEBUG_BDA=1` imprime dirección/dominio de cada memoria BDA.
 - Ojo al probar con variables: `VAR=$e` con e vacío deja VAR definida (getenv no es NULL).
+- Fallos del codegen nv50 sorteados en `tvk_lower_final_instr` (última pasada NIR antes del codegen):
+  - image_atomic_swap: from_nir no añade src[4] (src_components[4] = 0) → aserción en handleSUREDP. Se pasa
+    num_components = 2 con src[3] = (comparación, dato). CAS de imagen: los 64 casos pasan.
+  - image_load recortado a < 4 componentes → handleSULDP lee getDef(1..3). Se amplía a 4.
+  - Atómico compartido sin usar el resultado → la DCE deja el ld.lock con flagsDef colgando (aserción en
+    emitFlagsWr). Se guarda el resultado en s[0x1c] (libre, antes de TVK_SHARED_BASE).
+  - load_shared: LoadPropagation mete s[] como operando del uso aunque haya escrituras o barreras entre medias. Un
+    AND con 0xffffffff de AUX (TVK_CB_AUX_UNOS_OFFSET, escrito al iniciar) fija la lectura. memory_model
+    write_after_read con payload compartido: pasan.
+- `TVK_BACKTRACE=1`: traza al abortar o en SIGSEGV; resolver aquí con
+  `addr2line -f -C -e fuentes/salida/libvulkan_tesla.so 0x...` (en el Mac no hay gdb).

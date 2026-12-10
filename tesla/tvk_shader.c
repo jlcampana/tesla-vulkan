@@ -891,6 +891,57 @@ tvk_lower_image_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_instr_remove(&intr->instr);
    return true;
 }
+/* image_atomic_swap: from_nir solo añade src[4] según src_components[4], que es 0 (tamaño variable), así que el dato
+ * nuevo no llega y handleSUREDP lee fuera de las fuentes (aserción). src[3] sí se añade con num_components
+ * componentes: con num_components = 2 y src[3] = (comparación, dato) las fuentes quedan como las espera. Es lo último
+ * antes del codegen (el NIR sigue siendo válido: src[4] y el resultado también pasan a 2 componentes). */
+static bool
+tvk_lower_final_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   /* image_load: handleSULDP usa siempre 4 resultados (NIR los recorta si sobran) */
+   if (intr->intrinsic == nir_intrinsic_image_load && intr->num_components < 4) {
+      const unsigned n = intr->num_components;
+      intr->num_components = 4;
+      intr->def.num_components = 4;
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def_rewrite_uses_after(&intr->def, nir_trim_vector(b, &intr->def, n));
+      return true;
+   }
+   /* atómico de memoria compartida sin usar el resultado: la DCE del codegen deja el ld.lock con flagsDef apuntando a
+    * un resultado que ya no existe (aserción en emitFlagsWr). Un uso: se guarda en s[0x1c] (libre, antes de
+    * TVK_SHARED_BASE) */
+   if ((intr->intrinsic == nir_intrinsic_shared_atomic || intr->intrinsic == nir_intrinsic_shared_atomic_swap) &&
+       nir_def_is_unused(&intr->def) && intr->def.bit_size == 32) {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_store_shared(b, &intr->def, nir_imm_int(b, 0x1c), .base = 0, .align_mul = 4, .write_mask = 1);
+      return true;
+   }
+   /* load_shared: LoadPropagation del codegen mete la lectura de s[] como operando del uso, esté donde esté, aunque
+    * haya escrituras o barreras entre medias (write_after_read). Un AND con un 0xffffffff que no conoce (AUX) la usa
+    * en su sitio y los usos de después leen el registro */
+   if (intr->intrinsic == nir_intrinsic_load_shared && intr->def.bit_size == 32 &&
+       !nir_def_is_unused(&intr->def)) {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *unos = nir_load_ubo(b, 1, 32, nir_imm_int(b, 15), nir_imm_int(b, TVK_CB_AUX_UNOS_OFFSET),
+                                   .align_mul = 4, .align_offset = 0, .range_base = 0, .range = ~0);
+      nir_def *v = nir_iand(b, &intr->def, unos);
+      nir_def_rewrite_uses_after(&intr->def, v);
+      return true;
+   }
+   if (intr->intrinsic != nir_intrinsic_image_atomic_swap || intr->num_components != 1)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *cmp = intr->src[3].ssa, *val = intr->src[4].ssa;
+   nir_src_rewrite(&intr->src[3], nir_vec2(b, cmp, val));
+   nir_src_rewrite(&intr->src[4], nir_vec2(b, val, val));
+   intr->num_components = 2;
+   intr->def.num_components = 2;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *r = nir_channel(b, &intr->def, 0);
+   nir_def_rewrite_uses_after(&intr->def, r);
+   return true;
+}
+
 /* nv50 solo sabe leer el grupo y el hilo local: el ID global se calcula */
 static bool
 tvk_lower_global_id_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -1830,6 +1881,7 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    struct nv50_ir_prog_info_out po = {0};
    pi.type = stage;
    pi.target = pdev->chipset;
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_final_instr, nir_metadata_control_flow, NULL);
    pi.bin.nir = nir;
    pi.bin.smemSize = stage == MESA_SHADER_COMPUTE ? nir->info.shared_size + TVK_SHARED_BASE : 0;
    /* con memoria global (direcciones de buffer) alguna pasada del nivel 1 del codegen estropea los accesos (datos en
