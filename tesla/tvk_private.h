@@ -551,6 +551,7 @@ struct tvk_cmd_buffer {
          struct tvk_image_view *color[TVK_MAX_RTS];
          struct tvk_image_view *zs;
          struct tvk_image_view *resolve[TVK_MAX_RTS];   /* destino de la resolución al terminar */
+         struct tvk_image_view *zs_resolve;             /* profundidad/estarcido: muestra 0 */
          uint8_t ms_mode;
          VkRect2D area;
          uint32_t layers;

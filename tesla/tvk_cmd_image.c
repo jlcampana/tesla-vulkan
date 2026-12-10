@@ -151,6 +151,64 @@ tvk_copy_layers(const struct tvk_image *img, const VkImageSubresourceLayers *sub
    return vk_image_subresource_layer_count(&img->vk, sub);
 }
 
+/* D24S8 y X8_D24: la palabra del hardware es Z24 << 8 | S8, pero en el buffer la profundidad va como X8_D24 (24 bits
+ * abajo) y el estarcido como S8 suelto. M2MF no desplaza bits, pero copia «líneas» de pocos bytes con pasos de entrada
+ * y salida distintos: una línea por texel (3 bytes de profundidad o 1 de estarcido), pasando por un temporal lineal. */
+static bool
+tvk_zs_partido(const struct tvk_image *img, VkImageAspectFlags aspect)
+{
+   return (img->vk.format == VK_FORMAT_D24_UNORM_S8_UINT || img->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32) &&
+          aspect != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+}
+
+/* n trozos de len bytes, de src (paso spitch) a dst (paso dpitch) */
+static void
+tvk_m2mf_trozos(struct tvk_cmd_buffer *cmd, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_t spitch,
+                uint32_t len, uint32_t n)
+{
+   struct tvk_rect d = { .base = dst, .pitch = dpitch }, s = { .base = src, .pitch = spitch };
+   tvk_m2mf_rect(cmd, &d, &s, 1, len, n);
+}
+
+/* una capa: imagen ↔ buffer de un aspecto de D24S8 (a_buffer: de la imagen al buffer) */
+static void
+tvk_copia_zs_partido(struct tvk_cmd_buffer *cmd, struct tvk_image *img, const struct tvk_buffer *buf,
+                     const VkBufferImageCopy2 *region, uint32_t layer, uint32_t l, bool a_buffer)
+{
+   const VkImageSubresourceLayers *sub = &region->imageSubresource;
+   const bool z = sub->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT;
+   const uint32_t abpp = z ? 4 : 1, len = z ? 3 : 1, desp = z ? 1 : 0;
+   const uint32_t w = region->imageExtent.width, h = region->imageExtent.height;
+   const uint32_t row = region->bufferRowLength ? region->bufferRowLength : w;
+   const uint32_t rows = region->bufferImageHeight ? region->bufferImageHeight : h;
+   const uint64_t bbase = buf->addr + region->bufferOffset + (uint64_t)row * rows * abpp * l;
+   const uint32_t bpitch = row * abpp;
+
+   struct tvk_bo *bo;
+   uint32_t off;
+   void *map;
+   if (!w || !h || tvk_cmd_upload(cmd, w * h * 4, 256, &bo, &off, &map) != VK_SUCCESS)
+      return;
+   tvk_cmd_ref_bo(cmd, bo, true);
+   const uint64_t tmp = bo->offset + off;
+
+   struct tvk_rect ir, tr = { .base = tmp, .pitch = w * 4 };
+   tvk_image_rect(img, sub->mipLevel, layer, region->imageOffset.x, region->imageOffset.y, &ir);
+   /* la imagen al temporal (también al escribir: el otro aspecto se conserva) */
+   tvk_m2mf_rect(cmd, &tr, &ir, 4, w, h);
+   const bool seguido = bpitch == w * abpp;
+   for (uint32_t y = 0; y < (seguido ? 1 : h); y++) {
+      const uint64_t t = tmp + (uint64_t)y * w * 4 + desp, b = bbase + (uint64_t)y * bpitch;
+      const uint32_t n = seguido ? w * h : w;
+      if (a_buffer)
+         tvk_m2mf_trozos(cmd, b, abpp, t, 4, len, n);
+      else
+         tvk_m2mf_trozos(cmd, t, 4, b, abpp, len, n);
+   }
+   if (!a_buffer)
+      tvk_m2mf_rect(cmd, &ir, &tr, 4, w, h);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2 *pInfo)
 {
@@ -165,6 +223,10 @@ tvk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIma
       const VkImageSubresourceLayers *sub = &region->imageSubresource;
       uint32_t first, layers = tvk_copy_layers(img, sub, region->imageOffset.z, region->imageExtent.depth, &first);
       for (uint32_t l = 0; l < layers; l++) {
+         if (tvk_zs_partido(img, sub->aspectMask)) {
+            tvk_copia_zs_partido(cmd, img, buf, region, first + l, l, false);
+            continue;
+         }
          struct tvk_rect src, dst;
          tvk_buffer_rect(buf, region, img, l, &src);
          tvk_image_rect(img, sub->mipLevel, first + l,
@@ -190,6 +252,10 @@ tvk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuff
       const VkImageSubresourceLayers *sub = &region->imageSubresource;
       uint32_t first, layers = tvk_copy_layers(img, sub, region->imageOffset.z, region->imageExtent.depth, &first);
       for (uint32_t l = 0; l < layers; l++) {
+         if (tvk_zs_partido(img, sub->aspectMask)) {
+            tvk_copia_zs_partido(cmd, img, buf, region, first + l, l, true);
+            continue;
+         }
          struct tvk_rect src, dst;
          tvk_image_rect(img, sub->mipLevel, first + l,
                         region->imageOffset.x, region->imageOffset.y, &src);

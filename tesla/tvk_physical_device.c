@@ -82,6 +82,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_variable_pointers = true,      /* sin las features: solo la extensión */
       /* sueltas, de 1.2 y 1.3 (pruebas/extensiones.c) */
       .KHR_create_renderpass2 = true,
+      .KHR_depth_stencil_resolve = true,  /* extensiones: resolver_z (solo la muestra 0) */
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
       .KHR_image_format_list = true,
@@ -301,6 +302,10 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
       .framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+      .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+      .independentResolveNone = false,
+      .independentResolve = false,
    };
 
    snprintf(p->deviceName, sizeof(p->deviceName), "NVIDIA %s (NV%02X, tesla)",

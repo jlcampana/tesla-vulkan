@@ -8,6 +8,9 @@
  *   sin_imagenes  VK_KHR_imageless_framebuffer (la vista va en vkCmdBeginRenderPass)
  *   timeline      VK_KHR_timeline_semaphore: señal desde la CPU y la cola, espera antes de la señal
  *   reset         VK_EXT_host_query_reset: oclusión, reset desde la CPU y VK_NOT_READY
+ *   resolver_z    VK_KHR_depth_stencil_resolve: profundidad 4x (borrado + ClearAttachments) → 1x con SAMPLE_ZERO,
+ *                 D32 y D24S8 (también el estarcido)
+ *   aspectos      D24S8: subir y leer la profundidad y el estarcido por separado (cada uno conserva el otro)
  * SPDX-License-Identifier: MIT
  */
 #define L 32
@@ -435,12 +438,156 @@ p_reset(void)
    return resultado("reset");
 }
 
+/* imagen de profundidad L x L con «m» muestras */
+static struct img
+imagen_z(VkFormat f, VkSampleCountFlagBits m, VkImageUsageFlags uso, VkImageAspectFlags asp)
+{
+   struct img r;
+   MIRA(vkCreateImage(dev, &(VkImageCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = { L, L, 1 }, .mipLevels = 1,
+        .arrayLayers = 1, .samples = m, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | uso }, NULL, &r.i));
+   VkMemoryRequirements req;
+   vkGetImageMemoryRequirements(dev, r.i, &req);
+   MIRA(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){ .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size,
+        .memoryTypeIndex = tipo_memoria(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) },
+        NULL, &r.m));
+   MIRA(vkBindImageMemory(dev, r.i, r.m, 0));
+   MIRA(vkCreateImageView(dev, &(VkImageViewCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = r.i, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f,
+        .subresourceRange = { asp, 0, 1, 0, 1 } }, NULL, &r.v));
+   return r;
+}
+
+static void
+barrera_z(VkCommandBuffer cb, VkImage i, VkImageAspectFlags asp, VkImageLayout de, VkImageLayout a)
+{
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                        0, NULL, 0, NULL, 1, &(VkImageMemoryBarrier){
+                           .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                           .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                           .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT, .oldLayout = de, .newLayout = a,
+                           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                           .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = i,
+                           .subresourceRange = { asp, 0, 1, 0, 1 } });
+}
+
+static void
+resolver_z(VkFormat f, bool estarcido)
+{
+   const VkImageAspectFlags asp = VK_IMAGE_ASPECT_DEPTH_BIT | (estarcido ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+   struct img ms = imagen_z(f, VK_SAMPLE_COUNT_4_BIT, 0, asp);
+   struct img un = imagen_z(f, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, asp);
+   const VkRenderingAttachmentInfo za = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = ms.v, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, .resolveImageView = un.v,
+      .resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue = { .depthStencil = { 0.25f, 0x11 } } };
+   VkCommandBuffer cb = empezar();
+   barrera_z(cb, ms.i, asp, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+   barrera_z(cb, un.i, asp, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+   begin_rendering(cb, &(VkRenderingInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = { { 0, 0 }, { L, L } }, .layerCount = 1,
+        .pDepthAttachment = &za, .pStencilAttachment = estarcido ? &za : NULL });
+   /* la esquina de arriba a la izquierda con otro valor */
+   vkCmdClearAttachments(cb, 1, &(VkClearAttachment){ asp, 0, { .depthStencil = { 0.75f, 0x22 } } }, 1,
+                         &(VkClearRect){ { { 0, 0 }, { 8, 8 } }, 0, 1 });
+   end_rendering(cb);
+   barrera_z(cb, un.i, asp, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   struct buf bz = buffer(L * L * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   struct buf bs = buffer(L * L, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   memset(bz.p, 0xcd, L * L * 4);
+   memset(bs.p, 0xcd, L * L);
+   vkCmdCopyImageToBuffer(cb, un.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bz.b, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .imageExtent = { L, L, 1 } });
+   if (estarcido)
+      vkCmdCopyImageToBuffer(cb, un.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bs.b, 1, &(VkBufferImageCopy){
+                             .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 },
+                             .imageExtent = { L, L, 1 } });
+   terminar(cb);
+   for (int y = 1; y < L; y += 3)
+      for (int x = 1; x < L; x += 3) {
+         const bool esq = x < 8 && y < 8;
+         const uint32_t raw = ((uint32_t *)bz.p)[y * L + x];
+         /* D32F: float; D24S8: 24 bits de profundidad (abajo) en la copia */
+         const float z = f == VK_FORMAT_D32_SFLOAT ? *(const float *)&raw : (raw & 0xffffff) / 16777215.0f;
+         if (fabsf(z - (esq ? 0.75f : 0.25f)) > 0.001f)
+            FALLO("fmt %d z(%d,%d) = %f (%08x)", f, x, y, z, raw);
+         if (estarcido && ((uint8_t *)bs.p)[y * L + x] != (esq ? 0x22 : 0x11))
+            FALLO("fmt %d s(%d,%d) = %02x", f, x, y, ((uint8_t *)bs.p)[y * L + x]);
+      }
+   buffer_fin(&bs);
+   buffer_fin(&bz);
+   imagen_fin(&un);
+   imagen_fin(&ms);
+}
+
+static int
+p_aspectos(void)
+{
+   const VkImageAspectFlags zs = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   struct img im = imagen_z(VK_FORMAT_D24_UNORM_S8_UINT, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, zs);
+   struct buf z = buffer(L * L * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   struct buf st = buffer(L * L, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+   struct buf z2 = buffer(L * L * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   struct buf st2 = buffer(L * L, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   uint32_t *zv = z.p, *zl = z2.p;
+   uint8_t *sv = st.p, *sl = st2.p;
+   for (int i = 0; i < L * L; i++) {
+      zv[i] = 0xab000000u | (i * 4099u & 0xffffff);   /* el byte alto no cuenta */
+      sv[i] = (uint8_t)(i * 7 + 1);
+   }
+   memset(zl, 0xcd, L * L * 4);
+   memset(sl, 0xcd, L * L);
+   VkCommandBuffer cb = empezar();
+   barrera_z(cb, im.i, zs, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   /* el estarcido primero: la profundidad no debe pisarlo, ni al revés */
+   vkCmdCopyBufferToImage(cb, st.b, im.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 }, .imageExtent = { L, L, 1 } });
+   vkCmdCopyBufferToImage(cb, z.b, im.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .imageExtent = { L, L, 1 } });
+   barrera_z(cb, im.i, zs, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   vkCmdCopyImageToBuffer(cb, im.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, z2.b, 1, &(VkBufferImageCopy){
+                          .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .imageExtent = { L, L, 1 } });
+   /* el estarcido de una parte (desde (4,2), 8x3, filas de 16 en el buffer) */
+   vkCmdCopyImageToBuffer(cb, im.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, st2.b, 1, &(VkBufferImageCopy){
+                          .bufferRowLength = 16, .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 },
+                          .imageOffset = { 4, 2, 0 }, .imageExtent = { 8, 3, 1 } });
+   terminar(cb);
+   for (int i = 0; i < L * L; i += 5)
+      if ((zl[i] & 0xffffff) != (zv[i] & 0xffffff))
+         FALLO("z[%d] = %06x, quería %06x", i, zl[i] & 0xffffff, zv[i] & 0xffffff);
+   for (int y = 0; y < 3; y++)
+      for (int x = 0; x < 8; x++)
+         if (sl[y * 16 + x] != sv[(y + 2) * L + x + 4])
+            FALLO("s(%d,%d) = %02x, quería %02x", x, y, sl[y * 16 + x], sv[(y + 2) * L + x + 4]);
+   if (sl[8] != 0xcd)
+      FALLO("s fuera de la fila = %02x", sl[8]);
+   buffer_fin(&st2);
+   buffer_fin(&z2);
+   buffer_fin(&st);
+   buffer_fin(&z);
+   imagen_fin(&im);
+   return resultado("aspectos");
+}
+
+static int
+p_resolver_z(void)
+{
+   resolver_z(VK_FORMAT_D32_SFLOAT, false);
+   resolver_z(VK_FORMAT_D24_UNORM_S8_UINT, true);
+   return resultado("resolver_z");
+}
+
 int
 main(int argc, char **argv)
 {
    api_version = VK_API_VERSION_1_1;
    static const char *const ext[] = {
-      "VK_KHR_create_renderpass2", "VK_KHR_dynamic_rendering",
+      "VK_KHR_create_renderpass2", "VK_KHR_depth_stencil_resolve", "VK_KHR_dynamic_rendering",
       "VK_KHR_imageless_framebuffer", "VK_KHR_image_format_list", "VK_KHR_index_type_uint8",
       "VK_KHR_timeline_semaphore", "VK_EXT_extended_dynamic_state", "VK_EXT_extended_dynamic_state2",
       "VK_EXT_host_query_reset",
@@ -491,6 +638,8 @@ main(int argc, char **argv)
    if (SI("sin_imagenes")) fallos += p_sin_imagenes();
    if (SI("timeline")) fallos += p_timeline();
    if (SI("reset")) fallos += p_reset();
+   if (SI("resolver_z")) fallos += p_resolver_z();
+   if (SI("aspectos")) fallos += p_aspectos();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyPipelineLayout(dev, pl, NULL);
    acabar();

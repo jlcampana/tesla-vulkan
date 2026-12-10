@@ -188,7 +188,8 @@ tvk_resolve(struct tvk_cmd_buffer *cmd, struct tvk_image *src, uint32_t slevel, 
                  src->vk.format, dst->vk.format);
       return;
    }
-   const bool entero = (src->fmt->flags & TVK_FMT_INT) != 0;
+   /* enteros y profundidad/estarcido (SAMPLE_ZERO): la muestra 0, sin filtrar */
+   const bool entero = (src->fmt->flags & (TVK_FMT_INT | TVK_FMT_ZS)) != 0;
    tvk_cmd_1(cmd, S2D, NV50_2D_BLIT_CONTROL,
              (entero ? NV50_2D_BLIT_CONTROL_FILTER_POINT_SAMPLE : NV50_2D_BLIT_CONTROL_FILTER_BILINEAR) |
              NV50_2D_BLIT_CONTROL_ORIGIN_CORNER);

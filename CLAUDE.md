@@ -155,5 +155,11 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   index_type_uint8 (ya estaba VB_ELEMENT_U8), host_query_reset, timeline_semaphore (syncobj con timeline de nouveau).
   Envío THREADED_ON_DEMAND: el envío espera con la CPU, así que con una espera antes de la señal el runtime pasa la
   cola a su hilo (con IMMEDIATE vkQueueSubmit se bloqueaba); por eso GetQueryPoolResults con WAIT reintenta un rato.
-  dynamic_rendering sin KHR_depth_stencil_resolve (que la especificación exige: falta resolver profundidad).
+  depth_stencil_resolve: solo SAMPLE_ZERO y sin resolución independiente (los dos aspectos a la vez): `tvk_resolve`
+  con muestreo puntual de la muestra 0 (formato 2D en crudo por bpp), al acabar el render pass (`rp.zs_resolve`).
+  **Copias de un aspecto de D24S8/X8_D24** (`tvk_copia_zs_partido`): la palabra del hardware es Z24 << 8 | S8 y antes
+  se copiaba entera (el estarcido escribía 4 bytes por texel en un buffer de 1). Ahora: imagen → temporal lineal
+  (subida), M2MF con una «línea» por texel (3 bytes de profundidad desde +1 o 1 de estarcido, pasos 4 ↔ 4/1) y, al
+  escribir, temporal → imagen (el otro aspecto se conserva). Lento en imágenes grandes (2047 texels por lanzamiento).
+  CopyImage de un solo aspecto entre D24S8 sigue copiando la palabra entera. Pruebas extensiones `resolver_z`, `aspectos`.
 

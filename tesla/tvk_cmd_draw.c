@@ -216,6 +216,9 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
    if (zs_att) {
       VK_FROM_HANDLE(tvk_image_view, view, zs_att->imageView);
       cmd->gfx.rp.zs = view;
+      /* sin resolución independiente: los dos aspectos llevan el mismo modo (SAMPLE_ZERO) */
+      if (zs_att->resolveMode != VK_RESOLVE_MODE_NONE && zs_att->resolveImageView)
+         cmd->gfx.rp.zs_resolve = tvk_image_view_from_handle(zs_att->resolveImageView);
       cmd->gfx.rp.ms_mode = tvk_view_image(view)->ms_mode;
       w = MIN2(w, view->vk.extent.width);
       h = MIN2(h, view->vk.extent.height);
@@ -280,6 +283,15 @@ tvk_CmdEndRendering(VkCommandBuffer commandBuffer)
          if (!cmd->gfx.rp.view_mask || (cmd->gfx.rp.view_mask & (1u << l)))
             tvk_resolve(cmd, tvk_view_image(s), s->vk.base_mip_level, s->vk.base_array_layer + l, a->offset,
                      tvk_view_image(d), d->vk.base_mip_level, d->vk.base_array_layer + l, a->offset, a->extent);
+      hubo = true;
+   }
+   if (cmd->gfx.rp.zs && cmd->gfx.rp.zs_resolve) {
+      struct tvk_image_view *s = cmd->gfx.rp.zs, *d = cmd->gfx.rp.zs_resolve;
+      const VkRect2D *a = &cmd->gfx.rp.area;
+      for (uint32_t l = 0; l < MAX2(cmd->gfx.rp.layers, 1); l++)
+         if (!cmd->gfx.rp.view_mask || (cmd->gfx.rp.view_mask & (1u << l)))
+            tvk_resolve(cmd, tvk_view_image(s), s->vk.base_mip_level, s->vk.base_array_layer + l, a->offset,
+                        tvk_view_image(d), d->vk.base_mip_level, d->vk.base_array_layer + l, a->offset, a->extent);
       hubo = true;
    }
    if (hubo)
