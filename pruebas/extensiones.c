@@ -12,6 +12,9 @@
  *                 D32 y D24S8 (también el estarcido)
  *   divisor       VK_EXT_vertex_attribute_divisor: color por instancia con divisor 2 y con divisor 0
  *   aspectos      D24S8: subir y leer la profundidad y el estarcido por separado (cada uno conserva el otro)
+ *   condicional   VK_EXT_conditional_rendering: draws y ClearAttachments con valores 7, 0, 0 invertido y
+ *                 0x80000000; consulta de oclusión dentro de una condición falsa; el borrado del loadOp y
+ *                 ClearColorImage no se condicionan
  * SPDX-License-Identifier: MIT
  */
 #define L 32
@@ -142,6 +145,8 @@ static PFN_vkCmdSetPrimitiveRestartEnableEXT set_restart;
 static PFN_vkCmdSetDepthTestEnableEXT set_depth_test;
 static PFN_vkCmdBindVertexBuffers2EXT bind_vb2;
 static PFN_vkResetQueryPoolEXT reset_query;
+static PFN_vkCmdBeginConditionalRenderingEXT begin_cond;
+static PFN_vkCmdEndConditionalRenderingEXT end_cond;
 
 /* empieza dynamic rendering sobre la imagen (borrada a negro) */
 static void
@@ -667,6 +672,112 @@ p_resolver_z(void)
    return resultado("resolver_z");
 }
 
+static void
+condicion(VkCommandBuffer cb, const struct buf *c, int i, bool invertida)
+{
+   begin_cond(cb, &(VkConditionalRenderingBeginInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT, .buffer = c->b, .offset = 4 * i,
+      .flags = invertida ? VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT : 0 });
+}
+
+static int
+p_condicional(void)
+{
+   struct img im = imagen(RGBA8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   struct img im2 = imagen(RGBA8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+   VkPipeline p = tuberia(VK_NULL_HANDLE, true);
+   struct buf vb = buffer(3 * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   const float tri[3][4] = { { -1, -1, 0, 0.2f }, { 3, -1, 0, 0.2f }, { -1, 3, 0, 0.2f } };
+   memcpy(vb.p, tri, sizeof(tri));
+   struct buf c = buffer(16, VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT);
+   ((uint32_t *)c.p)[0] = 7, ((uint32_t *)c.p)[1] = 0, ((uint32_t *)c.p)[2] = 0;
+   ((uint32_t *)c.p)[3] = 0x80000000u;
+   VkQueryPool qp;
+   MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1 }, NULL, &qp));
+   const VkClearAttachment blanco = { VK_IMAGE_ASPECT_COLOR_BIT, 0, { .color = { { 1, 1, 1, 1 } } } };
+
+   VkCommandBuffer cb = empezar();
+   vkCmdResetQueryPool(cb, qp, 0, 1);
+   empezar_dinamico(cb, &im);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   bind_vb2(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 }, NULL, (VkDeviceSize[]){ 16 });
+   set_topology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   set_restart(cb, VK_FALSE);
+   set_depth_test(cb, VK_FALSE);
+   set_discard(cb, VK_FALSE);
+   set_cull(cb, VK_CULL_MODE_NONE);
+   set_front(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+   /* cuadrante q con la condición del valor v: draw y, en 1 y 3, ClearAttachments de la mitad izquierda */
+   const int valor[4] = { 0, 1, 2, 3 };
+   const bool inv[4] = { false, false, true, false };
+   for (int q = 0; q < 4; q++) {
+      cuadrante(cb, q);
+      condicion(cb, &c, valor[q], inv[q]);
+      if (q == 1)
+         vkCmdBeginQuery(cb, qp, 0, 0);
+      vkCmdDraw(cb, 3, 1, 0, 0);
+      if (q == 1)
+         vkCmdEndQuery(cb, qp, 0);
+      if (q & 1)
+         vkCmdClearAttachments(cb, 1, &blanco, 1, &(VkClearRect){
+            { { (q & 1) * L / 2, (q >> 1) * L / 2 }, { L / 4, L / 2 } }, 0, 1 });
+      end_cond(cb);
+   }
+   struct buf b = acabar_dinamico(cb, &im);
+   /* condición falsa alrededor de todo: el loadOp (rojo) se borra, el draw no */
+   condicion(cb, &c, 1, false);
+   barrera(cb, im2.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+   begin_rendering(cb, &(VkRenderingInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = { { 0, 0 }, { L, L } }, .layerCount = 1, .colorAttachmentCount = 1,
+        .pColorAttachments = &(VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+           .imageView = im2.v, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+           .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+           .clearValue = { .color = { { 1, 0, 0, 1 } } } } });
+   cuadrante(cb, 0);
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   end_rendering(cb);
+   /* … y ClearColorImage (verde) en el cuadrante de abajo a la derecha tampoco */
+   barrera(cb, im2.i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+   vkCmdClearColorImage(cb, im2.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        &(VkClearColorValue){ { 0, 1, 0, 1 } }, 1,
+                        &(VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+   end_cond(cb);
+   barrera(cb, im2.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+   struct buf b2 = buffer(L * L * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   memset(b2.p, 0xcd, L * L * 4);
+   copiar_a_buffer(cb, im2.i, b2.b);
+   terminar(cb);
+
+   const uint32_t gris = rgba(0.2f, 0.4f, 0.6f, 1), bl = 0xffffffffu;
+   /* q0: 7 → dibuja; q1: 0 → nada (ni el borrado); q2: 0 invertido → dibuja; q3: 0x80000000 → dibuja y borra */
+   for (int q = 0; q < 4; q++)
+      for (int y = 2; y < L / 2; y += 5)
+         for (int x = 2; x < L / 2; x += 5) {
+            uint32_t quiero = q == 1 ? 0 : gris;
+            if (q == 3 && x < L / 4)
+               quiero = bl;
+            mirar(&b, (q & 1) * L / 2 + x, (q >> 1) * L / 2 + y, quiero);
+         }
+   uint64_t o = 99;
+   VkResult r = vkGetQueryPoolResults(dev, qp, 0, 1, 8, &o, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+   if (r != VK_SUCCESS || o != 0)
+      FALLO("oclusión con la condición falsa: %d, %llu (quería 0)", r, (unsigned long long)o);
+   for (int y = 1; y < L; y += 3)
+      for (int x = 1; x < L; x += 3)
+         mirar(&b2, x, y, 0xff00ff00);
+   buffer_fin(&b);
+   buffer_fin(&b2);
+   buffer_fin(&c);
+   buffer_fin(&vb);
+   vkDestroyQueryPool(dev, qp, NULL);
+   vkDestroyPipeline(dev, p, NULL);
+   imagen_fin(&im);
+   imagen_fin(&im2);
+   return resultado("condicional");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -675,7 +786,7 @@ main(int argc, char **argv)
       "VK_KHR_create_renderpass2", "VK_KHR_depth_stencil_resolve", "VK_KHR_dynamic_rendering",
       "VK_KHR_imageless_framebuffer", "VK_KHR_image_format_list", "VK_KHR_index_type_uint8",
       "VK_KHR_timeline_semaphore", "VK_EXT_extended_dynamic_state", "VK_EXT_extended_dynamic_state2",
-      "VK_EXT_host_query_reset", "VK_EXT_vertex_attribute_divisor",
+      "VK_EXT_host_query_reset", "VK_EXT_vertex_attribute_divisor", "VK_EXT_conditional_rendering",
    };
    ext_dispositivo = ext;
    n_ext_dispositivo = sizeof(ext) / sizeof(ext[0]);
@@ -702,7 +813,10 @@ main(int argc, char **argv)
    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT f_div = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, .pNext = &f_hqr,
       .vertexAttributeInstanceRateDivisor = VK_TRUE, .vertexAttributeInstanceRateZeroDivisor = VK_TRUE };
-   pnext_dispositivo = &f_div;
+   VkPhysicalDeviceConditionalRenderingFeaturesEXT f_cr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT, .pNext = &f_div,
+      .conditionalRendering = VK_TRUE };
+   pnext_dispositivo = &f_cr;
    iniciar(&(VkPhysicalDeviceFeatures){ 0 });
 #define CARGA(v, n) v = (__typeof__(v))vkGetDeviceProcAddr(dev, n); if (!v) { fprintf(stderr, "sin %s\n", n); return 1; }
    CARGA(begin_rendering, "vkCmdBeginRenderingKHR");
@@ -717,6 +831,8 @@ main(int argc, char **argv)
    CARGA(set_depth_test, "vkCmdSetDepthTestEnableEXT");
    CARGA(bind_vb2, "vkCmdBindVertexBuffers2EXT");
    CARGA(reset_query, "vkResetQueryPoolEXT");
+   CARGA(begin_cond, "vkCmdBeginConditionalRenderingEXT");
+   CARGA(end_cond, "vkCmdEndConditionalRenderingEXT");
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl));
 #define SI(n) (argc < 2 || pedida(argc, argv, n))
@@ -729,6 +845,7 @@ main(int argc, char **argv)
    if (SI("resolver_z")) fallos += p_resolver_z();
    if (SI("aspectos")) fallos += p_aspectos();
    if (SI("divisor")) fallos += p_divisor();
+   if (SI("condicional")) fallos += p_condicional();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyPipelineLayout(dev, pl, NULL);
    acabar();

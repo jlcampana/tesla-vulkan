@@ -532,6 +532,12 @@ struct tvk_cmd_buffer {
       uint64_t sum;                /* lo de los dispatch directos */
    } stat;
    struct util_dynarray stat_cells; /* struct tvk_stat_cell */
+   /* VK_EXT_conditional_rendering: COND_MODE del 3D y del cálculo sobre 32 bytes de la memoria de subida
+    * { 0, valor, 0… } comparados con { 0, 0, 0… } (EQUAL / NOT_EQUAL) */
+   struct {
+      bool active;
+      uint32_t mode;
+   } cond;
    struct vk_vertex_input_state dyn_vi;
    struct vk_sample_locations_state dyn_sl;
 
@@ -676,6 +682,7 @@ struct tvk_cmd_indirect {
 void tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d);
 void tvk_emit_xfb_offset(struct tvk_cmd_buffer *cmd, unsigned b, uint32_t offset);
 void tvk_xfb_contar(struct tvk_cmd_buffer *cmd, bool on);
+void tvk_cond_pausa(struct tvk_cmd_buffer *cmd, bool pausa);
 void tvk_emit_dispatch(struct tvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz);
 void tvk_emit_dispatch_base(struct tvk_cmd_buffer *cmd, uint32_t bx, uint32_t by, uint32_t bz,
                             uint32_t gx, uint32_t gy, uint32_t gz);

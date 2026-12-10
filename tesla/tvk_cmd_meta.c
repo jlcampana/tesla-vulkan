@@ -310,6 +310,7 @@ clear_image(struct tvk_cmd_buffer *cmd, struct tvk_image *img, const VkImageSubr
    const uint32_t levels = vk_image_subresource_level_count(&img->vk, range);
    const uint32_t layers = vk_image_subresource_layer_count(&img->vk, range);
    const bool is_3d = img->vk.image_type == VK_IMAGE_TYPE_3D;
+   tvk_cond_pausa(cmd, true);   /* no les afecta el renderizado condicional */
    for (uint32_t lv = 0; lv < levels; lv++) {
       const uint32_t level = range->baseMipLevel + lv;
       /* 3D: todas las rebanadas del nivel */
@@ -317,6 +318,7 @@ clear_image(struct tvk_cmd_buffer *cmd, struct tvk_image *img, const VkImageSubr
       for (uint32_t ly = 0; ly < n; ly++)
          clear_level(cmd, img, level, (is_3d ? 0 : range->baseArrayLayer) + ly, zs, mode);
    }
+   tvk_cond_pausa(cmd, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL

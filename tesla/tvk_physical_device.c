@@ -99,6 +99,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_uniform_buffer_standard_layout = true,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
+      .EXT_conditional_rendering = true,  /* extensiones: condicional */
       .EXT_host_query_reset = true,
       .EXT_primitives_generated_query = true, /* xfb: generadas */
 #ifdef TVK_USE_WSI_PLATFORM
@@ -153,6 +154,8 @@ tvk_get_device_features(struct vk_features *f)
       .timelineSemaphore = true,          /* timeline */
       .samplerMirrorClampToEdge = true,   /* estado: espejo */
       .hostQueryReset = true,             /* reset */
+      .conditionalRendering = true,       /* condicional */
+      .inheritedConditionalRendering = true, /* condicional: secundario (se reproduce en el primario) */
       .indexTypeUint8 = true,             /* u8 */
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,

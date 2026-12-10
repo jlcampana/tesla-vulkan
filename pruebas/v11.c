@@ -9,6 +9,8 @@
  *   push        VK_KHR_push_descriptor: escrituras y plantilla; el segundo push solo cambia dos bindings
  *   estadisticas  invocaciones de cálculo (pipelineStatisticsQuery, 1.0): dispatch directo e indirecto dentro
  *                 de la consulta y uno fuera; el command buffer se envía dos veces
+ *   condicional   VK_EXT_conditional_rendering en cálculo: dispatch directo e indirecto con la condición falsa
+ *                 (no escriben) y uno con la verdadera
  * SPDX-License-Identifier: MIT
  */
 #define L 16
@@ -368,6 +370,56 @@ p_estadisticas(void)
 }
 
 static int
+p_condicional(void)
+{
+   PFN_vkCmdBeginConditionalRenderingEXT begin_cond = (PFN_vkCmdBeginConditionalRenderingEXT)
+      vkGetDeviceProcAddr(dev, "vkCmdBeginConditionalRenderingEXT");
+   PFN_vkCmdEndConditionalRenderingEXT end_cond = (PFN_vkCmdEndConditionalRenderingEXT)
+      vkGetDeviceProcAddr(dev, "vkCmdEndConditionalRenderingEXT");
+   if (!begin_cond || !end_cond) {
+      FALLO("sin vkCmdBeginConditionalRenderingEXT");
+      return resultado("condicional");
+   }
+   struct calc c = calc(v11_base, sizeof(v11_base), 1, &un_ssbo);   /* o[g.y·16 + g.x] = id del grupo | 1<<24 */
+   struct buf o = buffer(64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   struct buf ind = buffer(12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+   struct buf cv = buffer(8, VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT);
+   ((uint32_t *)ind.p)[0] = 4, ((uint32_t *)ind.p)[1] = 4, ((uint32_t *)ind.p)[2] = 1;
+   ((uint32_t *)cv.p)[0] = 0, ((uint32_t *)cv.p)[1] = 1;
+   for (int i = 0; i < 64; i++)
+      ((uint32_t *)o.p)[i] = 0xdeadbeef;
+   VkDescriptorSet ds = juego(&c);
+   escribir_ssbo(ds, 0, o.b);
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 1, &ds, 0, NULL);
+   /* falsa: todo el buffer (4×4 grupos de 4) por las dos vías */
+   begin_cond(cb, &(VkConditionalRenderingBeginInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT, .buffer = cv.b, .offset = 0 });
+   vkCmdDispatch(cb, 4, 4, 1);
+   vkCmdDispatchIndirect(cb, ind.b, 0);
+   end_cond(cb);
+   /* verdadera: solo la fila 0 */
+   begin_cond(cb, &(VkConditionalRenderingBeginInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT, .buffer = cv.b, .offset = 4 });
+   vkCmdDispatch(cb, 4, 1, 1);
+   end_cond(cb);
+   terminar(cb);
+   const uint32_t *v = o.p;
+   for (uint32_t y = 0; y < 4; y++)
+      for (uint32_t x = 0; x < 16; x++) {
+         char que[32];
+         snprintf(que, sizeof(que), "o[%u][%u]", y, x);
+         igual(que, v[y * 16 + x], y == 0 ? ((x / 4) | 0x1000000u) : 0xdeadbeef);
+      }
+   buffer_fin(&cv);
+   buffer_fin(&ind);
+   buffer_fin(&o);
+   calc_fin(&c);
+   return resultado("condicional");
+}
+
+static int
 p_version(void)
 {
    VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
@@ -391,9 +443,13 @@ int
 main(int argc, char **argv)
 {
    api_version = VK_API_VERSION_1_1;
-   static const char *const ext[] = { "VK_KHR_push_descriptor" };
+   static const char *const ext[] = { "VK_KHR_push_descriptor", "VK_EXT_conditional_rendering" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 1;
+   n_ext_dispositivo = 2;
+   static const VkPhysicalDeviceConditionalRenderingFeaturesEXT f_cr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
+      .conditionalRendering = VK_TRUE };
+   pnext_dispositivo = &f_cr;
    iniciar(&(VkPhysicalDeviceFeatures){ .pipelineStatisticsQuery = VK_TRUE });
    MIRA(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 16, .poolSizeCount = 2,
@@ -407,6 +463,7 @@ main(int argc, char **argv)
    if (SI("plantilla")) fallos += p_plantilla();
    if (SI("push")) fallos += p_push();
    if (SI("estadisticas")) fallos += p_estadisticas();
+   if (SI("condicional")) fallos += p_condicional();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyDescriptorPool(dev, dp, NULL);
    acabar();

@@ -232,7 +232,9 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
 
    tvk_emit_framebuffer(cmd);
 
-   /* borrados de loadOp = CLEAR (en multiview, las capas de las vistas) */
+   /* borrados de loadOp = CLEAR (en multiview, las capas de las vistas); el renderizado condicional no les
+    * afecta */
+   tvk_cond_pausa(cmd, true);
    const uint32_t layers = MAX2(pInfo->layerCount, 1);
    for (uint32_t i = 0; i < cmd->gfx.rp.color_count; i++) {
       const VkRenderingAttachmentInfo *a = &pInfo->pColorAttachments[i];
@@ -263,6 +265,7 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
    } else if (zs_clear) {
       tvk_clear_zs(cmd, zs_clear, &zs_value, &pInfo->renderArea, 0, layers);
    }
+   tvk_cond_pausa(cmd, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL

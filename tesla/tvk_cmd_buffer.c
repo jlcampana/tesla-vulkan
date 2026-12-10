@@ -16,6 +16,7 @@
 #include "vk_alloc.h"
 #include "vk_command_pool.h"
 
+#include "nv50/nv50_3d.xml.h"
 #include "nv50/nv50_compute.xml.h"
 #include "nv_object.xml.h"
 
@@ -103,6 +104,7 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->indirect);
    util_dynarray_clear(&cmd->stat_cells);
    memset(&cmd->stat, 0, sizeof(cmd->stat));
+   memset(&cmd->cond, 0, sizeof(cmd->cond));
    cmd->upload = NULL;
    cmd->upload_used = 0;
    memset(&cmd->cs, 0, sizeof(cmd->cs));
@@ -581,4 +583,63 @@ tvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer, VkDevic
    };
    tvk_cmd_ref_bo(cmd, ind.bo, false);
    util_dynarray_append(&cmd->indirect, ind);
+}
+
+/* ---- Renderizado condicional ---- */
+
+static void
+tvk_cond_mode(struct tvk_cmd_buffer *cmd, uint32_t mode)
+{
+   tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_COND_MODE, mode);
+   tvk_cmd_1(cmd, TVK_SUBC_CP, NV50_COMPUTE_COND_MODE, mode);
+}
+
+/* Lo que no es un draw, un dispatch ni ClearAttachments (borrados de imagen y de loadOp) no se condiciona */
+void
+tvk_cond_pausa(struct tvk_cmd_buffer *cmd, bool pausa)
+{
+   if (cmd->cond.active)
+      tvk_cond_mode(cmd, pausa ? NV50_3D_COND_MODE_ALWAYS : cmd->cond.mode);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
+                                    const VkConditionalRenderingBeginInfoEXT *pInfo)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tvk_buffer, buf, pInfo->buffer);
+   struct tvk_bo *bo;
+   uint32_t off;
+   void *map;
+   if (!buf->mem || tvk_cmd_upload(cmd, 32, 32, &bo, &off, &map) != VK_SUCCESS)
+      return;
+   /* el valor (32 bits) se copia en la palabra 1 de un bloque a cero; el hardware compara las dos mitades */
+   memset(map, 0, 32);
+   const uint64_t addr = bo->offset + off;
+   tvk_cmd_ref_bo(cmd, &buf->mem->bo, false);
+   tvk_cmd_serialize(cmd);
+   tvk_cmd_m2mf_copy(cmd, addr + 4, buf->addr + pInfo->offset, 4);
+   tvk_cmd_serialize(cmd);
+
+   cmd->cond.active = true;
+   cmd->cond.mode = (pInfo->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) ? NV50_3D_COND_MODE_EQUAL
+                                                                                 : NV50_3D_COND_MODE_NOT_EQUAL;
+   uint32_t *p = tvk_cmd_mthd(cmd, TVK_SUBC_3D, NV50_3D_COND_ADDRESS_HIGH, 3);
+   p[0] = addr >> 32;
+   p[1] = addr;
+   p[2] = cmd->cond.mode;
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_COND_ADDRESS_HIGH, 3);
+   p[0] = addr >> 32;
+   p[1] = addr;
+   p[2] = cmd->cond.mode;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tvk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->cond.active)
+      return;
+   cmd->cond.active = false;
+   tvk_cond_mode(cmd, NV50_3D_COND_MODE_ALWAYS);
 }

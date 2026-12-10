@@ -180,6 +180,12 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   los juegos se leen al grabar, así que reescribirlo no cambia los draws anteriores); prueba v11 `push`.
   vertex_attribute_divisor: el divisor ya venía del runtime; el 0 se escribe como UINT32_MAX (prueba extensiones
   `divisor`).
+  conditional_rendering: COND_ADDRESS/COND_MODE del 3D y del cálculo sobre 32 bytes de la memoria de subida a cero
+  con el valor (M2MF, entre serializaciones) en la palabra 1; NOT_EQUAL (o EQUAL si es invertida) compara las dos
+  mitades, así que vale cualquier valor de 32 bits. Los borrados de imagen y de loadOp se sacan de la condición
+  (`tvk_cond_pausa`); el 2D y el M2MF no la miran. Los indirectos, generados al enviar, heredan el estado. Las
+  consultas se escriben aunque la condición sea falsa. Límite: las invocaciones de cálculo de las estadísticas
+  cuentan los dispatch descartados. Pruebas extensiones `condicional` y v11 `condicional`.
   alphaToOne: el hardware no hace caso de MULTISAMPLE_CTRL_ALPHA_TO_ONE con MULTISAMPLE_ENABLE a 0, así que con 1
   muestra se enciende MULTISAMPLE_ENABLE (los bordes de los triángulos no cambian; prueba muestras `alfa_uno_1`).
   sampler_mirror_clamp_to_edge: el TSC ya tenía MIRROR_ONCE_CLAMP_TO_EDGE; solo faltaba anunciarlo (prueba estado
