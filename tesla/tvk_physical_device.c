@@ -103,6 +103,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_line_rasterization = true,
       .EXT_memory_budget = true,
       .EXT_shader_demote_to_helper_invocation = true,
+      .EXT_vertex_input_dynamic_state = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -195,6 +196,7 @@ tvk_get_device_features(struct vk_features *f)
       .stippledBresenhamLines = true,     /* LINE_STIPPLE */
       .stippledSmoothLines = true,
       .shaderDemoteToHelperInvocation = true,   /* DISCARD de nv50 ya es demote */
+      .vertexInputDynamicState = true,    /* los atributos se emiten de dyn->vi en cada draw */
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */

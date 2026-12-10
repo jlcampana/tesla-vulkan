@@ -269,3 +269,5 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   distingue los ayudantes de verdad y el emisor no sabe leer SV_THREAD_KILL). Las salidas del FS van a temporales
   (`nir_lower_io_vars_to_temporaries`): leer una salida daba load_output, que el codegen toma por leer el framebuffer
   (LAYER/SAMPLE_INDEX, abortaba). Prueba estado `demote` (dFdx de helperInvocationEXT en los píxeles vecinos).
+- vertex_input_dynamic_state: gratis, los atributos ya se emiten de `dyn->vi` en cada draw y el shader no depende
+  del formato. Prueba extensiones `vi` (dos SetVertexInputEXT con pasos/desplazamientos/formatos distintos).

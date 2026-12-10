@@ -15,6 +15,8 @@
  *                 CopyImage de un solo aspecto entre dos D24S8
  *   dmabuf        VK_EXT_external_memory_dma_buf: exportar, importar en el mismo dispositivo (el mismo BO de GEM),
  *                 liberar la importada y seguir usando la original; importar en otro dispositivo y leer
+ *   vi            VK_EXT_vertex_input_dynamic_state: el mismo pipeline con dos vkCmdSetVertexInputEXT (RGB32F con paso
+ *                 12, w por defecto 1; y RGBA32F con paso 20 desde el byte 4)
  *   presupuesto   VK_EXT_memory_budget: el uso del montón sube 16 MiB al reservarlos y vuelve al liberarlos
  *   borra_zs      vkCmdClearDepthStencilImage: D24S8 solo la profundidad y solo el estarcido (el otro se conserva),
  *                 D32F y D16 enteras
@@ -89,6 +91,8 @@ static VkPipelineLayout pl;
 /* geo.vert (posición xyz, color en w) + geo.frag; renderPass nulo = dynamic rendering */
 static bool logica;   /* tuberia(): con logic op (de estado dinámico) */
 
+static bool vi_dinamica;   /* VK_EXT_vertex_input_dynamic_state */
+
 static VkPipeline
 tuberia(VkRenderPass rp, bool dinamica)
 {
@@ -99,6 +103,11 @@ tuberia(VkRenderPass rp, bool dinamica)
       VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
       VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_LOGIC_OP_EXT,
    };
+   /* con vi_dinamica, la entrada de vértices entera en vez del paso */
+   VkDynamicState dyn2[sizeof(dyn) / sizeof(dyn[0])];
+   memcpy(dyn2, dyn, sizeof(dyn));
+   if (vi_dinamica)
+      dyn2[7] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
    VkPipeline p;
    MIRA(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -111,7 +120,7 @@ tuberia(VkRenderPass rp, bool dinamica)
              .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = v, .pName = "main" },
            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = f, .pName = "main" } },
-        .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+        .pVertexInputState = vi_dinamica ? NULL : &(VkPipelineVertexInputStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
            .vertexBindingDescriptionCount = 1,
            .pVertexBindingDescriptions = &(VkVertexInputBindingDescription){ 0, 16, VK_VERTEX_INPUT_RATE_VERTEX },
@@ -137,7 +146,7 @@ tuberia(VkRenderPass rp, bool dinamica)
            .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xf } },
         .pDynamicState = dinamica ? &(VkPipelineDynamicStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-           .dynamicStateCount = sizeof(dyn) / sizeof(dyn[0]) - !logica, .pDynamicStates = dyn } : NULL,
+           .dynamicStateCount = sizeof(dyn) / sizeof(dyn[0]) - !logica, .pDynamicStates = dyn2 } : NULL,
         .layout = pl, .renderPass = rp }, NULL, &p));
    vkDestroyShaderModule(dev, v, NULL);
    vkDestroyShaderModule(dev, f, NULL);
@@ -159,6 +168,7 @@ static PFN_vkResetQueryPoolEXT reset_query;
 static PFN_vkCmdBeginConditionalRenderingEXT begin_cond;
 static PFN_vkCmdEndConditionalRenderingEXT end_cond;
 static PFN_vkCmdSetLogicOpEXT set_logic;
+static PFN_vkCmdSetVertexInputEXT set_vi;
 
 /* empieza dynamic rendering sobre la imagen (borrada a negro) */
 static void
@@ -192,6 +202,61 @@ cuadrante(VkCommandBuffer cb, int q)
    const float h = L / 2;
    set_viewports(cb, 1, &(VkViewport){ (q & 1) * h, (q >> 1) * h, h, h, 0, 1 });
    set_scissors(cb, 1, &(VkRect2D){ { (q & 1) * L / 2, (q >> 1) * L / 2 }, { L / 2, L / 2 } });
+}
+
+static int
+p_vi(void)
+{
+   struct img im = imagen(RGBA8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   vi_dinamica = true;
+   VkPipeline p = tuberia(VK_NULL_HANDLE, true);
+   vi_dinamica = false;
+   const float pos[3][2] = { { -1, -1 }, { 3, -1 }, { -1, 3 } };
+   /* a: 3 floats por vértice; b: 5 floats, el primero basura y luego x, y, z, w = 0.2 */
+   struct buf va = buffer(3 * 12, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT), vb = buffer(3 * 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+   for (int i = 0; i < 3; i++) {
+      float *a = (float *)va.p + 3 * i, *b = (float *)vb.p + 5 * i;
+      a[0] = pos[i][0]; a[1] = pos[i][1]; a[2] = 0;
+      b[0] = 9; b[1] = pos[i][0]; b[2] = pos[i][1]; b[3] = 0; b[4] = 0.2f;
+   }
+   VkCommandBuffer cb = empezar();
+   empezar_dinamico(cb, &im);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   set_topology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   set_restart(cb, VK_FALSE);
+   set_depth_test(cb, VK_FALSE);
+   set_discard(cb, VK_FALSE);
+   set_front(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+   set_cull(cb, VK_CULL_MODE_NONE);
+   cuadrante(cb, 0);
+   set_vi(cb, 1, &(VkVertexInputBindingDescription2EXT){
+             .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 0, .stride = 12,
+             .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 }, 1,
+          &(VkVertexInputAttributeDescription2EXT){ .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+             .location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0 });
+   vkCmdBindVertexBuffers(cb, 0, 1, &va.b, (VkDeviceSize[]){ 0 });
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   cuadrante(cb, 3);
+   set_vi(cb, 1, &(VkVertexInputBindingDescription2EXT){
+             .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 0, .stride = 20,
+             .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 }, 1,
+          &(VkVertexInputAttributeDescription2EXT){ .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+             .location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 4 });
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   struct buf b = acabar_dinamico(cb, &im);
+   terminar(cb);
+   const uint32_t quiero[4] = { rgba(1, 0.4f, 0.6f, 1), 0, 0, rgba(0.2f, 0.4f, 0.6f, 1) };
+   for (int q = 0; q < 4; q++)
+      for (int y = 2; y < L / 2; y += 5)
+         for (int x = 2; x < L / 2; x += 5)
+            mirar(&b, (q & 1) * L / 2 + x, (q >> 1) * L / 2 + y, quiero[q]);
+   buffer_fin(&b);
+   buffer_fin(&va);
+   buffer_fin(&vb);
+   vkDestroyPipeline(dev, p, NULL);
+   imagen_fin(&im);
+   return resultado("vi");
 }
 
 static int
@@ -1148,6 +1213,7 @@ main(int argc, char **argv)
       "VK_KHR_timeline_semaphore", "VK_EXT_extended_dynamic_state", "VK_EXT_extended_dynamic_state2",
       "VK_EXT_host_query_reset", "VK_EXT_vertex_attribute_divisor", "VK_EXT_conditional_rendering",
       "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_memory_budget",
+      "VK_EXT_vertex_input_dynamic_state",
    };
    ext_dispositivo = ext;
    n_ext_dispositivo = sizeof(ext) / sizeof(ext[0]);
@@ -1174,8 +1240,11 @@ main(int argc, char **argv)
    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT f_div = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, .pNext = &f_hqr,
       .vertexAttributeInstanceRateDivisor = VK_TRUE, .vertexAttributeInstanceRateZeroDivisor = VK_TRUE };
+   VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT f_vi = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT, .pNext = &f_div,
+      .vertexInputDynamicState = VK_TRUE };
    VkPhysicalDeviceConditionalRenderingFeaturesEXT f_cr = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT, .pNext = &f_div,
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT, .pNext = &f_vi,
       .conditionalRendering = VK_TRUE };
    pnext_dispositivo = &f_cr;
    iniciar(&(VkPhysicalDeviceFeatures){ .logicOp = VK_TRUE });
@@ -1195,6 +1264,7 @@ main(int argc, char **argv)
    CARGA(begin_cond, "vkCmdBeginConditionalRenderingEXT");
    CARGA(end_cond, "vkCmdEndConditionalRenderingEXT");
    CARGA(set_logic, "vkCmdSetLogicOpEXT");
+   CARGA(set_vi, "vkCmdSetVertexInputEXT");
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &pl));
 #define SI(n) (argc < 2 || pedida(argc, argv, n))
@@ -1210,6 +1280,7 @@ main(int argc, char **argv)
    if (SI("borra_zs")) fallos += p_borra_zs();
    if (SI("dmabuf")) fallos += p_dmabuf();
    if (SI("presupuesto")) fallos += p_presupuesto();
+   if (SI("vi")) fallos += p_vi();
    if (SI("divisor")) fallos += p_divisor();
    if (SI("condicional")) fallos += p_condicional();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
