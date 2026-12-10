@@ -1328,10 +1328,7 @@ tvk_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint32_t bin
       memcpy(sh->reloc, reloc, sh->reloc_size);
    sh->vk.scratch_size = sh->tls_space;
 
-   VkResult result = VK_SUCCESS;
-   if (sh->tls_space > dev->tls_bytes)
-      result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                         "el shader necesita %u bytes de memoria local por hilo", sh->tls_space);
+   VkResult result = tvk_tls_crecer(dev, sh->tls_space);
    if (result == VK_SUCCESS)
       result = tvk_alloc_code(dev, sh);
    if (result != VK_SUCCESS) {
@@ -1504,10 +1501,7 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
       sh->gfx.gp_vert_count = CLAMP(po.prop.gp.maxVertices, 1, 1024);
    }
 
-   VkResult result = VK_SUCCESS;
-   if (sh->tls_space > dev->tls_bytes)
-      result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                         "el shader necesita %u bytes de memoria local por hilo", sh->tls_space);
+   VkResult result = tvk_tls_crecer(dev, sh->tls_space);
    if (result == VK_SUCCESS)
       result = tvk_alloc_code(dev, sh);
    if (result == VK_SUCCESS) {

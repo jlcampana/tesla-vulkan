@@ -96,7 +96,8 @@
 /* La gráfica guarda en s[0x00..0x14] los tamaños e índices del grid: las variables compartidas van después */
 #define TVK_SHARED_BASE 0x20
 #define TVK_SHARED_SIZE (16 << 10)
-#define TVK_TLS_TEMPS   16          /* registros temporales vec4 por hilo en memoria local (scratch) */
+#define TVK_TLS_TEMPS   16          /* registros temporales vec4 por hilo en memoria local al empezar (scratch) */
+#define TVK_TLS_MAX     4096        /* lo más por hilo (crece al crear shaders que piden más; 24 MiB en la 320M) */
 
 /* Cómo se reserva cada tipo de memoria que se ofrece */
 struct tvk_mem_type {
@@ -198,6 +199,12 @@ struct tvk_device {
    struct tvk_bo uniforms;   /* 64 KiB para PCP (constantes de empuje) y 64 KiB para AUX; los UBO van directos */
    struct tvk_bo txc;        /* tablas TIC/TSC */
    uint32_t tls_bytes;       /* por hilo */
+   /* Memoria local mayor para un shader que la pide (tvk_tls_crecer): el BO nuevo espera en tls_nuevo hasta el
+    * siguiente envío, que lo pone en LOCAL_ADDRESS (en el hilo de la cola, con la gráfica parada) */
+   simple_mtx_t tls_lock;
+   uint32_t tls_pedido;      /* lo más que se ha pedido (por hilo) */
+   struct tvk_bo tls_nuevo;
+   uint32_t tls_nuevo_bytes;
 
    /* Anillo de órdenes: los command buffers se copian aquí al enviarlos. Nunca se libera mientras vive
     * el dispositivo: si se libera un buffer de órdenes y otro reutiliza su dirección virtual, el DMA
@@ -744,5 +751,6 @@ int tvk_device_wait_idle(struct tvk_device *dev);
 VkResult tvk_queue_init(struct tvk_device *dev, struct tvk_queue *queue,
                         const VkDeviceQueueCreateInfo *info);
 void tvk_queue_finish(struct tvk_device *dev, struct tvk_queue *queue);
+VkResult tvk_tls_crecer(struct tvk_device *dev, uint32_t bytes);
 
 #endif

@@ -42,7 +42,7 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   dirección virtual, el DMA pusher lee lo antiguo (INVALID_CMD «push 00400040»). `pruebas/calculo.c` (simple, completo
   con UBO/empuje/grid 2D, compartida con barrera) bien. Depuración: TVK_DEBUG_SHADER=1, TVK_DEBUG_PUSH=1; sin gdb en
   el equipo de pruebas, calculo.c imprime la pila (addr2line con fuentes/salida/libvulkan_tesla.so). (Entonces faltaban
-  DispatchIndirect, imágenes/texturas y caché de shaders, ya hechos, y scratch > 256 B/hilo.)
+  DispatchIndirect, imágenes/texturas, caché de shaders y scratch > 256 B/hilo; ya están.)
 - Fase 4 (gráficos) funcionando (2026-12-09): **vkcube --wsi wayland bien en el Mac mini** (~83 fps con MAILBOX).
   X11 (2026-12-10): `DISPLAY=:0 vkcube --wsi xcb|xlib` bien con Xwayland (xwayland-satellite de niri) en IMMEDIATE y
   MAILBOX; con FIFO va a 1 fps porque la ventana queda fuera de la vista (Xwayland frena sus fotogramas), no el driver.
@@ -253,3 +253,7 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   región del destino se guarda antes en un temporal lineal (`tvk_zs_guardar`) y ese aspecto se repone después con los
   trozos de M2MF (`tvk_zs_restaurar`). independentResolve también (solo hay SAMPLE_ZERO). Prueba extensiones
   `resolver_z`.
+- Memoria local (scratch): empieza con 256 B por hilo; un shader que pida más llama a `tvk_tls_crecer` al crearse
+  (potencia de 2, hasta `TVK_TLS_MAX` = 4 KiB): BO nuevo en `dev->tls_nuevo` bajo `tls_lock`, y el siguiente envío
+  (`tvk_tls_aplicar`, en el hilo de la cola con la gráfica parada) reprograma LOCAL_ADDRESS/SIZE del 3D y del
+  cálculo y libera el viejo. Prueba v11 `local` (array de 2 KiB por hilo con índices dinámicos).

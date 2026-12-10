@@ -417,6 +417,76 @@ tvk_run_cmd(struct tvk_device *dev, struct tvk_cmd_buffer *cmd)
                         util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib));
 }
 
+#define TVK_LOCAL_WARPS_ALLOC 32
+#define TVK_STACK_WARPS_ALLOC 32
+#define TVK_THREADS_IN_WARP   32
+
+/* Tamaño del BO de memoria local para bytes por hilo (todos los hilos que pueden estar vivos) */
+static uint64_t
+tvk_tls_size(struct tvk_device *dev, uint32_t bytes)
+{
+   return (uint64_t)bytes * util_next_power_of_two(dev->tp_count) * dev->mp_per_tp *
+          TVK_LOCAL_WARPS_ALLOC * TVK_THREADS_IN_WARP;
+}
+
+/* Un shader necesita bytes de memoria local por hilo: si no caben, BO mayor para el siguiente envío */
+VkResult
+tvk_tls_crecer(struct tvk_device *dev, uint32_t bytes)
+{
+   if (bytes > TVK_TLS_MAX)
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "el shader necesita %u bytes de memoria local por hilo (máximo %u)", bytes, TVK_TLS_MAX);
+   VkResult r = VK_SUCCESS;
+   simple_mtx_lock(&dev->tls_lock);
+   if (bytes > dev->tls_pedido) {
+      const uint32_t b = util_next_power_of_two(bytes);
+      struct tvk_bo bo;
+      if (tvk_bo_new(dev->fd, tvk_tls_size(dev, b), 1 << 16, NOUVEAU_GEM_DOMAIN_VRAM, 0, 0, &bo)) {
+         r = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "memoria local de %u bytes por hilo", b);
+      } else {
+         if (dev->tls_nuevo.handle)
+            tvk_bo_free(dev->fd, &dev->tls_nuevo);   /* aún no se usaba */
+         dev->tls_nuevo = bo;
+         dev->tls_nuevo_bytes = b;
+         dev->tls_pedido = b;
+      }
+   }
+   simple_mtx_unlock(&dev->tls_lock);
+   return r;
+}
+
+/* Al principio de un envío (la gráfica está parada: cada envío espera al acabar): la memoria local nueva */
+static int
+tvk_tls_aplicar(struct tvk_device *dev)
+{
+   int ret = 0;
+   simple_mtx_lock(&dev->tls_lock);
+   if (dev->tls_nuevo.handle) {
+      struct tvk_bo viejo = dev->tls;
+      dev->tls = dev->tls_nuevo;
+      dev->tls_bytes = dev->tls_nuevo_bytes;
+      memset(&dev->tls_nuevo, 0, sizeof(dev->tls_nuevo));
+      const uint64_t a = dev->tls.offset;
+      const uint32_t lg = util_logbase2(dev->tls_bytes / 8);
+      uint32_t p[9], n = 0;
+      p[n++] = tvk_pkhdr(TVK_SUBC_3D, NV50_3D_LOCAL_ADDRESS_HIGH, 3);
+      p[n++] = a >> 32;
+      p[n++] = a;
+      p[n++] = lg;
+      p[n++] = tvk_pkhdr(TVK_SUBC_CP, NV50_COMPUTE_LOCAL_ADDRESS_HIGH, 2);
+      p[n++] = a >> 32;
+      p[n++] = a;
+      p[n++] = tvk_pkhdr(TVK_SUBC_CP, NV50_COMPUTE_LOCAL_SIZE_LOG, 1);
+      p[n++] = lg;
+      ret = tvk_device_run(dev, p, n * 4, NULL, 0, NULL, 0);
+      if (!ret)
+         ret = tvk_device_wait_idle(dev);
+      tvk_bo_free(dev->fd, &viejo);
+   }
+   simple_mtx_unlock(&dev->tls_lock);
+   return ret;
+}
+
 static VkResult
 tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -426,6 +496,9 @@ tvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                        VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
    if (result != VK_SUCCESS)
       return result;
+   int tret = tvk_tls_aplicar(dev);
+   if (tret)
+      return vk_queue_set_lost(vk_queue, "memoria local: %s", strerror(-tret));
 
    /* De momento síncrono: se manda todo y se espera a que la gráfica acabe; luego se señala.
     * El canal ejecuta en orden, así que basta con esperar al anillo. */
@@ -500,9 +573,6 @@ tvk_queue_finish(struct tvk_device *dev, struct tvk_queue *queue)
 
 /* ---- Motores 3D y de cálculo (como nv50_screen_init_hwctx / nv50_screen_compute_setup) ---- */
 
-#define TVK_LOCAL_WARPS_ALLOC 32
-#define TVK_STACK_WARPS_ALLOC 32
-#define TVK_THREADS_IN_WARP   32
 
 static int
 tvk_dev_bo(struct tvk_device *dev, uint64_t size, bool map, struct tvk_bo *bo)
@@ -559,10 +629,9 @@ tvk_device_init_engines(struct tvk_device *dev)
       return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "objetos 3D/cálculo: %s",
                        strerror(-ret));
 
-   dev->tls_bytes = TVK_TLS_TEMPS * 16;
+   dev->tls_bytes = dev->tls_pedido = TVK_TLS_TEMPS * 16;
    uint64_t stack_size = tps * dev->mp_per_tp * TVK_STACK_WARPS_ALLOC * 64 * 8;
-   uint64_t tls_size = (uint64_t)dev->tls_bytes * tps * dev->mp_per_tp *
-                       TVK_LOCAL_WARPS_ALLOC * TVK_THREADS_IN_WARP;
+   uint64_t tls_size = tvk_tls_size(dev, dev->tls_bytes);
    if (tvk_dev_bo(dev, (3u << TVK_CODE_SEG_LOG2) + 0x1000, true, &dev->code) ||
        tvk_dev_bo(dev, stack_size, false, &dev->stack) ||
        tvk_dev_bo(dev, tls_size, false, &dev->tls) ||
@@ -576,6 +645,7 @@ tvk_device_init_engines(struct tvk_device *dev)
    simple_mtx_init(&dev->code_lock, mtx_plain);
    simple_mtx_init(&dev->txc_lock, mtx_plain);
    simple_mtx_init(&dev->bo_refs_lock, mtx_plain);
+   simple_mtx_init(&dev->tls_lock, mtx_plain);
    dev->bo_refs = _mesa_hash_table_u64_create(NULL);
 
    uint32_t *p = calloc(4096, sizeof(uint32_t)), c = 0;
@@ -889,6 +959,9 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->txc_lock);
    _mesa_hash_table_u64_destroy(dev->bo_refs);
    simple_mtx_destroy(&dev->bo_refs_lock);
+   if (dev->tls_nuevo.handle)
+      tvk_bo_free(dev->fd, &dev->tls_nuevo);
+   simple_mtx_destroy(&dev->tls_lock);
    tvk_channel_free(&dev->chan);
    close(dev->fd);
    vk_device_finish(&dev->vk);

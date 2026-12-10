@@ -1,0 +1,16 @@
+#version 450
+// Array privado grande con índices dinámicos: va a memoria local (scratch), 2 KiB por hilo (más que los 256 B del
+// principio: el driver tiene que agrandar la memoria local)
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer O { uint o[]; };
+void main()
+{
+   uint a[512];
+   uint g = gl_GlobalInvocationID.x;
+   for (uint i = 0u; i < 512u; i++)
+      a[(i * 37u + g) & 511u] = i * g + 7u;
+   uint s = 0u;
+   for (uint i = 0u; i < 512u; i++)
+      s = s * 3u + a[(i * 101u + g * 5u) & 511u];
+   o[g] = s;
+}

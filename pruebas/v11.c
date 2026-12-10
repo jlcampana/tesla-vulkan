@@ -14,6 +14,7 @@
  *   m4          VK_KHR_maintenance4: feature y maxBufferSize, GetDevice{Buffer,Image}MemoryRequirements igual que con
  *               el objeto, LocalSizeId con una constante de especialización y el pipeline layout (y el de juego)
  *               destruidos justo después de crear el pipeline
+ *   local       array privado de 2 KiB por hilo con índices dinámicos (memoria local mayor que la inicial)
  *   push        VK_KHR_push_descriptor: escrituras y plantilla; el segundo push solo cambia dos bindings
  *   estadisticas  invocaciones de cálculo (pipelineStatisticsQuery, 1.0): dispatch directo e indirecto dentro
  *                 de la consulta y uno fuera; el command buffer se envía dos veces
@@ -30,6 +31,7 @@
 #include "v12_spirv.spv.h"
 #include "v12_int64.spv.h"
 #include "v13_tam.spv.h"
+#include "v11_local.spv.h"
 
 static bool
 pedida(int argc, char **argv, const char *n)
@@ -649,6 +651,35 @@ p_m4(void)
 }
 
 static int
+p_local(void)
+{
+   struct calc c = calc(v11_local, sizeof(v11_local), 1, &un_ssbo);
+   struct buf o = buffer(128 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   memset(o.p, 0xee, 128 * 4);
+   VkDescriptorSet ds = juego(&c);
+   escribir_ssbo(ds, 0, o.b);
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 1, &ds, 0, NULL);
+   vkCmdDispatch(cb, 2, 1, 1);
+   terminar(cb);
+   const uint32_t *v = o.p;
+   for (uint32_t g = 0; g < 128; g += 3) {
+      uint32_t a[512], s = 0;
+      for (uint32_t i = 0; i < 512; i++)
+         a[(i * 37u + g) & 511u] = i * g + 7u;
+      for (uint32_t i = 0; i < 512; i++)
+         s = s * 3u + a[(i * 101u + g * 5u) & 511u];
+      char que[16];
+      snprintf(que, sizeof(que), "o[%u]", g);
+      igual(que, v[g], s);
+   }
+   buffer_fin(&o);
+   calc_fin(&c);
+   return resultado("local");
+}
+
+static int
 p_int64(void)
 {
    const VkDescriptorSetLayoutBinding b[2] = {
@@ -727,6 +758,7 @@ main(int argc, char **argv)
    if (SI("v12")) fallos += p_v12();
    if (SI("int64")) fallos += p_int64();
    if (SI("m4")) fallos += p_m4();
+   if (SI("local")) fallos += p_local();
    if (SI("base")) fallos += p_base();
    if (SI("subgrupo")) fallos += p_subgrupo();
    if (SI("plantilla")) fallos += p_plantilla();
