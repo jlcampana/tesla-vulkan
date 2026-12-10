@@ -128,6 +128,16 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   draw); {desplazamiento en palabras, tamaño} en AUX `TVK_CB_AUX_SSBO(etapa, i)` y `tvk_lower_ssbo_gfx_instr` hace
   un texelFetch por palabra (fuera del tamaño, 0; get_ssbo_size del AUX). Solo 32 bits; escrituras y atómicos se
   quitan con aviso. TIC de 2^27 palabras como máximo (512 MiB de memoria). Prueba imagenes `ssbo_graficos`.
+  Opciones de NIR propias (`tvk_nir_opts`: copia de las del codegen, que no se toca): lower_int64_options = ~0 y
+  `nir_lower_int64` en tvk_lower_nir (shaderInt64; quedan pack/unpack, constantes y cargas de 64 bits, que el codegen
+  sí sabe), lower_mul_high (el MUL alto que expande nv50 con productos de 16 bits pierde acarreos: umulExtended y la
+  multiplicación de 64 bits salían mal) y `nir_lower_alu` (bitfieldReverse y bitCount: las opciones de nv50 piden
+  bajarlos pero el codegen no la llama; OpenGL 3.3 no los tenía). ufind_msb/ifind_msb/find_lsb (findMSB, findLSB y
+  la división de 64 bits): Tesla no tiene BFIND y NIR solo los baja a uclz/find_msb_rev, así que
+  `tvk_lower_find_msb_instr` hace una búsqueda binaria. Límite conocido: la negación entera suelta es un CVT que
+  satura (−INT_MIN da INT_MAX); no tiene arreglo sin tocar el codegen (no conoce isub y su algebraic crea ineg de
+  x·−1), y en 64 bits afecta a multiplicaciones por constantes negativas con la palabra baja 0x80000000. Prueba v11
+  `int64`.
   vkmark (extraído en ~/vk/raiz, LD_LIBRARY_PATH a su lib) va entero sin ventana (`--winsys headless`, 129 puntos);
   con `--winsys wayland` se cae su plugin al crear la ventana con niri (wl_proxy_get_version de NULL), no el driver.
   robustBufferAccess (`pruebas/robusto.c`): las ranuras g[] ya cortan en su límite, pero cada acceso fuera da una

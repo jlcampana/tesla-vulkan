@@ -6,6 +6,9 @@
  *   subgrupo    subgrupos de 1 invocación (tamaño, invocación, elect, gl_SubgroupID, gl_NumSubgroups)
  *   plantilla   vkUpdateDescriptorSetWithTemplate (SSBO, UBO y array de 2 SSBO con paso propio)
  *   version     apiVersion 1.1 y propiedades de multiview y subgrupos
+ *   int64       enteros de 64 bits (shaderInt64): aritmética, desplazamientos, comparaciones, división y
+ *               conversiones, y findMSB/findLSB/bitCount/bitfieldReverse/bitfieldExtract de 32 bits, contra lo
+ *               mismo calculado en la CPU
  *   v12         apiVersion 1.2: features de Vulkan12Features obligatorias, órdenes del núcleo de 1.2 y un shader
  *               en SPIR-V 1.5
  *   push        VK_KHR_push_descriptor: escrituras y plantilla; el segundo push solo cambia dos bindings
@@ -22,6 +25,7 @@
 #include "v11_subgrupo.spv.h"
 #include "v11_plantilla.spv.h"
 #include "v12_spirv.spv.h"
+#include "v12_int64.spv.h"
 
 static bool
 pedida(int argc, char **argv, const char *n)
@@ -516,6 +520,60 @@ p_v12(void)
    return resultado("v12");
 }
 
+static int
+p_int64(void)
+{
+   const VkDescriptorSetLayoutBinding b[2] = {
+      { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+   };
+   struct calc c = calc(v12_int64, sizeof(v12_int64), 2, b);
+   struct buf e = buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), o = buffer(64 * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   const uint64_t a[4] = { 0x123456789abcdef0ull, 0xfedcba9876543210ull, 0x00000001ffffffffull, 7 };
+   /* (no 0x80000000: int(z)·−3 pasa por −INT_MIN, que nv50 satura; ver CLAUDE.md) */
+   const int64_t sv[4] = { -0x123456789ll, 0x7fffffffffffll, -1, 0x80000001ll };
+   memcpy(e.p, a, sizeof(a));
+   memcpy((char *)e.p + 32, sv, sizeof(sv));
+   memset(o.p, 0xee, 64 * 8);
+   VkDescriptorSet ds = juego(&c);
+   escribir_ssbo(ds, 0, e.b);
+   escribir_ssbo(ds, 1, o.b);
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 1, &ds, 0, NULL);
+   vkCmdDispatch(cb, 1, 1, 1);
+   terminar(cb);
+   const uint64_t *v = o.p;
+   for (uint32_t i = 0; i < 4; i++) {
+      const uint64_t x = a[i], y = a[(i + 1) % 4];
+      const int64_t z = sv[i];
+      const uint32_t u = x >> 32, w = (uint32_t)x;
+      const int32_t zi = (int32_t)z;
+      uint32_t rev = 0;
+      for (int k = 0; k < 32; k++)
+         rev |= ((u >> k) & 1u) << (31 - k);
+      const uint32_t msb_z = zi < 0 ? (~zi ? 32 - __builtin_clz(~zi) : 0) : (zi ? 32 - __builtin_clz(zi) : 0);
+      const uint64_t q[16] = {
+         x + y, x - y, x * y, x << (i * 13 + 3), x >> (i * 11 + 5), (uint64_t)(z >> 7),
+         (x > y ? 1u : 0u) | (z < 0 ? 2u : 0u) | (x == y ? 4u : 0u),
+         y ? x / y : 0, y ? x % y : 0, (uint64_t)(uint32_t)x | ((uint64_t)i << 40),
+         (uint64_t)((int64_t)(int32_t)z * -3), (x & y) ^ (x | ~y),
+         (uint64_t)(u ? 32 - __builtin_clz(u) : 0) | ((uint64_t)(w ? __builtin_ctz(w) + 1 : 0) << 32),
+         (uint64_t)msb_z | ((uint64_t)__builtin_popcount(w) << 32),
+         (uint64_t)rev | ((uint64_t)((w >> (i * 5)) & 0x1ff) << 32),
+         (uint64_t)(63 - __builtin_clzll(x)),
+      };
+      for (uint32_t k = 0; k < 16; k++)
+         if (v[i * 16 + k] != q[k])
+            FALLO("o[%u][%u] = %016llx, quería %016llx", i, k, (unsigned long long)v[i * 16 + k],
+                  (unsigned long long)q[k]);
+   }
+   buffer_fin(&e);
+   buffer_fin(&o);
+   calc_fin(&c);
+   return resultado("int64");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -527,7 +585,7 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
       .conditionalRendering = VK_TRUE };
    pnext_dispositivo = &f_cr;
-   iniciar(&(VkPhysicalDeviceFeatures){ .pipelineStatisticsQuery = VK_TRUE });
+   iniciar(&(VkPhysicalDeviceFeatures){ .pipelineStatisticsQuery = VK_TRUE, .shaderInt64 = VK_TRUE });
    MIRA(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 16, .poolSizeCount = 2,
         .pPoolSizes = (VkDescriptorPoolSize[]){ { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 },
@@ -536,6 +594,7 @@ main(int argc, char **argv)
    int fallos = 0;
    if (SI("version")) fallos += p_version();
    if (SI("v12")) fallos += p_v12();
+   if (SI("int64")) fallos += p_int64();
    if (SI("base")) fallos += p_base();
    if (SI("subgrupo")) fallos += p_subgrupo();
    if (SI("plantilla")) fallos += p_plantilla();

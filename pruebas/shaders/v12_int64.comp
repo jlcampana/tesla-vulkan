@@ -1,0 +1,31 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Enteros de 64 bits (shaderInt64, bajados a 32 en NIR): v11 int64
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 0) buffer E { uint64_t a[4]; int64_t s[4]; };
+layout(set = 0, binding = 1) buffer O { uint64_t o[]; };
+void main()
+{
+   uint i = gl_LocalInvocationIndex;
+   uint64_t x = a[i], y = a[(i + 1u) % 4u];
+   int64_t z = s[i];
+   uint b = i * 16u;
+   o[b + 0u] = x + y;
+   o[b + 1u] = x - y;
+   o[b + 2u] = x * y;
+   o[b + 3u] = x << (i * 13u + 3u);
+   o[b + 4u] = x >> (i * 11u + 5u);
+   o[b + 5u] = uint64_t(z >> 7);
+   o[b + 6u] = (x > y ? 1ul : 0ul) | (z < 0l ? 2ul : 0ul) | (x == y ? 4ul : 0ul);
+   o[b + 7u] = y != 0ul ? x / y : 0ul;
+   o[b + 8u] = y != 0ul ? x % y : 0ul;
+   o[b + 9u] = uint64_t(uint(x)) | (uint64_t(i) << 40);
+   o[b + 10u] = uint64_t(int64_t(int(z)) * -3l);
+   o[b + 11u] = (x & y) ^ (x | ~y);
+   // operaciones de bits de 32 (findMSB/findLSB no los tiene Tesla)
+   uint u = uint(x >> 32), w = uint(x);
+   o[b + 12u] = uint64_t(uint(findMSB(u) + 1)) | (uint64_t(uint(findLSB(w) + 1)) << 32);
+   o[b + 13u] = uint64_t(uint(findMSB(int(z)) + 1)) | (uint64_t(uint(bitCount(w))) << 32);
+   o[b + 14u] = uint64_t(bitfieldReverse(u)) | (uint64_t(bitfieldExtract(w, int(i) * 5, 9)) << 32);
+   o[b + 15u] = uint64_t(uint(findMSB(x)));
+}

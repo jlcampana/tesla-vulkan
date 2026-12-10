@@ -136,6 +136,7 @@ tvk_get_device_features(struct vk_features *f)
       .samplerAnisotropy = true,          /* estado: anisotropia */
       .largePoints = true,                /* estado: puntos */
       .shaderClipDistance = true,         /* estado: recorte */
+      .shaderInt64 = true,                /* v11: int64 (nir_lower_int64 a 32 bits) */
       /* índices calculados en arrays de descriptores: cadena de if en NIR (imagenes: indices) */
       .shaderUniformBufferArrayDynamicIndexing = true,
       .shaderSampledImageArrayDynamicIndexing = true,

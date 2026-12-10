@@ -17,6 +17,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "compiler/spirv/nir_spirv.h"
+#include "c11/threads.h"
 #include "codegen/nv50_ir_driver.h"
 #include "nv50/nv50_3d.xml.h"
 #include "pipe/p_shader_tokens.h"
@@ -33,12 +34,34 @@
 #include "vk_pipeline.h"
 #include "vk_graphics_state.h"
 
+static struct nir_shader_compiler_options tvk_nir_opts[MESA_SHADER_STAGES];
+static int tvk_opts_chipset;
+
+static void
+tvk_init_nir_options(void)
+{
+   for (unsigned st = 0; st < MESA_SHADER_STAGES; st++) {
+      tvk_nir_opts[st] = *nv50_ir_nir_shader_compiler_options(tvk_opts_chipset, st);
+      tvk_nir_opts[st].lower_int64_options = ~0;
+      /* el MUL alto que expande el codegen de nv50 (con multiplicaciones de 16 bits) pierde acarreos: umul_high e
+       * imul_high los baja nir_lower_alu (los usan la multiplicación de 64 bits y umulExtended/imulExtended) */
+      tvk_nir_opts[st].lower_mul_high = true;
+      /* (la negación entera suelta de nv50 es un CVT que satura: −INT_MIN da INT_MAX. No tiene arreglo aquí:
+       * el codegen no conoce isub y su nir_opt_algebraic vuelve a crear ineg, p. ej. de x · −1) */
+   }
+}
+
 static const struct nir_shader_compiler_options *
 tvk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                     const struct vk_pipeline_robustness_state *rs)
 {
    struct tvk_physical_device *pdev = container_of(vk_pdev, struct tvk_physical_device, vk);
-   return nv50_ir_nir_shader_compiler_options(pdev->chipset, stage);
+   /* las del codegen, pero con todo lo de 64 bits bajado a 32 (shaderInt64: tvk_lower_nir llama a
+    * nir_lower_int64; el codegen no lo hace, en OpenGL lo hacía el frontend). Todos los Tesla dan las mismas. */
+   static once_flag once = ONCE_FLAG_INIT;
+   tvk_opts_chipset = pdev->chipset;
+   call_once(&once, tvk_init_nir_options);
+   return &tvk_nir_opts[stage];
 }
 
 static struct spirv_to_nir_options
@@ -878,6 +901,39 @@ tvk_lower_ssbo_gfx_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* findMSB/findLSB (y la división de 64 bits de nir_lower_int64): Tesla no tiene BFIND y NIR solo sabe bajar
+ * ufind_msb a uclz o a find_msb_rev, que tampoco tiene. Búsqueda binaria en 5 pasos; 0 → -1. */
+static nir_def *
+tvk_ufind_msb(nir_builder *b, nir_def *x)
+{
+   nir_def *r = nir_imm_int(b, 0), *v = x;
+   for (unsigned s = 16; s; s >>= 1) {
+      nir_def *c = nir_uge_imm(b, v, 1u << s);
+      v = nir_bcsel(b, c, nir_ushr_imm(b, v, s), v);
+      r = nir_bcsel(b, c, nir_iadd_imm(b, r, s), r);
+   }
+   return nir_bcsel(b, nir_ieq_imm(b, x, 0), nir_imm_int(b, -1), r);
+}
+
+static bool
+tvk_lower_find_msb_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if ((alu->op != nir_op_ufind_msb && alu->op != nir_op_ifind_msb && alu->op != nir_op_find_lsb) ||
+       nir_src_bit_size(alu->src[0].src) != 32)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+   if (alu->op == nir_op_ifind_msb)   /* negativos: el primer 0 desde arriba */
+      x = nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_inot(b, x), x);
+   else if (alu->op == nir_op_find_lsb)
+      x = nir_iand(b, x, nir_ineg(b, x));
+   nir_def_replace(&alu->def, tvk_ufind_msb(b, x));
+   return true;
+}
+
 static void
 tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
 {
@@ -896,6 +952,12 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
       NIR_PASS(_, nir, nir_lower_robust_access, tvk_robust_filter, NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
+   /* enteros de 64 bits → pares de 32 (quedan los pack/unpack, las constantes y las cargas de 64 bits) */
+   NIR_PASS(_, nir, nir_lower_int64);
+   /* bitfieldReverse y bitCount: las opciones de nv50 piden bajarlos, pero lo hace nir_lower_alu y el codegen no
+    * la llama (en OpenGL no hacían falta: Tesla es GL 3.3) */
+   NIR_PASS(_, nir, nir_lower_alu);
+   NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_find_msb_instr, nir_metadata_control_flow, NULL);
 
    if (nir->info.stage == MESA_SHADER_COMPUTE) {
       if (!nir->info.shared_memory_explicit_layout)
