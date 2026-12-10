@@ -278,3 +278,8 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   no sabe de halt). Prueba estado `terminar`: bucle del que solo se sale terminando.
 - zero_initialize_workgroup_memory: `nir_zero_initialize_shared_memory` tras bajar shared, y otra vez
   tvk_lower_subgroup_instr por el load_local_invocation_index que mete. Prueba v11 `cero` (sin la bajada leía basura).
+- Cubos sin costuras: `NVA0_3D_TEX_MISC = SEAMLESS_CUBE_MAP` en la inicialización (antes 0, como GL: filtraba con
+  costuras). En cálculo sin comprobar: la clase NV50_COMPUTE (0x50c0) no tiene TEX_MISC (NVA3_COMPUTE sí, pero MCP89 no
+  la usa). Por ser global no hay EXT_non_seamless_cube_map. Prueba triangulo `costuras` (lineal junto a la arista
+  +X/+Z = mitad rojo, mitad amarillo).
+- color_write_enable: gratis, COLOR_MASK se emite en cada draw con `color_write_enables`. Prueba extensiones `escritura`.

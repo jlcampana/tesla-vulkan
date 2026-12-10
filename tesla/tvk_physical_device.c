@@ -112,6 +112,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_primitive_topology_list_restart = true,
       .KHR_zero_initialize_workgroup_memory = true,
       .KHR_shader_expect_assume = true,
+      .EXT_color_write_enable = true,
       .EXT_line_rasterization = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
@@ -210,6 +211,7 @@ tvk_get_device_features(struct vk_features *f)
       .primitiveTopologyListRestart = true,
       .shaderZeroInitializeWorkgroupMemory = true,
       .shaderExpectAssume = true,
+      .colorWriteEnable = true,           /* COLOR_MASK se emite en cada draw */
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */

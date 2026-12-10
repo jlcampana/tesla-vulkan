@@ -27,6 +27,7 @@
 #include "texbuf_frag.spv.h"
 #include "inst_vert.spv.h"
 #include "cubo_frag.spv.h"
+#include "cubo_borde_frag.spv.h"
 #include "tex3d_frag.spv.h"
 #include "arr_frag.spv.h"
 #include "tex1d_frag.spv.h"
@@ -850,22 +851,23 @@ p_instancias(const char *nombre, int modo)
    return r;
 }
 
-/* Tipos de textura: 0 cubo, 1 3D, 2 array 2D, 3 1D, 4 BC1 8×8 (2×2 bloques lisos).
+/* Tipos de textura: 0 cubo, 1 3D, 2 array 2D, 3 1D, 4 BC1 8×8 (2×2 bloques lisos), 7 cubo sin costuras (lineal
+ * junto a la arista +X/+Z: mitad rojo, mitad amarillo).
  * Cada cuadrante (32×32) lee una cara/rebanada/capa/texel/bloque */
 static int
 p_tipos(const char *nombre, int modo)
 {
    /* ARGB (como se lee el destino BGRA) */
    const uint32_t pal[6] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff, 0xffffff00, 0xffff00ff };
-   /* modos: 0 cubo, 1 3D, 2 array, 3 1D, 4 BC1, 5 array de cubos, 6 textureGather */
-   static const VkImageType tipos[7] = { VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_1D,
-                                         VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D };
-   static const VkImageViewType vistas[7] = { VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_3D,
+   /* modos: 0 cubo, 1 3D, 2 array, 3 1D, 4 BC1, 5 array de cubos, 6 textureGather, 7 costuras */
+   static const VkImageType tipos[8] = { VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_1D,
+                                         VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D };
+   static const VkImageViewType vistas[8] = { VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_3D,
                                               VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_1D,
                                               VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
-                                              VK_IMAGE_VIEW_TYPE_2D };
+                                              VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE };
    const VkFormat tf = modo == 4 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
-   const uint32_t capas = modo == 0 ? 6 : modo == 5 ? 12 : modo == 2 ? 4 : 1;
+   const uint32_t capas = modo == 0 || modo == 7 ? 6 : modo == 5 ? 12 : modo == 2 ? 4 : 1;
    const VkExtent3D ext = modo == 3 ? (VkExtent3D){ 4, 1, 1 } : modo == 4 ? (VkExtent3D){ 8, 8, 1 } :
                           (VkExtent3D){ 4, 4, modo == 1 ? 4 : 1 };
 
@@ -901,7 +903,7 @@ p_tipos(const char *nombre, int modo)
 
    struct img t;
    MIRA(vkCreateImage(dev, &(VkImageCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .flags = modo == 0 || modo == 5 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
+        .flags = modo == 0 || modo == 5 || modo == 7 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
         .imageType = tipos[modo], .format = tf, .extent = ext, .mipLevels = 1,
         .arrayLayers = capas, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT }, NULL, &t.i));
@@ -918,7 +920,8 @@ p_tipos(const char *nombre, int modo)
 
    VkSampler smp;
    MIRA(vkCreateSampler(dev, &(VkSamplerCreateInfo){ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+        .magFilter = modo == 7 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+        .minFilter = modo == 7 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.25f }, NULL, &smp));
@@ -953,10 +956,11 @@ p_tipos(const char *nombre, int modo)
         .pImageInfo = &(VkDescriptorImageInfo){ smp, t.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } },
    }, 0, NULL);
 
-   static const uint32_t *fs[7] = { cubo_frag, tex3d_frag, arr_frag, tex1d_frag, tex_frag, cuboarr_frag,
-                                    gather_frag };
-   static const size_t fs_tam[7] = { sizeof(cubo_frag), sizeof(tex3d_frag), sizeof(arr_frag), sizeof(tex1d_frag),
-                                     sizeof(tex_frag), sizeof(cuboarr_frag), sizeof(gather_frag) };
+   static const uint32_t *fs[8] = { cubo_frag, tex3d_frag, arr_frag, tex1d_frag, tex_frag, cuboarr_frag,
+                                    gather_frag, cubo_borde_frag };
+   static const size_t fs_tam[8] = { sizeof(cubo_frag), sizeof(tex3d_frag), sizeof(arr_frag), sizeof(tex1d_frag),
+                                     sizeof(tex_frag), sizeof(cuboarr_frag), sizeof(gather_frag),
+                                     sizeof(cubo_borde_frag) };
    VkRenderPass rp = render_pass(false);
    struct pipe_cfg cfg = { tex_vert, fs[modo], sizeof(tex_vert), fs_tam[modo], false, false, false, 0, pl, rp };
    VkPipeline p = tuberia(&cfg);
@@ -990,7 +994,13 @@ p_tipos(const char *nombre, int modo)
       e[2] = 0x61a1b171;   /* verde = rojo + 1 */
       e[3] = 0x40809050;
    }
-   const struct pixel ps[] = { { 16, 16, e[0], 0 }, { 48, 16, e[1], 0 }, { 16, 48, e[2], 0 }, { 48, 48, e[3], 0 } };
+   int tol = 0;
+   if (modo == 7) {
+      e[0] = e[1] = e[2] = e[3] = 0xffff7f00;
+      tol = 8;
+   }
+   const struct pixel ps[] = { { 16, 16, e[0], tol }, { 48, 16, e[1], tol }, { 16, 48, e[2], tol },
+                               { 48, 48, e[3], tol } };
    int r = comprobar(nombre, out.p, ps, 4);
 
    vkDestroyPipeline(dev, p, NULL);
@@ -1093,6 +1103,7 @@ main(int argc, char **argv)
    if (SI("consultas")) fallos += p_geometria("consultas");
    if (SI("consulta_sec")) fallos += p_geometria("consulta_sec");
    if (SI("cubo")) fallos += p_tipos("cubo", 0);
+   if (SI("costuras")) fallos += p_tipos("costuras", 7);
    if (SI("tex3d")) fallos += p_tipos("tex3d", 1);
    if (SI("array")) fallos += p_tipos("array", 2);
    if (SI("tex1d")) fallos += p_tipos("tex1d", 3);
