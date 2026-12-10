@@ -41,8 +41,8 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   **Anillo de órdenes por dispositivo** (1 MiB GART, nunca se libera): si se libera un BO de órdenes y otro reutiliza su
   dirección virtual, el DMA pusher lee lo antiguo (INVALID_CMD «push 00400040»). `pruebas/calculo.c` (simple, completo
   con UBO/empuje/grid 2D, compartida con barrera) bien. Depuración: TVK_DEBUG_SHADER=1, TVK_DEBUG_PUSH=1; sin gdb en
-  el equipo de pruebas, calculo.c imprime la pila (addr2line con fuentes/salida/libvulkan_tesla.so). Falta: DispatchIndirect, scratch
-  > 256 B/hilo, imágenes/texturas, caché de shaders.
+  el equipo de pruebas, calculo.c imprime la pila (addr2line con fuentes/salida/libvulkan_tesla.so). (Entonces faltaban
+  DispatchIndirect, imágenes/texturas y caché de shaders, ya hechos, y scratch > 256 B/hilo.)
 - Fase 4 (gráficos) funcionando (2026-12-09): **vkcube --wsi wayland bien en el Mac mini** (~83 fps con MAILBOX).
   X11 (2026-12-10): `DISPLAY=:0 vkcube --wsi xcb|xlib` bien con Xwayland (xwayland-satellite de niri) en IMMEDIATE y
   MAILBOX; con FIFO va a 1 fps porque la ventana queda fuera de la vista (Xwayland frena sus fotogramas), no el driver.
@@ -217,8 +217,8 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   index_type_uint8 (ya estaba VB_ELEMENT_U8), host_query_reset, timeline_semaphore (syncobj con timeline de nouveau).
   Envío THREADED_ON_DEMAND: el envío espera con la CPU, así que con una espera antes de la señal el runtime pasa la
   cola a su hilo (con IMMEDIATE vkQueueSubmit se bloqueaba); por eso GetQueryPoolResults con WAIT reintenta un rato.
-  depth_stencil_resolve: solo SAMPLE_ZERO y sin resolución independiente (los dos aspectos a la vez): `tvk_resolve`
-  con muestreo puntual de la muestra 0 (formato 2D en crudo por bpp), al acabar el render pass (`rp.zs_resolve`).
+  depth_stencil_resolve: solo SAMPLE_ZERO: `tvk_resolve` con muestreo puntual de la muestra 0 (formato 2D en crudo
+  por bpp), al acabar el render pass (`rp.zs_resolve`; un aspecto con NONE se repone después, ver más abajo).
   **Copias de un aspecto de D24S8/X8_D24** (`tvk_copia_zs_partido`): la palabra del hardware es Z24 << 8 | S8 y antes
   se copiaba entera (el estarcido escribía 4 bytes por texel en un buffer de 1). Ahora: imagen → temporal lineal
   (subida), M2MF con una «línea» por texel (3 bytes de profundidad desde +1 o 1 de estarcido, pasos 4 ↔ 4/1) y, al
