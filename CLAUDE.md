@@ -237,3 +237,7 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - custom_border_color: el runtime deja el color en `smp->vk.border_color_value` y la TSC lo guarda tal cual (bits
   crudos, también los enteros). El hardware no le aplica el swizzle de la TIC (de ahí el quirk de nv50 en GL), así
   que vale sin formato (`customBorderColorWithoutFormat`). Prueba estado `borde` (RGBA8, BGRA8, blanco opaco).
+- maintenance4: GetDevice{Buffer,Image}MemoryRequirements ya existían (crean y destruyen el objeto); los pipelines
+  no guardan el layout (ranuras resueltas al compilar, layouts de juego con referencias del runtime). `maxBufferSize`
+  2 GiB. Prueba v11 `m4`; el shader `v13_tam.comp` se compila para vulkan1.3 (`LocalSizeId` solo sale en SPIR-V 1.6) y
+  la prueba baja la palabra de versión a 1.5 (OpExecutionModeId es de 1.2).

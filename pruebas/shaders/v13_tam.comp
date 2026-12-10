@@ -1,0 +1,9 @@
+#version 450
+// Tamaño de grupo por constante de especialización: con SPIR-V 1.6 sale LocalSizeId (VK_KHR_maintenance4);
+// la prueba baja la versión de la cabecera a 1.5 para usarlo en Vulkan 1.2
+layout(local_size_x_id = 0) in;
+layout(set = 0, binding = 0) buffer B { uint v[]; };
+void main()
+{
+   v[gl_GlobalInvocationID.x] = gl_WorkGroupSize.x * 1000u + gl_GlobalInvocationID.x;
+}

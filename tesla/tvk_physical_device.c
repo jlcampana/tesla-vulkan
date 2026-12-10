@@ -75,6 +75,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_external_semaphore = true,
       .KHR_maintenance2 = true,
       .KHR_maintenance3 = true,
+      .KHR_maintenance4 = true,
       .KHR_multiview = true,
       .KHR_relaxed_block_layout = true,
       .KHR_sampler_mirror_clamp_to_edge = true, /* estado: espejo */
@@ -178,6 +179,7 @@ tvk_get_device_features(struct vk_features *f)
       .formatA4B4G4R4 = true,
       .customBorderColors = true,         /* custom_border_color: la TSC guarda el color tal cual */
       .customBorderColorWithoutFormat = true,
+      .maintenance4 = true,               /* los pipelines no guardan el layout */
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */
@@ -220,6 +222,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       .maxMemoryAllocationCount = 4096,
       .maxSamplerAllocationCount = 4000,
       .maxCustomBorderColorSamplers = 4000,
+      .maxBufferSize = 1ull << 31,       /* maintenance4 */
       .bufferImageGranularity = 0x10000,
       .sparseAddressSpaceSize = 0,
       .maxBoundDescriptorSets = 4,

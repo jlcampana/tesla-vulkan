@@ -11,6 +11,9 @@
  *               mismo calculado en la CPU
  *   v12         apiVersion 1.2: features de Vulkan12Features obligatorias, órdenes del núcleo de 1.2 y un shader
  *               en SPIR-V 1.5
+ *   m4          VK_KHR_maintenance4: feature y maxBufferSize, GetDevice{Buffer,Image}MemoryRequirements igual que con
+ *               el objeto, LocalSizeId con una constante de especialización y el pipeline layout (y el de juego)
+ *               destruidos justo después de crear el pipeline
  *   push        VK_KHR_push_descriptor: escrituras y plantilla; el segundo push solo cambia dos bindings
  *   estadisticas  invocaciones de cálculo (pipelineStatisticsQuery, 1.0): dispatch directo e indirecto dentro
  *                 de la consulta y uno fuera; el command buffer se envía dos veces
@@ -26,6 +29,7 @@
 #include "v11_plantilla.spv.h"
 #include "v12_spirv.spv.h"
 #include "v12_int64.spv.h"
+#include "v13_tam.spv.h"
 
 static bool
 pedida(int argc, char **argv, const char *n)
@@ -521,6 +525,114 @@ p_v12(void)
 }
 
 static int
+p_m4(void)
+{
+   VkPhysicalDeviceMaintenance4Features f4 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES };
+   vkGetPhysicalDeviceFeatures2(pd, &(VkPhysicalDeviceFeatures2){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f4 });
+   igual("maintenance4", f4.maintenance4, 1);
+   VkPhysicalDeviceMaintenance4Properties p4 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES };
+   vkGetPhysicalDeviceProperties2(pd, &(VkPhysicalDeviceProperties2){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p4 });
+   igual("maxBufferSize >= 2^30", p4.maxBufferSize >= (1u << 30), 1);
+
+   PFN_vkGetDeviceBufferMemoryRequirementsKHR breq =
+      (PFN_vkGetDeviceBufferMemoryRequirementsKHR)vkGetDeviceProcAddr(dev, "vkGetDeviceBufferMemoryRequirementsKHR");
+   PFN_vkGetDeviceImageMemoryRequirementsKHR ireq =
+      (PFN_vkGetDeviceImageMemoryRequirementsKHR)vkGetDeviceProcAddr(dev, "vkGetDeviceImageMemoryRequirementsKHR");
+   if (!breq || !ireq)
+      FALLO("sin vkGetDevice*MemoryRequirementsKHR");
+   const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 1000,
+                                    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT };
+   const VkImageCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                                   .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = { 100, 37, 1 }, .mipLevels = 4,
+                                   .arrayLayers = 3, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                   .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT };
+   if (breq && ireq) {
+      VkBuffer b;
+      VkImage im;
+      MIRA(vkCreateBuffer(dev, &bci, NULL, &b));
+      MIRA(vkCreateImage(dev, &ici, NULL, &im));
+      VkMemoryRequirements rb, ri;
+      vkGetBufferMemoryRequirements(dev, b, &rb);
+      vkGetImageMemoryRequirements(dev, im, &ri);
+      VkMemoryRequirements2 db = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+      VkMemoryRequirements2 di = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+      breq(dev, &(VkDeviceBufferMemoryRequirements){ .sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+                                                    .pCreateInfo = &bci }, &db);
+      ireq(dev, &(VkDeviceImageMemoryRequirements){ .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+                                                   .pCreateInfo = &ici }, &di);
+      igual("buffer: tamaño", db.memoryRequirements.size, rb.size);
+      igual("buffer: alineación", db.memoryRequirements.alignment, rb.alignment);
+      igual("buffer: tipos", db.memoryRequirements.memoryTypeBits, rb.memoryTypeBits);
+      igual("imagen: tamaño", di.memoryRequirements.size, ri.size);
+      igual("imagen: alineación", di.memoryRequirements.alignment, ri.alignment);
+      igual("imagen: tipos", di.memoryRequirements.memoryTypeBits, ri.memoryTypeBits);
+      vkDestroyImage(dev, im, NULL);
+      vkDestroyBuffer(dev, b, NULL);
+   }
+
+   /* LocalSizeId: SPIR-V 1.6 de glslang con la versión bajada a 1.5 (OpExecutionModeId es de 1.2) */
+   uint32_t spv[sizeof(v13_tam) / 4];
+   memcpy(spv, v13_tam, sizeof(spv));
+   spv[1] = 0x00010500;
+   VkDescriptorSetLayout dsl;
+   MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &un_ssbo },
+        NULL, &dsl));
+   VkPipelineLayout pl;
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl },
+        NULL, &pl));
+   VkDescriptorSet ds;
+   MIRA(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp,
+        .descriptorSetCount = 1, .pSetLayouts = &dsl }, &ds));
+   VkShaderModule m = modulo(spv, sizeof(spv));
+   VkPipeline pp;
+   const uint32_t tam = 32;
+   MIRA(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main",
+                   .pSpecializationInfo = &(VkSpecializationInfo){ 1, &(VkSpecializationMapEntry){ 0, 0, 4 }, 4,
+                                                                   &tam } },
+        .layout = pl }, NULL, &pp));
+   vkDestroyShaderModule(dev, m, NULL);
+   /* maintenance4: el pipeline no depende de que sigan vivos */
+   vkDestroyPipelineLayout(dev, pl, NULL);
+   vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+   VkPipelineLayout pl2;   /* uno compatible para enlazar el juego */
+   VkDescriptorSetLayout dsl2;
+   MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &un_ssbo },
+        NULL, &dsl2));
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl2 },
+        NULL, &pl2));
+   struct buf o = buffer(64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   uint32_t *v = o.p;
+   memset(v, 0xee, 64 * 4);
+   escribir_ssbo(ds, 0, o.b);
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl2, 0, 1, &ds, 0, NULL);
+   vkCmdDispatch(cb, 2, 1, 1);
+   terminar(cb);
+   for (uint32_t i = 0; i < 64; i += 5) {
+      char que[16];
+      snprintf(que, sizeof(que), "o[%u]", i);
+      igual(que, v[i], 32000 + i);
+   }
+   buffer_fin(&o);
+   vkDestroyPipeline(dev, pp, NULL);
+   vkDestroyPipelineLayout(dev, pl2, NULL);
+   vkDestroyDescriptorSetLayout(dev, dsl2, NULL);
+   return resultado("m4");
+}
+
+static int
 p_int64(void)
 {
    const VkDescriptorSetLayoutBinding b[2] = {
@@ -578,11 +690,14 @@ int
 main(int argc, char **argv)
 {
    api_version = VK_API_VERSION_1_2;
-   static const char *const ext[] = { "VK_KHR_push_descriptor", "VK_EXT_conditional_rendering" };
+   static const char *const ext[] = { "VK_KHR_push_descriptor", "VK_EXT_conditional_rendering",
+                                      "VK_KHR_maintenance4" };
    ext_dispositivo = ext;
-   n_ext_dispositivo = 2;
+   n_ext_dispositivo = 3;
+   static const VkPhysicalDeviceMaintenance4Features f_m4 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES, .maintenance4 = VK_TRUE };
    static const VkPhysicalDeviceConditionalRenderingFeaturesEXT f_cr = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT, .pNext = (void *)&f_m4,
       .conditionalRendering = VK_TRUE };
    pnext_dispositivo = &f_cr;
    iniciar(&(VkPhysicalDeviceFeatures){ .pipelineStatisticsQuery = VK_TRUE, .shaderInt64 = VK_TRUE });
@@ -595,6 +710,7 @@ main(int argc, char **argv)
    if (SI("version")) fallos += p_version();
    if (SI("v12")) fallos += p_v12();
    if (SI("int64")) fallos += p_int64();
+   if (SI("m4")) fallos += p_m4();
    if (SI("base")) fallos += p_base();
    if (SI("subgrupo")) fallos += p_subgrupo();
    if (SI("plantilla")) fallos += p_plantilla();
