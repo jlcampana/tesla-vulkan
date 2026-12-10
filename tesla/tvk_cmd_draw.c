@@ -10,6 +10,8 @@
 #include <string.h>
 
 #include "util/bitscan.h"
+#include <math.h>
+
 #include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_graphics_state.h"
@@ -29,11 +31,13 @@ tvk_cmd_serialize(struct tvk_cmd_buffer *cmd)
 
 /* ---- Renderizado dinámico ---- */
 
+/* Tamaño del destino en muestras */
 static void
 tvk_view_size(const struct tvk_image_view *view, uint32_t *w, uint32_t *h)
 {
-   *w = view->vk.extent.width;
-   *h = view->vk.extent.height;
+   const struct tvk_image *img = tvk_view_image(view);
+   *w = view->vk.extent.width << img->ms_x;
+   *h = view->vk.extent.height << img->ms_y;
 }
 
 static void
@@ -108,16 +112,25 @@ tvk_emit_framebuffer(struct tvk_cmd_buffer *cmd)
       tvk_cmd_1(cmd, S3D, NV50_3D_ZETA_ENABLE, 0);
    }
 
-   tvk_cmd_1(cmd, S3D, NV50_3D_MULTISAMPLE_MODE, NV50_3D_MULTISAMPLE_MODE_MS1);
+   tvk_cmd_1(cmd, S3D, NV50_3D_MULTISAMPLE_MODE, cmd->gfx.rp.ms_mode);
    /* el viewport 0 delimita los borrados (CLEAR_RECT_VIEWPORT) */
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_VIEWPORT_HORIZ(0), 2);
    p[0] = cmd->gfx.rp.width << 16;
    p[1] = cmd->gfx.rp.height << 16;
-   /* posición de la única muestra (la lee el compilador para gl_SamplePosition) */
+   /* posiciones de las muestras (las lee el compilador para gl_SamplePosition; nv50_context_get_sample_position) */
    tvk_cmd_1(cmd, S3D, NV50_3D_CB_ADDR, (TVK_CB_AUX_SAMPLE_OFFSET << (8 - 2)) | TVK_CB_AUX);
-   p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), 2);
-   p[0] = fui(0.5f);
-   p[1] = fui(0.5f);
+   if (cmd->gfx.rp.ms_mode) {
+      static const uint8_t ms4[4][2] = { { 0x6, 0x2 }, { 0xe, 0x6 }, { 0x2, 0xa }, { 0xa, 0xe } };
+      p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), 8);
+      for (unsigned i = 0; i < 4; i++) {
+         p[2 * i] = fui(ms4[i][0] * 0.0625f);
+         p[2 * i + 1] = fui(ms4[i][1] * 0.0625f);
+      }
+   } else {
+      p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), 2);
+      p[0] = fui(0.5f);
+      p[1] = fui(0.5f);
+   }
 }
 
 /* Borra dentro de un rectángulo: «mode» son los bits de CLEAR_BUFFERS (sin la capa) */
@@ -179,11 +192,15 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
 
    uint32_t w = UINT32_MAX, h = UINT32_MAX;
    for (uint32_t i = 0; i < cmd->gfx.rp.color_count; i++) {
-      VK_FROM_HANDLE(tvk_image_view, view, pInfo->pColorAttachments[i].imageView);
+      const VkRenderingAttachmentInfo *a = &pInfo->pColorAttachments[i];
+      VK_FROM_HANDLE(tvk_image_view, view, a->imageView);
       cmd->gfx.rp.color[i] = view;
       if (view) {
          w = MIN2(w, view->vk.extent.width);
          h = MIN2(h, view->vk.extent.height);
+         cmd->gfx.rp.ms_mode = tvk_view_image(view)->ms_mode;
+         if (a->resolveMode != VK_RESOLVE_MODE_NONE && a->resolveImageView)
+            cmd->gfx.rp.resolve[i] = tvk_image_view_from_handle(a->resolveImageView);
       }
    }
    const VkRenderingAttachmentInfo *zs_att = NULL;
@@ -194,6 +211,7 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
    if (zs_att) {
       VK_FROM_HANDLE(tvk_image_view, view, zs_att->imageView);
       cmd->gfx.rp.zs = view;
+      cmd->gfx.rp.ms_mode = tvk_view_image(view)->ms_mode;
       w = MIN2(w, view->vk.extent.width);
       h = MIN2(h, view->vk.extent.height);
    }
@@ -235,6 +253,21 @@ tvk_CmdEndRendering(VkCommandBuffer commandBuffer)
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    cmd->gfx.rp.active = false;
    tvk_cmd_serialize(cmd);
+
+   /* resolución de los adjuntos con muestras (área de render, todas las capas) */
+   bool hubo = false;
+   for (uint32_t i = 0; i < cmd->gfx.rp.color_count; i++) {
+      struct tvk_image_view *s = cmd->gfx.rp.color[i], *d = cmd->gfx.rp.resolve[i];
+      if (!s || !d)
+         continue;
+      const VkRect2D *a = &cmd->gfx.rp.area;
+      for (uint32_t l = 0; l < MAX2(cmd->gfx.rp.layers, 1); l++)
+         tvk_resolve(cmd, tvk_view_image(s), s->vk.base_mip_level, s->vk.base_array_layer + l, a->offset,
+                     tvk_view_image(d), d->vk.base_mip_level, d->vk.base_array_layer + l, a->offset, a->extent);
+      hubo = true;
+   }
+   if (hubo)
+      tvk_cmd_serialize(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -538,7 +571,15 @@ tvk_emit_blend(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphics_stat
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_BLEND_COLOR(0), 4);
    for (uint32_t i = 0; i < 4; i++)
       p[i] = fui(cb->blend_constants[i]);
-   tvk_cmd_1(cmd, S3D, NV50_3D_MULTISAMPLE_CTRL, 0);
+   /* muestras: máscara (repetida en los 4 cuadrantes, como nv50), alfa a cobertura / a uno */
+   const bool ms = dyn->ms.rasterization_samples > 1;
+   tvk_cmd_1(cmd, S3D, NV50_3D_MULTISAMPLE_ENABLE, ms);
+   p = tvk_cmd_mthd(cmd, S3D, NV50_3D_MSAA_MASK(0), 4);
+   for (uint32_t i = 0; i < 4; i++)
+      p[i] = dyn->ms.sample_mask & 0xffff;
+   tvk_cmd_1(cmd, S3D, NV50_3D_MULTISAMPLE_CTRL,
+             (ms && dyn->ms.alpha_to_coverage_enable ? NV50_3D_MULTISAMPLE_CTRL_ALPHA_TO_COVERAGE : 0) |
+             (ms && dyn->ms.alpha_to_one_enable ? NV50_3D_MULTISAMPLE_CTRL_ALPHA_TO_ONE : 0));
 }
 
 /* Atributos: cada uno con su propio flujo de lectura (como nv50), dirección = buffer + offset */
@@ -709,7 +750,20 @@ tvk_emit_programs(struct tvk_cmd_buffer *cmd, bool points)
    tvk_cmd_1(cmd, S3D, NV50_3D_FP_CONTROL, fs->gfx.fp_flags[0]);
    tvk_cmd_1(cmd, S3D, NV50_3D_FP_CTRL_UNK196C, fs->gfx.fp_flags[1]);
    tvk_cmd_1(cmd, S3D, NV50_3D_FP_START_ID, fs->code_base);
-   tvk_cmd_1(cmd, S3D, NVA3_3D_FP_MULTISAMPLE, 0);
+   /* sombreado por muestra (nv50_validate_min_samples y nv50_fragprog_validate) */
+   const uint32_t raster = MAX2(cmd->vk.dynamic_graphics_state.ms.rasterization_samples, 1);
+   uint32_t samples = 0;
+   if (raster > 1) {
+      if (fs->gfx.fp_ms & TVK_FP_PER_SAMPLE)
+         samples = raster;
+      else if (fs->gfx.min_sample_shading > 0.0f)
+         samples = util_next_power_of_two(MIN2((uint32_t)ceilf(fs->gfx.min_sample_shading * raster), raster));
+   }
+   tvk_cmd_1(cmd, S3D, NVA3_3D_SAMPLE_SHADING, samples > 1 ? samples | NVA3_3D_SAMPLE_SHADING_ENABLE : 1);
+   tvk_cmd_1(cmd, S3D, NVA3_3D_FP_MULTISAMPLE,
+             (samples > 1 || (fs->gfx.fp_ms & TVK_FP_SAMPLE_MASK)) ?
+             NVA3_3D_FP_MULTISAMPLE_FORCE_PER_SAMPLE |
+             ((fs->gfx.fp_ms & TVK_FP_SAMPLE_MASK) ? NVA3_3D_FP_MULTISAMPLE_EXPORT_SAMPLE_MASK : 0) : 0);
 
    tvk_emit_linkage(cmd, &vs->gfx, &fs->gfx, points);
 }
@@ -759,6 +813,25 @@ tvk_emit_resources(struct tvk_cmd_buffer *cmd, const struct tvk_shader *sh, unsi
    memcpy(p, ds->push, TVK_MAX_PUSH);
    tvk_cmd_1(cmd, S3D, NV50_3D_SET_PROGRAM_CB,
              (pcb << 12) | (0 << 8) | prog | NV50_3D_SET_PROGRAM_CB_VALID);
+
+   /* imágenes con muestras: (ms_x, ms_y) de cada unidad en AUX para texelFetch (el compilador las busca
+    * en suInfoBase + 2·16·8 por etapa anterior: el FP va tras el VP y el GP) */
+   bool hay_ms = false;
+   uint32_t ms_info[2 * TVK_MAX_TEXTURES] = { 0 };
+   for (uint32_t u = 0; u < sh->tex_count; u++) {
+      const struct tvk_descriptor *d = tvk_slot_image_desc(ds, &sh->tex[u]);
+      if (d && d->tic && d->view && tvk_view_image(d->view)->ms_x) {
+         ms_info[2 * u] = tvk_view_image(d->view)->ms_x;
+         ms_info[2 * u + 1] = tvk_view_image(d->view)->ms_y;
+         hay_ms = true;
+      }
+   }
+   if (hay_ms) {
+      tvk_cmd_1(cmd, S3D, NV50_3D_CB_ADDR,
+                ((TVK_CB_AUX_TEX_MS_OFFSET + (stage ? 2 * 16 * 2 * 4 : 0)) << (8 - 2)) | TVK_CB_AUX);
+      p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), 2 * sh->tex_count);
+      memcpy(p, ms_info, 2 * sh->tex_count * sizeof(uint32_t));
+   }
 
    /* texturas y samplers: la unidad u usa la entrada TIC o TSC del descriptor */
    const unsigned tstage = stage == 0 ? 0 : 2;

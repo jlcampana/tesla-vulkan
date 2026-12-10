@@ -38,7 +38,7 @@
 
 #define TVK_VENDOR_ID 0x10de
 #define TVK_MAX_MEMORY_HEAPS 2
-#define TVK_MAX_MEMORY_TYPES 8
+#define TVK_MAX_MEMORY_TYPES 16   /* lineal, 10 en mosaico (5 con muestras), BAR y GART */
 
 /* Subcanales y objetos de motor (los mismos números que el driver OpenGL nv50) */
 #define TVK_SUBC_3D   3
@@ -125,7 +125,7 @@ tvk_fmt_blocks(const struct tvk_format *f, uint32_t px)
    return f->blk ? (px + f->blk - 1) / f->blk : px;
 }
 
-#define TVK_TILED_KIND_COUNT 5
+#define TVK_TILED_KIND_COUNT 10
 extern const uint8_t tvk_tiled_kinds[TVK_TILED_KIND_COUNT];
 
 struct tvk_instance {
@@ -233,6 +233,12 @@ struct tvk_device_memory {
 
 /* Tipos de memoria lineales (buffers e imágenes lineales) o los de un tipo de mosaico */
 uint32_t tvk_memory_type_bits(struct tvk_physical_device *pdev, uint8_t kind);
+uint8_t tvk_ms_kind(const struct tvk_format *f);
+struct tvk_cmd_buffer;
+struct tvk_image;
+void tvk_resolve(struct tvk_cmd_buffer *cmd, struct tvk_image *src, uint32_t slevel, uint32_t slayer,
+                 VkOffset2D so, struct tvk_image *dst, uint32_t dlevel, uint32_t dlayer, VkOffset2D dof,
+                 VkExtent2D ext);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(tvk_device_memory, vk.base, VkDeviceMemory,
                                VK_OBJECT_TYPE_DEVICE_MEMORY)
@@ -335,9 +341,14 @@ struct tvk_gfx_prog {
    uint8_t cull_enable;      /* gl_CullDistance (van detrás de las de recorte) */
    uint32_t clip_mode;       /* CLIP_DISTANCE_MODE: 1 en cada una que solo elimina */
    uint32_t fp_flags[2];     /* FP_CONTROL, FP_CTRL_UNK196C */
+   uint8_t fp_ms;            /* TVK_FP_PER_SAMPLE, TVK_FP_SAMPLE_MASK */
+   float min_sample_shading; /* del pipeline (0 = sin sombreado por muestra) */
    uint32_t interp;          /* FP_INTERPOLANT_CTRL */
    uint32_t colors;          /* SEMANTIC_COLOR */
 };
+
+#define TVK_FP_PER_SAMPLE 1    /* lee gl_SampleID / gl_SamplePosition o interpola por muestra */
+#define TVK_FP_SAMPLE_MASK 2   /* escribe gl_SampleMask */
 
 struct tvk_shader {
    struct vk_shader vk;
@@ -386,6 +397,8 @@ struct tvk_image {
    const struct tvk_format *fmt;
    bool linear;
    uint8_t kind;         /* tipo de memoria que necesita (0 = lineal) */
+   uint8_t ms_x, ms_y;   /* multimuestreo: la superficie tiene (ancho << ms_x) x (alto << ms_y) muestras */
+   uint8_t ms_mode;      /* MULTISAMPLE_MODE */
    struct tvk_image_level level[TVK_MAX_MIP];
    uint64_t layer_stride;
    uint64_t size;
@@ -439,8 +452,21 @@ tvk_image_layer_size(const struct tvk_image *img, uint32_t level)
    if (img->vk.image_type != VK_IMAGE_TYPE_3D)
       return img->layer_stride;
    const struct tvk_image_level *lvl = &img->level[level];
-   uint32_t h = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.height, level));
+   uint32_t h = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.height, level)) << img->ms_y;
    return (uint64_t)lvl->pitch * (img->linear ? h : align(h, TVK_TILE_H(lvl->tile_mode)));
+}
+
+/* Ancho y alto de un nivel en muestras (lo que ven el 3D y el 2D como superficie) */
+static inline uint32_t
+tvk_image_sw(const struct tvk_image *img, uint32_t level)
+{
+   return u_minify(img->vk.extent.width, level) << img->ms_x;
+}
+
+static inline uint32_t
+tvk_image_sh(const struct tvk_image *img, uint32_t level)
+{
+   return u_minify(img->vk.extent.height, level) << img->ms_y;
 }
 
 /* «layer» es la capa de un array o la rebanada z de una imagen 3D */
@@ -507,6 +533,8 @@ struct tvk_cmd_buffer {
          uint32_t color_count;
          struct tvk_image_view *color[TVK_MAX_RTS];
          struct tvk_image_view *zs;
+         struct tvk_image_view *resolve[TVK_MAX_RTS];   /* destino de la resolución al terminar */
+         uint8_t ms_mode;
          VkRect2D area;
          uint32_t layers;
          uint32_t width, height;

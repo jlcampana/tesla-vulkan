@@ -59,8 +59,8 @@ eng2d_surface(struct tvk_cmd_buffer *cmd, bool dst, struct tvk_image *img, uint3
 {
    const uint32_t mthd = dst ? NV50_2D_DST_FORMAT : NV50_2D_SRC_FORMAT;
    const uint64_t addr = tvk_image_addr(img, level, layer);
-   const uint32_t w = level_size(img->vk.extent.width, level);
-   const uint32_t h = level_size(img->vk.extent.height, level);
+   const uint32_t w = tvk_image_sw(img, level);
+   const uint32_t h = tvk_image_sh(img, level);
    uint32_t *p;
 
    tvk_cmd_ref_bo(cmd, &img->mem->bo, dst);
@@ -172,11 +172,71 @@ tvk_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
    tvk_cmd_serialize(cmd);
 }
 
+/* Resolución con el motor 2D (como nv50_blit_eng2d): las 2x2 muestras de cada píxel son un bloque de la
+ * superficie, así que basta reducirla a la mitad con filtro bilineal tomando el centro de cada bloque.
+ * Enteros: la muestra 0 (esquina del bloque, sin filtro). */
+void
+tvk_resolve(struct tvk_cmd_buffer *cmd, struct tvk_image *src, uint32_t slevel, uint32_t slayer,
+            VkOffset2D so, struct tvk_image *dst, uint32_t dlevel, uint32_t dlayer, VkOffset2D dof,
+            VkExtent2D ext)
+{
+   const uint32_t sfmt = eng2d_format(src->fmt, src->fmt == dst->fmt);
+   const uint32_t dfmt = eng2d_format(dst->fmt, src->fmt == dst->fmt);
+   if (!sfmt || !dfmt || !ext.width || !ext.height) {
+      if (ext.width && ext.height)
+         fprintf(stderr, "tesla: resolución de %d a %d sin hacer (el motor 2D no tiene esos formatos)\n",
+                 src->vk.format, dst->vk.format);
+      return;
+   }
+   const bool entero = (src->fmt->flags & TVK_FMT_INT) != 0;
+   tvk_cmd_1(cmd, S2D, NV50_2D_BLIT_CONTROL,
+             (entero ? NV50_2D_BLIT_CONTROL_FILTER_POINT_SAMPLE : NV50_2D_BLIT_CONTROL_FILTER_BILINEAR) |
+             NV50_2D_BLIT_CONTROL_ORIGIN_CORNER);
+   eng2d_surface(cmd, true, dst, dlevel, dlayer, dfmt);
+   eng2d_surface(cmd, false, src, slevel, slayer, sfmt);
+   const int64_t du_dx = (int64_t)1 << (32 + src->ms_x - dst->ms_x);
+   const int64_t dv_dy = (int64_t)1 << (32 + src->ms_y - dst->ms_y);
+   int64_t srcx = (int64_t)so.x << (src->ms_x + 32);
+   int64_t srcy = (int64_t)so.y << (src->ms_y + 32);
+   if (!entero) {
+      srcx += (int64_t)1 << (src->ms_x + 31);
+      srcy += (int64_t)1 << (src->ms_y + 31);
+   }
+   uint32_t *p = tvk_cmd_mthd(cmd, S2D, NV50_2D_BLIT_DST_X, 4);
+   p[0] = dof.x << dst->ms_x;
+   p[1] = dof.y << dst->ms_y;
+   p[2] = ext.width << dst->ms_x;
+   p[3] = ext.height << dst->ms_y;
+   p = tvk_cmd_mthd(cmd, S2D, NV50_2D_BLIT_DU_DX_FRACT, 4);
+   p[0] = du_dx;
+   p[1] = du_dx >> 32;
+   p[2] = dv_dy;
+   p[3] = dv_dy >> 32;
+   p = tvk_cmd_mthd(cmd, S2D, NV50_2D_BLIT_SRC_X_FRACT, 4);   /* el último dispara */
+   p[0] = srcx;
+   p[1] = srcx >> 32;
+   p[2] = srcy;
+   p[3] = srcy >> 32;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *pInfo)
 {
-   /* Solo hay 1 muestra por píxel: la especificación no deja llamarla con eso */
-   fprintf(stderr, "tesla: ResolveImage sin multimuestreo (no hace nada)\n");
+   VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tvk_image, src, pInfo->srcImage);
+   VK_FROM_HANDLE(tvk_image, dst, pInfo->dstImage);
+
+   tvk_cmd_serialize(cmd);
+   for (uint32_t r = 0; r < pInfo->regionCount; r++) {
+      const VkImageResolve2 *rg = &pInfo->pRegions[r];
+      const uint32_t layers = vk_image_subresource_layer_count(&src->vk, &rg->srcSubresource);
+      for (uint32_t l = 0; l < layers; l++)
+         tvk_resolve(cmd, src, rg->srcSubresource.mipLevel, rg->srcSubresource.baseArrayLayer + l,
+                     (VkOffset2D){ rg->srcOffset.x, rg->srcOffset.y }, dst, rg->dstSubresource.mipLevel,
+                     rg->dstSubresource.baseArrayLayer + l, (VkOffset2D){ rg->dstOffset.x, rg->dstOffset.y },
+                     (VkExtent2D){ rg->extent.width, rg->extent.height });
+   }
+   tvk_cmd_serialize(cmd);
 }
 
 /* ---- Borrar imágenes fuera de un render pass ---- */
@@ -188,10 +248,12 @@ clear_level(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, u
 {
    const uint32_t w = level_size(img->vk.extent.width, level);
    const uint32_t h = level_size(img->vk.extent.height, level);
+   const uint32_t sw = tvk_image_sw(img, level), sh = tvk_image_sh(img, level);
    const uint64_t addr = tvk_image_addr(img, level, layer);
    uint32_t *p;
 
    tvk_cmd_ref_bo(cmd, &img->mem->bo, true);
+   tvk_cmd_1(cmd, S3D, NV50_3D_MULTISAMPLE_MODE, img->ms_mode);
    if (zs) {
       tvk_cmd_1(cmd, S3D, NV50_3D_RT_CONTROL, (076543210 << 4) | 0);
       p = tvk_cmd_mthd(cmd, S3D, NV50_3D_ZETA_ADDRESS_HIGH, 5);
@@ -202,8 +264,8 @@ clear_level(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, u
       p[4] = tvk_image_layer_size(img, level) >> 2;
       tvk_cmd_1(cmd, S3D, NV50_3D_ZETA_ENABLE, 1);
       p = tvk_cmd_mthd(cmd, S3D, NV50_3D_ZETA_HORIZ, 3);
-      p[0] = w;
-      p[1] = h;
+      p[0] = sw;
+      p[1] = sh;
       p[2] = (1 << 16) | 1;
    } else {
       tvk_cmd_1(cmd, S3D, NV50_3D_RT_CONTROL, (076543210 << 4) | 1);
@@ -223,8 +285,8 @@ clear_level(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, u
          p[3] = img->level[level].tile_mode;
          p[4] = tvk_image_layer_size(img, level) >> 2;
          p = tvk_cmd_mthd(cmd, S3D, NV50_3D_RT_HORIZ(0), 2);
-         p[0] = w;
-         p[1] = h;
+         p[0] = sw;
+         p[1] = sh;
          tvk_cmd_1(cmd, S3D, NV50_3D_RT_ARRAY_MODE, 1);
       }
    }

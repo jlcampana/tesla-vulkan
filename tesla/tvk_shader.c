@@ -81,7 +81,14 @@ tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    }
 }
 
-/* Lo que influye en la compilación además del SPIR-V: de momento nada (solo cálculo) */
+/* Lo que influye en la compilación además del SPIR-V: el sombreado por muestra del fragment shader */
+static float
+tvk_min_sample_shading(const struct vk_graphics_pipeline_state *state)
+{
+   return state && state->ms && state->ms->sample_shading_enable ? MAX2(state->ms->min_sample_shading, 1e-6f)
+                                                                  : 0.0f;
+}
+
 static void
 tvk_hash_state(struct vk_physical_device *vk_pdev, const struct vk_graphics_pipeline_state *state,
                const struct vk_features *enabled_features, VkShaderStageFlags stages,
@@ -90,6 +97,10 @@ tvk_hash_state(struct vk_physical_device *vk_pdev, const struct vk_graphics_pipe
    struct mesa_blake3 h;
    _mesa_blake3_init(&h);
    _mesa_blake3_update(&h, &stages, sizeof(stages));
+   if (stages & VK_SHADER_STAGE_FRAGMENT_BIT) {
+      const float m = tvk_min_sample_shading(state);
+      _mesa_blake3_update(&h, &m, sizeof(m));
+   }
    _mesa_blake3_final(&h, blake3_out);
 }
 
@@ -832,6 +843,7 @@ tvk_write_code(struct tvk_device *dev, struct tvk_shader *sh)
 
 static VkResult
 tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
+                   const struct vk_graphics_pipeline_state *state,
                    const VkAllocationCallbacks *pAllocator, struct vk_shader **out)
 {
    struct tvk_physical_device *pdev = tvk_device_physical(dev);
@@ -849,6 +861,17 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    if (!sh) {
       ralloc_free(nir);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   if (stage == MESA_SHADER_FRAGMENT) {
+      /* muestras: leer gl_SampleID/gl_SamplePosition o interpolar con «sample» obliga a ir por muestra */
+      if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
+          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
+          nir->info.fs.uses_sample_qualifier || nir->info.fs.uses_sample_shading)
+         sh->gfx.fp_ms |= TVK_FP_PER_SAMPLE;
+      if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))
+         sh->gfx.fp_ms |= TVK_FP_SAMPLE_MASK;
+      sh->gfx.min_sample_shading = tvk_min_sample_shading(state);
    }
 
    struct tvk_slot_map map;
@@ -969,7 +992,7 @@ tvk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    for (uint32_t i = 0; i < shader_count; i++) {
       if (result == VK_SUCCESS)
-         result = tvk_compile_shader(dev, &infos[i], pAllocator, &shaders_out[i]);
+         result = tvk_compile_shader(dev, &infos[i], state, pAllocator, &shaders_out[i]);
       else
          ralloc_free(infos[i].nir);
       if (result != VK_SUCCESS)

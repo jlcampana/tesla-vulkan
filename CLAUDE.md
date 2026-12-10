@@ -111,5 +111,14 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   trampa (TRAP_MP GLOBAL_LIMIT_READ en el dmesg), así que con la robustez del pipeline activada los SSBO pasan por
   nir_lower_robust_access (tamaño de AUX con BUFQ; lectura fuera → desplazamiento 0, escritura/atómico en un if).
   UBO (fuera del buffer de constantes da 0) y vértices (VERTEX_ARRAY_LIMIT) no dan trampa.
-  Falta: multimuestreo, shaders de geometría.
+  Multimuestreo 4x (`pruebas/muestras.c`): las 2x2 muestras de un píxel son un bloque de la superficie (ms_x = ms_y = 1,
+  todo en muestras: RT/ZETA_HORIZ, copias, 2D, TIC TWO_D_NO_MIPMAP de 2w x 2h); tipos de memoria con muestras sin
+  compresión (0x78 32 bits, 0x7c 64, 0x6e Z16, 0x1a Z24S8, 0x42 Z32F; 128 bits igual): TVK_MAX_MEMORY_TYPES 16 (con 8
+  se desbordaba). Solo 4x: las posiciones de 2x y 8x de nv50 van en otro orden que las estándar de Vulkan.
+  Resolución con el motor 2D (`tvk_resolve`: bilineal, ORIGIN_CORNER, centro del bloque; enteros = muestra 0), al
+  acabar el render pass y en ResolveImage. AUX: tabla de desplazamientos por muestra (MS_OFFSET, al iniciar),
+  (ms_x, ms_y) por unidad de textura (TEX_MS + 0x100 en el FP), posiciones (SAMPLE_OFFSET). Sombreado por muestra:
+  SAMPLE_SHADING (1 si no; 0 da INVALID_VALUE) y FP_MULTISAMPLE si el FS lee gl_SampleID/Position o hay
+  minSampleShading (va en hash_state).
+  Falta: shaders de geometría.
 

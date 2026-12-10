@@ -105,9 +105,9 @@ tvk_image_rect(const struct tvk_image *img, uint32_t level, uint32_t layer,
 {
    const struct tvk_image_level *lvl = &img->level[level];
    uint64_t base = tvk_image_addr(img, level, layer);
-   /* comprimidos: todo en bloques */
-   x = tvk_fmt_blocks(img->fmt, x);
-   y = tvk_fmt_blocks(img->fmt, y);
+   /* comprimidos: todo en bloques; con muestras, en muestras */
+   x = tvk_fmt_blocks(img->fmt, x) << img->ms_x;
+   y = tvk_fmt_blocks(img->fmt, y) << img->ms_y;
 
    *r = (struct tvk_rect) { .pitch = lvl->pitch };
    if (img->linear) {
@@ -116,8 +116,8 @@ tvk_image_rect(const struct tvk_image *img, uint32_t level, uint32_t layer,
       r->base = base;
       r->tiled = true;
       r->tile_mode = lvl->tile_mode;
-      r->width = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.width, level));
-      r->height = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.height, level));
+      r->width = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.width, level)) << img->ms_x;
+      r->height = tvk_fmt_blocks(img->fmt, u_minify(img->vk.extent.height, level)) << img->ms_y;
       r->x = x;
       r->y = y;
    }
@@ -235,8 +235,9 @@ tvk_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
          tvk_image_rect(dst, region->dstSubresource.mipLevel, dfirst + l,
                         region->dstOffset.x, region->dstOffset.y, &d);
          /* la extensión va en píxeles del origen (un bloque comprimido = un píxel del otro formato) */
-         tvk_m2mf_rect(cmd, &d, &s, src->fmt->bpp, tvk_fmt_blocks(src->fmt, region->extent.width),
-                       tvk_fmt_blocks(src->fmt, region->extent.height));
+         tvk_m2mf_rect(cmd, &d, &s, src->fmt->bpp,
+                       tvk_fmt_blocks(src->fmt, region->extent.width) << src->ms_x,
+                       tvk_fmt_blocks(src->fmt, region->extent.height) << src->ms_y);
       }
    }
 }

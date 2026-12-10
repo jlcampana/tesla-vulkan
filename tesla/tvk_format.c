@@ -228,7 +228,22 @@ tvk_storage_features(const struct tvk_format *f, bool image)
 }
 
 /* Tipos de memoria con mosaico (además de los lineales) */
-const uint8_t tvk_tiled_kinds[TVK_TILED_KIND_COUNT] = { 0x70, 0x74, 0x6c, 0x18, 0x40 };
+const uint8_t tvk_tiled_kinds[TVK_TILED_KIND_COUNT] = { 0x70, 0x74, 0x6c, 0x18, 0x40,
+                                                         /* 4 muestras */ 0x78, 0x7c, 0x6e, 0x1a, 0x42 };
+
+/* Tipo de memoria con 4 muestras (nv50_mt_choose_storage_type sin compresión) */
+uint8_t
+tvk_ms_kind(const struct tvk_format *f)
+{
+   switch (f->kind) {
+   case 0x6c: return 0x6e;   /* Z16 */
+   case 0x18: return 0x1a;   /* Z24S8 */
+   case 0x40: return 0x42;   /* Z32F */
+   case 0x74: return 0x74;   /* 128 bits: igual */
+   default:
+      return f->bpp == 4 ? 0x78 : f->bpp == 8 ? 0x7c : 0x70;
+   }
+}
 
 static VkFormatFeatureFlags2
 tvk_format_features(const struct tvk_format *f, bool linear)
@@ -347,6 +362,12 @@ tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxResourceSize = UINT32_MAX,
    };
+   /* 4 muestras: 2D en mosaico que se pueda dibujar (posiciones estándar de Vulkan; las de 2 y 8 no lo son) */
+   if (!linear && pInfo->type == VK_IMAGE_TYPE_2D &&
+       !(pInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+       (feat & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+       !(u & VK_IMAGE_USAGE_STORAGE_BIT))
+      pProps->imageFormatProperties.sampleCounts |= VK_SAMPLE_COUNT_4_BIT;
    vk_foreach_struct(stype, ext, pProps->pNext) {
       switch (stype) {
       case VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES: {

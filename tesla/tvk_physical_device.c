@@ -78,6 +78,7 @@ tvk_get_device_features(struct vk_features *f)
    /* Se va encendiendo según funcione cada cosa (cada una con su prueba en pruebas/triangulo.c) */
    *f = (struct vk_features) {
       .robustBufferAccess = true,         /* robusto: ssbo, vertices */
+      .sampleRateShading = true,          /* muestras: por_muestra */
       .fullDrawIndexUint32 = true,
       .multiDrawIndirect = true,          /* indirecto, inst_indices */
       .drawIndirectFirstInstance = true,  /* indirecto */

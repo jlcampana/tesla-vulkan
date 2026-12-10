@@ -490,6 +490,21 @@ tvk_device_init_engines(struct tvk_device *dev)
    OUT((TVK_CB_AUX << 12) | 0xf01);
    OUT((TVK_CB_AUX << 12) | 0xf21);
    OUT((TVK_CB_AUX << 12) | 0xf31);
+   /* desplazamiento de cada muestra dentro de su bloque, por modo (nv50_upload_ms_info): lo usa texelFetch
+    * en imágenes con muestras */
+   static const uint8_t ms_xy[4][8][2] = {
+      { { 0, 0 } },
+      { { 0, 0 }, { 1, 0 } },
+      { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } },
+      { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 }, { 2, 0 }, { 3, 0 }, { 2, 1 }, { 3, 1 } },
+   };
+   OUT1(TVK_SUBC_3D, NV50_3D_CB_ADDR, (TVK_CB_AUX_MS_OFFSET << (8 - 2)) | TVK_CB_AUX);
+   p[c++] = tvk_pkhdr_ni(TVK_SUBC_3D, NV50_3D_CB_DATA(0), 64);
+   for (unsigned m = 0; m < 4; m++)
+      for (unsigned s = 0; s < 8; s++) {
+         OUT(ms_xy[m][s][0]);
+         OUT(ms_xy[m][s][1]);
+      }
    /* lecturas de vértices fuera del buffer → 0 */
    OUT1(TVK_SUBC_3D, NV50_3D_CB_ADDR, (TVK_CB_AUX_RUNOUT_OFFSET << (8 - 2)) | TVK_CB_AUX);
    p[c++] = tvk_pkhdr_ni(TVK_SUBC_3D, NV50_3D_CB_DATA(0), 4);
