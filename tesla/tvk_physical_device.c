@@ -95,6 +95,11 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_index_type_uint8 = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
+      /* de 1.2 que solo declaran (el compilador ya acepta SPIR-V 1.4+ y sus modos; subgrupos de 1 invocación) */
+      .KHR_shader_float_controls = true,
+      .KHR_spirv_1_4 = true,
+      .KHR_shader_subgroup_extended_types = true,
+      .EXT_separate_stencil_usage = true,
       .KHR_timeline_semaphore = true,     /* syncobj con timeline en nouveau */
       .KHR_uniform_buffer_standard_layout = true,
       .EXT_extended_dynamic_state = true,
@@ -172,6 +177,8 @@ tvk_get_device_features(struct vk_features *f)
       .vertexAttributeInstanceRateZeroDivisor = true, /* divisor: 0 → UINT32_MAX */
       .uniformBufferStandardLayout = true,
       .separateDepthStencilLayouts = true,
+      .shaderSubgroupExtendedTypes = true,  /* sin tipos de 8, 16 ni 64 bits: no cambia nada */
+      .drawIndirectCount = true,          /* triangulo: ind_cuenta */
    };
 }
 
@@ -185,7 +192,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
    os_get_page_size(&page);
 
    *p = (struct vk_properties) {
-      .apiVersion = VK_MAKE_API_VERSION(0, 1, 1, VK_HEADER_VERSION),
+      .apiVersion = VK_MAKE_API_VERSION(0, 1, 2, VK_HEADER_VERSION),
       .driverVersion = vk_get_driver_version(),
       .vendorID = TVK_VENDOR_ID,
       .deviceID = pdev->pci_device,

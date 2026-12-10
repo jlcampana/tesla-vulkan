@@ -1032,6 +1032,19 @@ tvk_InvalidateMappedMemoryRanges(VkDevice device, uint32_t count,
    return VK_SUCCESS;
 }
 
+/* Vulkan 1.2: sin bufferDeviceAddressCaptureReplay no hay direcciones que capturar */
+VKAPI_ATTR uint64_t VKAPI_CALL
+tvk_GetBufferOpaqueCaptureAddress(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
+{
+   return 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+tvk_GetDeviceMemoryOpaqueCaptureAddress(VkDevice device, const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
+{
+   return 0;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_GetDeviceMemoryCommitment(VkDevice device, VkDeviceMemory _mem, VkDeviceSize *pCommitted)
 {

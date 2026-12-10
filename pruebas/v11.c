@@ -6,6 +6,8 @@
  *   subgrupo    subgrupos de 1 invocación (tamaño, invocación, elect, gl_SubgroupID, gl_NumSubgroups)
  *   plantilla   vkUpdateDescriptorSetWithTemplate (SSBO, UBO y array de 2 SSBO con paso propio)
  *   version     apiVersion 1.1 y propiedades de multiview y subgrupos
+ *   v12         apiVersion 1.2: features de Vulkan12Features obligatorias, órdenes del núcleo de 1.2 y un shader
+ *               en SPIR-V 1.5
  *   push        VK_KHR_push_descriptor: escrituras y plantilla; el segundo push solo cambia dos bindings
  *   estadisticas  invocaciones de cálculo (pipelineStatisticsQuery, 1.0): dispatch directo e indirecto dentro
  *                 de la consulta y uno fuera; el command buffer se envía dos veces
@@ -19,6 +21,7 @@
 #include "v11_base.spv.h"
 #include "v11_subgrupo.spv.h"
 #include "v11_plantilla.spv.h"
+#include "v12_spirv.spv.h"
 
 static bool
 pedida(int argc, char **argv, const char *n)
@@ -439,10 +442,84 @@ p_version(void)
    return resultado("version");
 }
 
+static int
+p_v12(void)
+{
+   VkPhysicalDeviceProperties p;
+   vkGetPhysicalDeviceProperties(pd, &p);
+   igual("versión 1.2", VK_API_VERSION_MINOR(p.apiVersion) >= 2, 1);
+   VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+   VkPhysicalDeviceFeatures2 f = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12 };
+   vkGetPhysicalDeviceFeatures2(pd, &f);
+   igual("timelineSemaphore", f12.timelineSemaphore, 1);
+   igual("imagelessFramebuffer", f12.imagelessFramebuffer, 1);
+   igual("uniformBufferStandardLayout", f12.uniformBufferStandardLayout, 1);
+   igual("shaderSubgroupExtendedTypes", f12.shaderSubgroupExtendedTypes, 1);
+   igual("separateDepthStencilLayouts", f12.separateDepthStencilLayouts, 1);
+   igual("hostQueryReset", f12.hostQueryReset, 1);
+   igual("drawIndirectCount", f12.drawIndirectCount, 1);
+   VkPhysicalDeviceVulkan12Properties p12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
+   vkGetPhysicalDeviceProperties2(pd, &(VkPhysicalDeviceProperties2){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p12 });
+   igual("resolución SAMPLE_ZERO", !!(p12.supportedDepthResolveModes & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT), 1);
+   static const char *const ordenes[] = {
+      "vkCmdDrawIndirectCount", "vkCmdDrawIndexedIndirectCount", "vkCreateRenderPass2", "vkCmdBeginRenderPass2",
+      "vkCmdNextSubpass2", "vkCmdEndRenderPass2", "vkResetQueryPool", "vkGetSemaphoreCounterValue",
+      "vkWaitSemaphores", "vkSignalSemaphore", "vkGetBufferDeviceAddress", "vkGetBufferOpaqueCaptureAddress",
+      "vkGetDeviceMemoryOpaqueCaptureAddress",
+   };
+   for (unsigned i = 0; i < sizeof(ordenes) / sizeof(ordenes[0]); i++)
+      if (!vkGetDeviceProcAddr(dev, ordenes[i]))
+         FALLO("sin %s", ordenes[i]);
+
+   /* shader de SPIR-V 1.5 con constantes de empuje */
+   VkDescriptorSetLayout dsl;
+   MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &un_ssbo },
+        NULL, &dsl));
+   VkPipelineLayout pl;
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &(VkPushConstantRange){ VK_SHADER_STAGE_COMPUTE_BIT, 0, 4 } }, NULL, &pl));
+   VkShaderModule m = modulo(v12_spirv, sizeof(v12_spirv));
+   VkPipeline pp;
+   MIRA(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main" },
+        .layout = pl }, NULL, &pp));
+   vkDestroyShaderModule(dev, m, NULL);
+   struct buf o = buffer(16 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   uint32_t *v = o.p;
+   memset(v, 0xee, 16 * 4);
+   VkDescriptorSet ds;
+   MIRA(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp,
+        .descriptorSetCount = 1, .pSetLayouts = &dsl }, &ds));
+   escribir_ssbo(ds, 0, o.b);
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+   vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, (uint32_t[]){ 3 });
+   vkCmdDispatch(cb, 2, 1, 1);
+   terminar(cb);
+   for (uint32_t i = 0; i < 16; i++) {
+      char que[16];
+      snprintf(que, sizeof(que), "o[%u]", i);
+      igual(que, v[i], i * 3 + 1);
+   }
+   buffer_fin(&o);
+   vkDestroyPipeline(dev, pp, NULL);
+   vkDestroyPipelineLayout(dev, pl, NULL);
+   vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+   return resultado("v12");
+}
+
 int
 main(int argc, char **argv)
 {
-   api_version = VK_API_VERSION_1_1;
+   api_version = VK_API_VERSION_1_2;
    static const char *const ext[] = { "VK_KHR_push_descriptor", "VK_EXT_conditional_rendering" };
    ext_dispositivo = ext;
    n_ext_dispositivo = 2;
@@ -458,6 +535,7 @@ main(int argc, char **argv)
 #define SI(n) (argc < 2 || pedida(argc, argv, n))
    int fallos = 0;
    if (SI("version")) fallos += p_version();
+   if (SI("v12")) fallos += p_v12();
    if (SI("base")) fallos += p_base();
    if (SI("subgrupo")) fallos += p_subgrupo();
    if (SI("plantilla")) fallos += p_plantilla();

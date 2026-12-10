@@ -172,9 +172,13 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   (paso 256: 64 atributos por buffer).
   Varios viewports (multiViewport, 16): VIEWPORT_*/DEPTH_RANGE/SCISSOR por índice; gl_ViewportIndex solo desde el GS
   (el VS no puede en nv50). Prueba geometria `viewports`.
-  **Vulkan 1.1** (apiVersion del dispositivo, de la instancia y del manifiesto ICD: meson.build `--api-version` y
-  `desplegar.sh`; con el manifiesto en 1.0 el cargador baja la versión y no da las funciones de 1.1, vkCmdDispatchBase
-  = NULL). Multiview: el draw se repite por vista con LAYER fijo (`tvk_draw.view_mask`) y gl_ViewIndex en AUX+0x70c;
+  **Vulkan 1.2** (antes 1.1; apiVersion del dispositivo, de la instancia y del manifiesto ICD: meson.build
+  `--api-version` y `desplegar.sh`; con el manifiesto en una versión menor el cargador la baja y no da las funciones
+  nuevas, vkCmdDispatchBase = NULL). Para 1.2: shaderSubgroupExtendedTypes (sin tipos pequeños, no cambia nada),
+  drawIndirectCount, extensiones que solo declaran (shader_float_controls, spirv_1_4, subgroup_extended_types,
+  separate_stencil_usage) y GetBufferOpaqueCaptureAddress/GetDeviceMemoryOpaqueCaptureAddress a 0; sin
+  bufferDeviceAddress (no hay memoria global en los gráficos) ni descriptorIndexing. Prueba v11 `v12` (shaders v12_* con
+  --target-env vulkan1.2). Multiview: el draw se repite por vista con LAYER fijo (`tvk_draw.view_mask`) y gl_ViewIndex en AUX+0x70c;
   borrados de loadOp y ClearAttachments en las capas de las vistas; sin multiviewGeometryShader (el GS escribe LAYER).
   DispatchBase: base del grid en AUX+0x710 sumada a gl_WorkGroupID (`tvk_lower_base_wg_instr`). Plantillas de
   descriptores → escrituras normales. Subgrupos de 1 invocación (nv50 no tiene vote/ballot; solo BASIC en cálculo):

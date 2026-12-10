@@ -10,7 +10,7 @@ podman run --rm -v "$PWD:/v:Z" tesla-mesa bash -euc "
   mkdir -p /v/fuentes/salida/spv
   for s in /v/pruebas/shaders/*.comp; do
     n=\$(basename \$s .comp)
-    env=vulkan1.0; case \$n in v11_*) env=vulkan1.1;; esac
+    env=vulkan1.0; case \$n in v11_*) env=vulkan1.1;; v12_*) env=vulkan1.2;; esac
     glslangValidator -V --target-env \$env --vn \$n -o /v/fuentes/salida/spv/\$n.spv.h \$s >/dev/null
   done
   for s in /v/pruebas/shaders/*.vert /v/pruebas/shaders/*.frag /v/pruebas/shaders/*.geom; do
