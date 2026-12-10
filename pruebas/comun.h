@@ -216,6 +216,7 @@ static VkInstance inst;
 static const char *const *ext_dispositivo;
 static uint32_t n_ext_dispositivo;
 static const void *pnext_dispositivo;
+static uint32_t api_version = VK_API_VERSION_1_0;
 
 /* Crea instancia, dispositivo (con las features pedidas), cola y pool */
 static void
@@ -223,7 +224,7 @@ iniciar(const VkPhysicalDeviceFeatures *feat)
 {
    MIRA(vkCreateInstance(&(VkInstanceCreateInfo){ .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &(VkApplicationInfo){ .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-                                                  .apiVersion = VK_API_VERSION_1_0 } }, NULL, &inst));
+                                                  .apiVersion = api_version } }, NULL, &inst));
    uint32_t n = 1;
    vkEnumeratePhysicalDevices(inst, &n, &pd);
    if (!n) {

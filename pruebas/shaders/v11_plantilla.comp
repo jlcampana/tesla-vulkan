@@ -1,0 +1,12 @@
+#version 450
+// Descriptores escritos con una plantilla: SSBO, UBO y un array de 2 SSBO
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer O { uint o[]; };
+layout(set = 0, binding = 1) uniform U { uvec4 u; };
+layout(set = 0, binding = 2) buffer I { uint x[]; } en[2];
+void main()
+{
+   o[0] = u.x; o[1] = u.y; o[2] = u.z; o[3] = u.w;
+   o[4] = en[0].x[0];
+   o[5] = en[1].x[1];
+}

@@ -74,7 +74,8 @@
 #define TVK_CB_AUX_SAMPLE_OFFSET 0x380
 #define TVK_CB_AUX_MEMBAR_OFFSET 0x6c4
 #define TVK_CB_AUX_RUNOUT_OFFSET (0x10000 - 0x10)
-#define TVK_CB_AUX_DRAW_OFFSET   0x700   /* first_vertex, base_instance, draw_id del draw en curso */
+#define TVK_CB_AUX_DRAW_OFFSET   0x700   /* first_vertex, base_instance, draw_id, view_index del draw en curso */
+#define TVK_CB_AUX_BASE_WG_OFFSET 0x710  /* base del grid (DispatchBase) del dispatch en curso */
 
 /* Tabla de texturas (TIC) y de samplers (TSC) en dev->txc: 2048 entradas de 32 bytes cada una */
 #define TVK_TIC_COUNT 2048
@@ -553,6 +554,7 @@ struct tvk_cmd_buffer {
          uint8_t ms_mode;
          VkRect2D area;
          uint32_t layers;
+         uint32_t view_mask;   /* multiview: capas = vistas */
          uint32_t width, height;
       } rp;
       struct {
@@ -623,6 +625,7 @@ struct tvk_draw {
    struct tvk_bo *ib_bo;     /* índices: BO, desplazamiento y bytes por índice */
    uint64_t ib_offset;
    uint32_t isz;
+   uint32_t view_mask;       /* multiview: se repite en cada capa de la máscara */
 };
 
 /* Draw indirecto: el hardware no lee los argumentos de memoria, así que el envío se para en «at», espera a
@@ -651,6 +654,8 @@ struct tvk_cmd_indirect {
 void tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d);
 void tvk_emit_xfb_offset(struct tvk_cmd_buffer *cmd, unsigned b, uint32_t offset);
 void tvk_emit_dispatch(struct tvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz);
+void tvk_emit_dispatch_base(struct tvk_cmd_buffer *cmd, uint32_t bx, uint32_t by, uint32_t bz,
+                            uint32_t gx, uint32_t gy, uint32_t gz);
 
 int tvk_device_run(struct tvk_device *dev, const uint32_t *words, uint32_t bytes,
                    const struct tvk_cmd_ib *ibs, uint32_t ib_count,

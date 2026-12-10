@@ -1,0 +1,12 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+// Subgrupos de una invocación: tamaño 1, invocación 0, elect siempre, un subgrupo por invocación
+layout(local_size_x = 8, local_size_y = 2) in;
+layout(set = 0, binding = 0) buffer O { uint o[]; };
+void main()
+{
+   uint i = gl_LocalInvocationIndex;
+   subgroupBarrier();
+   o[i * 2u] = gl_SubgroupSize | (gl_SubgroupInvocationID << 8) | (subgroupElect() ? 0x10000u : 0u);
+   o[i * 2u + 1u] = gl_SubgroupID | (gl_NumSubgroups << 8);
+}

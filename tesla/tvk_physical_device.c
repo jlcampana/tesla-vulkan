@@ -67,6 +67,19 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_external_memory_fd = true,
       .EXT_external_memory_dma_buf = true,
       .EXT_transform_feedback = true,     /* xfb */
+      /* Vulkan 1.1 */
+      .KHR_16bit_storage = true,          /* sin las features: solo la extensión */
+      .KHR_descriptor_update_template = true, /* calculo: plantilla */
+      .KHR_device_group = true,           /* calculo: base (vkCmdDispatchBase) */
+      .KHR_external_fence = true,
+      .KHR_external_semaphore = true,
+      .KHR_maintenance2 = true,
+      .KHR_maintenance3 = true,
+      .KHR_multiview = true,
+      .KHR_relaxed_block_layout = true,
+      .KHR_shader_draw_parameters = true,
+      .KHR_storage_buffer_storage_class = true,
+      .KHR_variable_pointers = true,      /* sin las features: solo la extensión */
 #ifdef TVK_USE_WSI_PLATFORM
       .KHR_swapchain = true,
 #endif
@@ -103,6 +116,10 @@ tvk_get_device_features(struct vk_features *f)
       .shaderStorageImageExtendedFormats = true, /* imagenes: formatos */
       .occlusionQueryPrecise = true,      /* triangulo: consultas (cuenta exacta) */
       .transformFeedback = true,          /* xfb */
+
+      /* Vulkan 1.1 */
+      .multiview = true,                  /* triangulo: multiview */
+      .shaderDrawParameters = true,       /* triangulo: instancias (gl_BaseInstance, gl_DrawID) */
    };
 }
 
@@ -116,7 +133,7 @@ tvk_get_device_properties(const struct tvk_instance *instance,
    os_get_page_size(&page);
 
    *p = (struct vk_properties) {
-      .apiVersion = VK_MAKE_API_VERSION(0, 1, 0, VK_HEADER_VERSION),
+      .apiVersion = VK_MAKE_API_VERSION(0, 1, 1, VK_HEADER_VERSION),
       .driverVersion = vk_get_driver_version(),
       .vendorID = TVK_VENDOR_ID,
       .deviceID = pdev->pci_device,
@@ -240,13 +257,13 @@ tvk_get_device_properties(const struct tvk_instance *instance,
       /* Vulkan 1.1 */
       .deviceNodeMask = 0,
       .deviceLUIDValid = false,
-      .subgroupSize = 32,
-      .subgroupSupportedStages = 0,
+      .subgroupSize = 1,                  /* sin vote ni ballot: un subgrupo = una invocación */
+      .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
       .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT,
       .subgroupQuadOperationsInAllStages = false,
       .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES,
-      .maxMultiviewViewCount = 0,
-      .maxMultiviewInstanceIndex = 0,
+      .maxMultiviewViewCount = 8,         /* calculo/triangulo: multiview (un draw por vista) */
+      .maxMultiviewInstanceIndex = (1u << 27) - 1,
       .protectedNoFault = false,
       .maxPerSetDescriptors = 1024,
       .maxMemoryAllocationSize = 1u << 31,

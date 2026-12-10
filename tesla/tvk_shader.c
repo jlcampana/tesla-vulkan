@@ -106,6 +106,8 @@ tvk_lower_gs_invocations(nir_shader *nir)
    return true;
 }
 
+static bool tvk_lower_subgroup_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data);
+
 static void
 tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                    const struct vk_pipeline_robustness_state *rs)
@@ -117,6 +119,7 @@ tvk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
    NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_subgroup_instr, nir_metadata_control_flow, NULL);
    if (nir->info.stage == MESA_SHADER_GEOMETRY)
       NIR_PASS(_, nir, tvk_lower_gs_invocations);
 
@@ -443,6 +446,65 @@ tvk_lower_global_id_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* DispatchBase: gl_WorkGroupID lleva la base, que va en el AUX (se escribe en cada dispatch) */
+static bool
+tvk_lower_base_wg_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_workgroup_id)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *base = nir_load_ubo(b, 3, 32, nir_imm_int(b, 15), nir_imm_int(b, TVK_CB_AUX_BASE_WG_OFFSET),
+                                .align_mul = 16, .align_offset = 0, .range_base = 0, .range = ~0);
+   nir_def *v = nir_iadd(b, &intr->def, nir_trim_vector(b, base, intr->def.num_components));
+   nir_def_rewrite_uses_after(&intr->def, v);
+   return true;
+}
+
+/* Subgrupos de 1 invocación (nv50 no tiene vote ni ballot): las operaciones básicas son triviales.
+ * gl_SubgroupID = gl_LocalInvocationIndex, que también se baja aquí. */
+static bool
+tvk_lower_subgroup_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_def *v;
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_elect:
+      v = nir_imm_true(b);
+      break;
+   case nir_intrinsic_load_subgroup_size:
+      v = nir_imm_int(b, 1);
+      break;
+   case nir_intrinsic_load_subgroup_invocation:
+      v = nir_imm_int(b, 0);
+      break;
+   case nir_intrinsic_load_subgroup_id:
+   case nir_intrinsic_load_local_invocation_index:   /* el codegen nv50 no lo tiene */
+   case nir_intrinsic_load_num_subgroups: {
+      const uint16_t *s = b->shader->info.workgroup_size;
+      if (intr->intrinsic == nir_intrinsic_load_num_subgroups) {
+         v = nir_imm_int(b, s[0] * s[1] * s[2]);
+      } else {
+         nir_def *id = nir_load_local_invocation_id(b);
+         v = nir_iadd(b, nir_channel(b, id, 0),
+                      nir_imul_imm(b, nir_iadd(b, nir_channel(b, id, 1),
+                                               nir_imul_imm(b, nir_channel(b, id, 2), s[1])), s[0]));
+      }
+      break;
+   }
+   case nir_intrinsic_barrier:
+      /* subgroupBarrier: un subgrupo es una invocación; queda la barrera de memoria */
+      if (nir_intrinsic_execution_scope(intr) == SCOPE_SUBGROUP) {
+         nir_intrinsic_set_execution_scope(intr, SCOPE_NONE);
+         return true;
+      }
+      return false;
+   default:
+      return false;
+   }
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
 /* Constantes de empuje → c0; memoria compartida desplazada tras los datos del grid */
 static bool
 tvk_lower_push_shared_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -463,10 +525,12 @@ tvk_lower_push_shared_instr(nir_builder *b, nir_intrinsic_instr *intr, void *dat
    case nir_intrinsic_load_first_vertex:
    case nir_intrinsic_load_base_vertex:
    case nir_intrinsic_load_base_instance:
-   case nir_intrinsic_load_draw_id: {
+   case nir_intrinsic_load_draw_id:
+   case nir_intrinsic_load_view_index: {
       b->cursor = nir_before_instr(&intr->instr);
       unsigned k = intr->intrinsic == nir_intrinsic_load_base_instance ? 1 :
-                   intr->intrinsic == nir_intrinsic_load_draw_id ? 2 : 0;
+                   intr->intrinsic == nir_intrinsic_load_draw_id ? 2 :
+                   intr->intrinsic == nir_intrinsic_load_view_index ? 3 : 0;
       nir_def *v = nir_load_ubo(b, 1, 32, nir_imm_int(b, 15), nir_imm_int(b, TVK_CB_AUX_DRAW_OFFSET + k * 4),
                                 .align_mul = 4, .align_offset = 0,
                                 .range_base = 0, .range = ~0);
@@ -555,6 +619,9 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_global_id_instr,
             nir_metadata_control_flow, NULL);
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_base_wg_instr,
+               nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
    /* textureGatherOffsets → cuatro gathers; desplazamientos calculados → coordenadas */

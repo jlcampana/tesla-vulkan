@@ -14,6 +14,7 @@
  *   invocaciones  invocations = 4 (gl_InvocationID)
  *   sin_gs        el mismo command buffer dibuja con GS y luego sin él
  *   viewports     gl_ViewportIndex con 4 viewports (uno por cuadrante) y scissor propio en el último
+ *   multiview     render pass con viewMask 0b101 (sin GS): gl_ViewIndex en el VS, borrado y ClearAttachments
  * SPDX-License-Identifier: MIT
  */
 #define L 64
@@ -32,6 +33,7 @@
 #include "geo_invoc_geom.spv.h"
 #include "geo_tampunto_geom.spv.h"
 #include "geo_vp_geom.spv.h"
+#include "geo_mv_vert.spv.h"
 
 #define RGBA8 VK_FORMAT_R8G8B8A8_UNORM
 #define SPV(n) n, sizeof(n)
@@ -51,12 +53,16 @@ static VkPipelineLayout pl;
 static uint32_t n_vp = 1;
 static VkViewport vps[4] = { { 0, 0, L, L, 0, 1 } };
 static VkRect2D scs[4] = { { { 0, 0 }, { L, L } } };
+/* multiview: máscara de vistas del render pass (0 = sin multiview) y VS de las tuberías */
+static uint32_t mv_mask;
+static const uint32_t *vs_spv = geo_vert;
+static size_t vs_tam = sizeof(geo_vert);
 
 static VkPipeline
 tuberia_g(const uint32_t *gs, size_t gs_tam, const uint32_t *fs, size_t fs_tam, VkPrimitiveTopology top,
           VkRenderPass rp)
 {
-   VkShaderModule v = modulo(geo_vert, sizeof(geo_vert)), f = modulo(fs, fs_tam);
+   VkShaderModule v = modulo(vs_spv, vs_tam), f = modulo(fs, fs_tam);
    VkShaderModule g = gs ? modulo(gs, gs_tam) : VK_NULL_HANDLE;
    VkPipelineShaderStageCreateInfo st[3] = {
       { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -135,10 +141,25 @@ destino(uint32_t capas)
    MIRA(vkCreateImageView(dev, &(VkImageViewCreateInfo){ .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = d.i, .viewType = capas > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
         .format = RGBA8, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, capas } }, NULL, &d.v));
-   d.rp = render_pass(RGBA8, true);
+   if (mv_mask) {
+      MIRA(vkCreateRenderPass(dev, &(VkRenderPassCreateInfo){ .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+           .pNext = &(VkRenderPassMultiviewCreateInfo){
+              .sType = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO, .subpassCount = 1,
+              .pViewMasks = &mv_mask },
+           .attachmentCount = 1, .pAttachments = &(VkAttachmentDescription){ 0, RGBA8, VK_SAMPLE_COUNT_1_BIT,
+              VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+              VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL },
+           .subpassCount = 1, .pSubpasses = &(VkSubpassDescription){
+              .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1,
+              .pColorAttachments = &(VkAttachmentReference){ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL } } },
+           NULL, &d.rp));
+   } else {
+      d.rp = render_pass(RGBA8, true);
+   }
    MIRA(vkCreateFramebuffer(dev, &(VkFramebufferCreateInfo){ .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
         .renderPass = d.rp, .attachmentCount = 1, .pAttachments = &d.v, .width = L, .height = L,
-        .layers = capas }, NULL, &d.fb));
+        .layers = mv_mask ? 1 : capas }, NULL, &d.fb));
    return d;
 }
 
@@ -457,6 +478,42 @@ p_viewports(void)
    return resultado("viewports");
 }
 
+static int
+p_multiview(void)
+{
+   mv_mask = 0x5;
+   vs_spv = geo_mv_vert;
+   vs_tam = sizeof(geo_mv_vert);
+   struct destino d = destino(3);
+   VkPipeline p = tuberia_g(NULL, 0, SPV(geo_frag), VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, d.rp);
+   struct buf vb = vertices(3, todo);
+   VkCommandBuffer cb = empezar();
+   empezar_rp(cb, &d);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, (VkDeviceSize[]){ 0 });
+   vkCmdDraw(cb, 3, 1, 0, 0);
+   /* en multiview ClearAttachments borra en todas las vistas (las capas del rectángulo no cuentan) */
+   vkCmdClearAttachments(cb, 1, &(VkClearAttachment){ VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                         { .color = { { 0, 0, 1, 1 } } } }, 1,
+                         &(VkClearRect){ { { 0, 0 }, { 8, 8 } }, 0, 1 });
+   struct buf b = leer(cb, &d);
+   terminar(cb);
+   for (int y = 0; y < L; y += 9)
+      for (int x = 0; x < L; x += 9) {
+         const bool az = x < 8 && y < 8;
+         mirar(&b, 0, x, y, az ? rgba(0, 0, 1, 1) : rgba(0.2f, 0.4f, 0, 1));
+         mirar(&b, 2, x, y, az ? rgba(0, 0, 1, 1) : rgba(0.2f, 0.4f, 0.5f, 1));
+      }
+   buffer_fin(&b);
+   vkDestroyPipeline(dev, p, NULL);
+   buffer_fin(&vb);
+   destino_fin(&d);
+   mv_mask = 0;
+   vs_spv = geo_vert;
+   vs_tam = sizeof(geo_vert);
+   return resultado("multiview");
+}
+
 /* el mismo command buffer: con GS (color girado) en la mitad izquierda y sin GS en la derecha */
 static int
 p_sin_gs(void)
@@ -493,6 +550,11 @@ p_sin_gs(void)
 int
 main(int argc, char **argv)
 {
+   static const char *const ext[] = { "VK_KHR_multiview" };
+   ext_dispositivo = ext;
+   n_ext_dispositivo = 1;
+   pnext_dispositivo = &(VkPhysicalDeviceMultiviewFeatures){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES, .multiview = VK_TRUE };
    iniciar(&(VkPhysicalDeviceFeatures){ .geometryShader = VK_TRUE, .shaderTessellationAndGeometryPointSize = VK_TRUE,
                                         .multiViewport = VK_TRUE });
    MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
@@ -517,6 +579,7 @@ main(int argc, char **argv)
    if (SI("invocaciones")) fallos += p_invocaciones();
    if (SI("sin_gs")) fallos += p_sin_gs();
    if (SI("viewports")) fallos += p_viewports();
+   if (SI("multiview")) fallos += p_multiview();
    printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
    vkDestroyPipelineLayout(dev, pl, NULL);
    vkDestroyDescriptorSetLayout(dev, dsl, NULL);

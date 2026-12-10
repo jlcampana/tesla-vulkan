@@ -1,0 +1,9 @@
+#version 450
+// vkCmdDispatchBase: gl_WorkGroupID y gl_GlobalInvocationID llevan la base
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 0) buffer O { uint o[]; };
+void main()
+{
+   uvec3 g = gl_GlobalInvocationID, w = gl_WorkGroupID;
+   o[g.y * 16u + g.x] = w.x | (w.y << 8) | (w.z << 16) | 0x1000000u;
+}

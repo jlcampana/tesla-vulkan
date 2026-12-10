@@ -1,0 +1,259 @@
+/*
+ * Vulkan 1.1 en cálculo.
+ *
+ *   ./v11 [prueba...]   sin argumentos, todas:
+ *   base        vkCmdDispatchBase (base 2,1,0): gl_WorkGroupID y gl_GlobalInvocationID con la base
+ *   subgrupo    subgrupos de 1 invocación (tamaño, invocación, elect, gl_SubgroupID, gl_NumSubgroups)
+ *   plantilla   vkUpdateDescriptorSetWithTemplate (SSBO, UBO y array de 2 SSBO con paso propio)
+ *   version     apiVersion 1.1 y propiedades de multiview y subgrupos
+ * SPDX-License-Identifier: MIT
+ */
+#define L 16
+#include "comun.h"
+
+#include "v11_base.spv.h"
+#include "v11_subgrupo.spv.h"
+#include "v11_plantilla.spv.h"
+
+static bool
+pedida(int argc, char **argv, const char *n)
+{
+   for (int i = 1; i < argc; i++)
+      if (!strcmp(argv[i], n))
+         return true;
+   return false;
+}
+
+static int malos;
+static char primero[160];
+#define FALLO(...) do { if (!malos++) snprintf(primero, sizeof(primero), __VA_ARGS__); } while (0)
+
+static int
+resultado(const char *nombre)
+{
+   if (malos)
+      printf("%-10s MAL: %d fallos; el primero %s\n", nombre, malos, primero);
+   else
+      printf("%-10s bien\n", nombre);
+   int r = malos ? 1 : 0;
+   malos = 0;
+   return r;
+}
+
+static void
+igual(const char *que, uint32_t v, uint32_t quiero)
+{
+   if (v != quiero)
+      FALLO("%s = %08x, quería %08x", que, v, quiero);
+}
+
+/* Tubería de cálculo con un juego de «n» bindings de los tipos dados */
+struct calc { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline p; };
+
+static struct calc
+calc(const uint32_t *spv, size_t tam, uint32_t n, const VkDescriptorSetLayoutBinding *b)
+{
+   struct calc c;
+   MIRA(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n, .pBindings = b },
+        NULL, &c.dsl));
+   MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &c.dsl },
+        NULL, &c.pl));
+   VkShaderModule m = modulo(spv, tam);
+   MIRA(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main" },
+        .layout = c.pl }, NULL, &c.p));
+   vkDestroyShaderModule(dev, m, NULL);
+   return c;
+}
+
+static void
+calc_fin(struct calc *c)
+{
+   vkDestroyPipeline(dev, c->p, NULL);
+   vkDestroyPipelineLayout(dev, c->pl, NULL);
+   vkDestroyDescriptorSetLayout(dev, c->dsl, NULL);
+}
+
+static VkDescriptorPool dp;
+
+static VkDescriptorSet
+juego(const struct calc *c)
+{
+   VkDescriptorSet ds;
+   MIRA(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp,
+        .descriptorSetCount = 1, .pSetLayouts = &c->dsl }, &ds));
+   return ds;
+}
+
+static void
+escribir_ssbo(VkDescriptorSet ds, uint32_t binding, VkBuffer b)
+{
+   vkUpdateDescriptorSets(dev, 1, &(VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = ds, .dstBinding = binding, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &(VkDescriptorBufferInfo){ b, 0, VK_WHOLE_SIZE } }, 0, NULL);
+}
+
+static const VkDescriptorSetLayoutBinding un_ssbo = { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                                      VK_SHADER_STAGE_COMPUTE_BIT, NULL };
+
+static int
+p_base(void)
+{
+   struct calc c = calc(v11_base, sizeof(v11_base), 1, &un_ssbo);
+   struct buf o = buffer(64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   uint32_t *v = o.p;
+   for (int i = 0; i < 64; i++)
+      v[i] = 0xdeadbeef;
+   VkDescriptorSet ds = juego(&c);
+   escribir_ssbo(ds, 0, o.b);
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 1, &ds, 0, NULL);
+   vkCmdDispatchBase(cb, 2, 1, 0, 2, 2, 1);
+   terminar(cb);
+   for (uint32_t y = 0; y < 4; y++)
+      for (uint32_t x = 0; x < 16; x++) {
+         const uint32_t wx = x / 4, wy = y;
+         const bool dentro = wx >= 2 && wx < 4 && wy >= 1 && wy < 3;
+         char que[32];
+         snprintf(que, sizeof(que), "o[%u][%u]", y, x);
+         igual(que, v[y * 16 + x], dentro ? (wx | wy << 8 | 0x1000000u) : 0xdeadbeef);
+      }
+   buffer_fin(&o);
+   calc_fin(&c);
+   return resultado("base");
+}
+
+static int
+p_subgrupo(void)
+{
+   struct calc c = calc(v11_subgrupo, sizeof(v11_subgrupo), 1, &un_ssbo);
+   struct buf o = buffer(64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   uint32_t *v = o.p;
+   memset(v, 0xcd, 64 * 4);
+   VkDescriptorSet ds = juego(&c);
+   escribir_ssbo(ds, 0, o.b);
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 1, &ds, 0, NULL);
+   vkCmdDispatch(cb, 1, 1, 1);
+   terminar(cb);
+   for (uint32_t i = 0; i < 16; i++) {
+      char que[32];
+      snprintf(que, sizeof(que), "básico[%u]", i);
+      igual(que, v[i * 2], 1 | 0x10000u);
+      snprintf(que, sizeof(que), "id[%u]", i);
+      igual(que, v[i * 2 + 1], i | 16u << 8);
+   }
+   buffer_fin(&o);
+   calc_fin(&c);
+   return resultado("subgrupo");
+}
+
+static int
+p_plantilla(void)
+{
+   const VkDescriptorSetLayoutBinding b[3] = {
+      { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+   };
+   struct calc c = calc(v11_plantilla, sizeof(v11_plantilla), 3, b);
+   struct buf o = buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   struct buf u = buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+   struct buf e0 = buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   struct buf e1 = buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+   uint32_t *ov = o.p, *uv = u.p, *a = e0.p, *z = e1.p;
+   memset(ov, 0xcd, 256);
+   for (int i = 0; i < 4; i++)
+      uv[i] = 0x100 + i;
+   a[0] = 0xaaaa0000;
+   z[0] = 0xbad;
+   z[1] = 0xbbbb0001;
+
+   /* datos de la aplicación: el array de SSBO va con un paso de 2 infos (el hueco no se lee) */
+   struct {
+      VkDescriptorBufferInfo o, u;
+      VkDescriptorBufferInfo en[4];
+   } datos = {
+      .o = { o.b, 0, VK_WHOLE_SIZE }, .u = { u.b, 0, 16 },
+      .en = { { e0.b, 0, VK_WHOLE_SIZE }, { 0 }, { e1.b, 0, VK_WHOLE_SIZE }, { 0 } },
+   };
+   const VkDescriptorUpdateTemplateEntry ent[3] = {
+      { 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, offsetof(__typeof__(datos), o), 0 },
+      { 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, offsetof(__typeof__(datos), u), 0 },
+      { 2, 0, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, offsetof(__typeof__(datos), en),
+        2 * sizeof(VkDescriptorBufferInfo) },
+   };
+   VkDescriptorUpdateTemplate t;
+   MIRA(vkCreateDescriptorUpdateTemplate(dev, &(VkDescriptorUpdateTemplateCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, .descriptorUpdateEntryCount = 3,
+        .pDescriptorUpdateEntries = ent, .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+        .descriptorSetLayout = c.dsl }, NULL, &t));
+   VkDescriptorSet ds = juego(&c);
+   vkUpdateDescriptorSetWithTemplate(dev, ds, t, &datos);
+
+   VkCommandBuffer cb = empezar();
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 1, &ds, 0, NULL);
+   vkCmdDispatch(cb, 1, 1, 1);
+   terminar(cb);
+   for (int i = 0; i < 4; i++)
+      igual("ubo", ov[i], 0x100 + i);
+   igual("en[0]", ov[4], 0xaaaa0000);
+   igual("en[1]", ov[5], 0xbbbb0001);
+   vkDestroyDescriptorUpdateTemplate(dev, t, NULL);
+   buffer_fin(&e1);
+   buffer_fin(&e0);
+   buffer_fin(&u);
+   buffer_fin(&o);
+   calc_fin(&c);
+   return resultado("plantilla");
+}
+
+static int
+p_version(void)
+{
+   VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+   VkPhysicalDeviceMultiviewProperties mv = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES,
+                                              .pNext = &sg };
+   VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &mv };
+   vkGetPhysicalDeviceProperties2(pd, &p);
+   igual("versión", VK_API_VERSION_MINOR(p.properties.apiVersion) >= 1, 1);
+   igual("vistas >= 6", mv.maxMultiviewViewCount >= 6, 1);
+   igual("subgrupo", sg.subgroupSize, 1);
+   igual("etapas", !!(sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT), 1);
+   VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+   VkPhysicalDeviceFeatures2 f = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11 };
+   vkGetPhysicalDeviceFeatures2(pd, &f);
+   igual("multiview", f11.multiview, 1);
+   igual("drawParameters", f11.shaderDrawParameters, 1);
+   return resultado("version");
+}
+
+int
+main(int argc, char **argv)
+{
+   api_version = VK_API_VERSION_1_1;
+   iniciar(&(VkPhysicalDeviceFeatures){ 0 });
+   MIRA(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 16, .poolSizeCount = 2,
+        .pPoolSizes = (VkDescriptorPoolSize[]){ { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 },
+                                                { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8 } } }, NULL, &dp));
+#define SI(n) (argc < 2 || pedida(argc, argv, n))
+   int fallos = 0;
+   if (SI("version")) fallos += p_version();
+   if (SI("base")) fallos += p_base();
+   if (SI("subgrupo")) fallos += p_subgrupo();
+   if (SI("plantilla")) fallos += p_plantilla();
+   printf(fallos ? "RESULTADO: %d fallos\n" : "RESULTADO: todo bien\n", fallos);
+   vkDestroyDescriptorPool(dev, dp, NULL);
+   acabar();
+   return fallos ? 1 : 0;
+}

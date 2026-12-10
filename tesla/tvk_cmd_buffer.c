@@ -347,9 +347,23 @@ tvk_cmd_slot_desc(const struct tvk_desc_state *ds, const struct tvk_slot *slot, 
 void
 tvk_emit_dispatch(struct tvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz)
 {
+   tvk_emit_dispatch_base(cmd, 0, 0, 0, gx, gy, gz);
+}
+
+void
+tvk_emit_dispatch_base(struct tvk_cmd_buffer *cmd, uint32_t bx, uint32_t by, uint32_t bz,
+                       uint32_t gx, uint32_t gy, uint32_t gz)
+{
    uint32_t *p;
    if (!gx || !gy || !gz)
       return;
+   /* base del grid para gl_WorkGroupID (tvk_lower_base_wg_instr) */
+   p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_ADDR, 1);
+   p[0] = (TVK_CB_AUX_BASE_WG_OFFSET << (8 - 2)) | TVK_CB_AUX;
+   p = tvk_cmd_mthd_ni(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_DATA(0), 3);
+   p[0] = bx;
+   p[1] = by;
+   p[2] = bz;
    p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GRIDDIM, 1);
    p[0] = (gy << 16) | gx;
    p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_GRIDID, 1);
@@ -471,12 +485,8 @@ tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t base
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    if (!gx || !gy || !gz)
       return;
-   if (baseX || baseY || baseZ) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return;
-   }
    if (tvk_flush_compute(cmd))
-      tvk_emit_dispatch(cmd, gx, gy, gz);
+      tvk_emit_dispatch_base(cmd, baseX, baseY, baseZ, gx, gy, gz);
 }
 
 /* Tesla no lee el tamaño del grid de memoria: se resuelve al enviar, como los draws indirectos */

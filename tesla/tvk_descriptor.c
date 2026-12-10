@@ -11,6 +11,7 @@
 #include "util/mesa-blake3.h"
 #include "vk_alloc.h"
 #include "vk_descriptors.h"
+#include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 
 static bool
@@ -335,6 +336,50 @@ tvk_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
          struct tvk_descriptor *d = tvk_set_desc(dst, cp->dstBinding, cp->dstArrayElement + i);
          if (s && d)
             *d = *s;
+      }
+   }
+}
+
+/* Plantillas (Vulkan 1.1): cada entrada se pasa a escrituras normales, elemento a elemento */
+VKAPI_ATTR void VKAPI_CALL
+tvk_UpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet descriptorSet,
+                                    VkDescriptorUpdateTemplate descriptorUpdateTemplate, const void *pData)
+{
+   VK_FROM_HANDLE(vk_descriptor_update_template, tmpl, descriptorUpdateTemplate);
+   for (uint32_t e = 0; e < tmpl->entry_count; e++) {
+      const struct vk_descriptor_template_entry *en = &tmpl->entries[e];
+      for (uint32_t j = 0; j < en->array_count; j++) {
+         const void *src = (const char *)pData + en->offset + j * en->stride;
+         VkWriteDescriptorSet wr = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = descriptorSet,
+            .dstBinding = en->binding,
+            .dstArrayElement = en->array_element + j,
+            .descriptorCount = 1,
+            .descriptorType = en->type,
+         };
+         switch (en->type) {
+         case VK_DESCRIPTOR_TYPE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            wr.pImageInfo = src;
+            break;
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            wr.pTexelBufferView = src;
+            break;
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+            wr.pBufferInfo = src;
+            break;
+         default:
+            continue;
+         }
+         tvk_UpdateDescriptorSets(device, 1, &wr, 0, NULL);
       }
    }
 }

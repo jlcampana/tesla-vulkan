@@ -189,6 +189,10 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
    cmd->gfx.rp.active = true;
    cmd->gfx.rp.area = pInfo->renderArea;
    cmd->gfx.rp.layers = pInfo->layerCount;
+   /* multiview: cada vista es la capa de su índice (layerCount no cuenta) */
+   cmd->gfx.rp.view_mask = pInfo->viewMask;
+   if (pInfo->viewMask)
+      cmd->gfx.rp.layers = util_last_bit(pInfo->viewMask);
    cmd->gfx.rp.color_count = MIN2(pInfo->colorAttachmentCount, TVK_MAX_RTS);
 
    uint32_t w = UINT32_MAX, h = UINT32_MAX;
@@ -225,12 +229,18 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
 
    tvk_emit_framebuffer(cmd);
 
-   /* borrados de loadOp = CLEAR */
+   /* borrados de loadOp = CLEAR (en multiview, las capas de las vistas) */
    const uint32_t layers = MAX2(pInfo->layerCount, 1);
    for (uint32_t i = 0; i < cmd->gfx.rp.color_count; i++) {
       const VkRenderingAttachmentInfo *a = &pInfo->pColorAttachments[i];
-      if (a->imageView && a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      if (!a->imageView || a->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         continue;
+      if (pInfo->viewMask) {
+         u_foreach_bit(v, pInfo->viewMask)
+            tvk_clear_color(cmd, i, &a->clearValue.color, &pInfo->renderArea, v, 1);
+      } else {
          tvk_clear_color(cmd, i, &a->clearValue.color, &pInfo->renderArea, 0, layers);
+      }
    }
    VkImageAspectFlags zs_clear = 0;
    VkClearDepthStencilValue zs_value = { 0 };
@@ -244,8 +254,12 @@ tvk_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pInf
       zs_clear |= VK_IMAGE_ASPECT_STENCIL_BIT;
       zs_value.stencil = pInfo->pStencilAttachment->clearValue.depthStencil.stencil;
    }
-   if (zs_clear)
+   if (zs_clear && pInfo->viewMask) {
+      u_foreach_bit(v, pInfo->viewMask)
+         tvk_clear_zs(cmd, zs_clear, &zs_value, &pInfo->renderArea, v, 1);
+   } else if (zs_clear) {
       tvk_clear_zs(cmd, zs_clear, &zs_value, &pInfo->renderArea, 0, layers);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -263,7 +277,8 @@ tvk_CmdEndRendering(VkCommandBuffer commandBuffer)
          continue;
       const VkRect2D *a = &cmd->gfx.rp.area;
       for (uint32_t l = 0; l < MAX2(cmd->gfx.rp.layers, 1); l++)
-         tvk_resolve(cmd, tvk_view_image(s), s->vk.base_mip_level, s->vk.base_array_layer + l, a->offset,
+         if (!cmd->gfx.rp.view_mask || (cmd->gfx.rp.view_mask & (1u << l)))
+            tvk_resolve(cmd, tvk_view_image(s), s->vk.base_mip_level, s->vk.base_array_layer + l, a->offset,
                      tvk_view_image(d), d->vk.base_mip_level, d->vk.base_array_layer + l, a->offset, a->extent);
       hubo = true;
    }
@@ -280,14 +295,18 @@ tvk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    for (uint32_t a = 0; a < attachmentCount; a++) {
       const VkClearAttachment *att = &pAttachments[a];
       for (uint32_t r = 0; r < rectCount; r++) {
-         if (att->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
-            if (att->colorAttachment < cmd->gfx.rp.color_count &&
-                cmd->gfx.rp.color[att->colorAttachment])
-               tvk_clear_color(cmd, att->colorAttachment, &att->clearValue.color,
-                               &pRects[r].rect, pRects[r].baseArrayLayer, pRects[r].layerCount);
-         } else if (cmd->gfx.rp.zs) {
-            tvk_clear_zs(cmd, att->aspectMask, &att->clearValue.depthStencil, &pRects[r].rect,
-                         pRects[r].baseArrayLayer, pRects[r].layerCount);
+         /* multiview: las capas del rectángulo no cuentan, se borran las de las vistas */
+         const uint32_t vm = cmd->gfx.rp.view_mask ? cmd->gfx.rp.view_mask : 1;
+         u_foreach_bit(v, vm) {
+            const uint32_t base = cmd->gfx.rp.view_mask ? v : pRects[r].baseArrayLayer;
+            const uint32_t count = cmd->gfx.rp.view_mask ? 1 : pRects[r].layerCount;
+            if (att->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+               if (att->colorAttachment < cmd->gfx.rp.color_count &&
+                   cmd->gfx.rp.color[att->colorAttachment])
+                  tvk_clear_color(cmd, att->colorAttachment, &att->clearValue.color, &pRects[r].rect, base, count);
+            } else if (cmd->gfx.rp.zs) {
+               tvk_clear_zs(cmd, att->aspectMask, &att->clearValue.depthStencil, &pRects[r].rect, base, count);
+            }
          }
       }
    }
@@ -1036,17 +1055,16 @@ tvk_cmd_index_data(struct tvk_cmd_buffer *cmd, struct tvk_bo *bo, uint32_t mthd,
 
 /* Emite un draw con el estado ya puesto: base de instancia, parámetros para el shader y una
  * VERTEX_BEGIN/END por instancia (nv50 no dibuja varias instancias de una vez) */
-void
-tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d)
+static void
+tvk_emit_draw_view(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d, uint32_t view)
 {
-   if (!d->count || !d->instances)
-      return;
    tvk_cmd_1(cmd, S3D, NV50_3D_VB_INSTANCE_BASE, d->first_instance);
    tvk_cmd_1(cmd, S3D, NV50_3D_CB_ADDR, (TVK_CB_AUX_DRAW_OFFSET << (8 - 2)) | TVK_CB_AUX);
-   uint32_t *p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), 3);
+   uint32_t *p = tvk_cmd_mthd_ni(cmd, S3D, NV50_3D_CB_DATA(0), 4);
    p[0] = d->indexed ? (uint32_t)d->vertex_offset : d->first;
    p[1] = d->first_instance;
    p[2] = d->draw_id;
+   p[3] = view;
    tvk_set_base(cmd, d->indexed ? d->vertex_offset : 0);
 
    uint32_t prim = d->prim;
@@ -1079,6 +1097,24 @@ tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d)
    }
 }
 
+/* Multiview: el draw se repite en cada vista con la capa fija (LAYER) y gl_ViewIndex en el AUX */
+void
+tvk_emit_draw(struct tvk_cmd_buffer *cmd, const struct tvk_draw *d)
+{
+   if (!d->count || !d->instances)
+      return;
+   if (!d->view_mask) {
+      tvk_emit_draw_view(cmd, d, 0);
+      return;
+   }
+   u_foreach_bit(v, d->view_mask) {
+      tvk_cmd_1(cmd, S3D, NV50_3D_LAYER, v);
+      tvk_emit_draw_view(cmd, d, v);
+   }
+   /* el siguiente draw reemite el enlace (y con él LAYER) */
+   tvk_cmd_1(cmd, S3D, NV50_3D_LAYER, 0);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
             uint32_t firstVertex, uint32_t firstInstance)
@@ -1088,6 +1124,7 @@ tvk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instan
       return;
    tvk_emit_draw(cmd, &(struct tvk_draw) {
       .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+      .view_mask = cmd->gfx.rp.view_mask,
       .count = vertexCount, .instances = instanceCount,
       .first = firstVertex, .first_instance = firstInstance,
    });
@@ -1112,6 +1149,7 @@ tvk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t 
       return;
    struct tvk_draw d = {
       .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+      .view_mask = cmd->gfx.rp.view_mask,
       .count = indexCount, .instances = instanceCount, .first = firstIndex,
       .vertex_offset = vertexOffset, .first_instance = firstInstance,
    };
@@ -1131,7 +1169,8 @@ tvk_draw_indirect(struct tvk_cmd_buffer *cmd, VkBuffer _buffer, VkDeviceSize off
    struct tvk_cmd_indirect ind = {
       .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
       .ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
-      .draw = { .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology) },
+      .draw = { .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+                .view_mask = cmd->gfx.rp.view_mask },
       .bo = &buf->mem->bo,
       .offset = buf->offset + offset,
       .count = drawCount,
@@ -1318,6 +1357,7 @@ tvk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t instance
       .ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
       .kind = TVK_IND_BYTE_COUNT,
       .draw = { .prim = tvk_prim(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+                .view_mask = cmd->gfx.rp.view_mask,
                 .instances = instanceCount, .first_instance = firstInstance },
       .bo = &cbuf->mem->bo,
       .offset = cbuf->offset + counterBufferOffset,
