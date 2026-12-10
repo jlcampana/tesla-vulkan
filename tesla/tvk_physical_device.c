@@ -93,6 +93,7 @@ tvk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_imageless_framebuffer = true,
       .KHR_index_type_uint8 = true,
       .EXT_index_type_uint8 = true,
+      .EXT_4444_formats = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_non_semantic_info = true,
       /* de 1.2 que solo declaran (el compilador ya acepta SPIR-V 1.4+ y sus modos; subgrupos de 1 invocación) */
@@ -172,6 +173,8 @@ tvk_get_device_features(struct vk_features *f)
       .conditionalRendering = true,       /* condicional */
       .inheritedConditionalRendering = true, /* condicional: secundario (se reproduce en el primario) */
       .indexTypeUint8 = true,             /* u8 */
+      .formatA4R4G4B4 = true,             /* 4444_formats */
+      .formatA4B4G4R4 = true,
       .primitivesGeneratedQuery = true,   /* xfb: generadas */
       .primitivesGeneratedQueryWithRasterizerDiscard = true,
       .vertexAttributeInstanceRateDivisor = true,     /* divisor */

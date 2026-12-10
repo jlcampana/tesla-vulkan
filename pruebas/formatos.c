@@ -91,6 +91,7 @@ static const struct lee lee[] = {
    { V(B5G6R5_UNORM_PACK16), 2, F, { 0xffe0 }, { 0, 1, 1, 1 }, 0.002 },
    { V(A1R5G5B5_UNORM_PACK16), 2, F, { 0xfc00 }, { 1, 0, 0, 1 }, 0.002 },
    { V(A4R4G4B4_UNORM_PACK16), 2, F, { 0x8f03 }, { 1, 0, 0.2, 0.53333 }, 0.002 },
+   { V(A4B4G4R4_UNORM_PACK16), 2, F, { 0x8f03 }, { 0.2, 0, 1, 0.53333 }, 0.002 },
    { V(B4G4R4A4_UNORM_PACK16), 2, F, { 0x8f03 }, { 0, 1, 0.53333, 0.2 }, 0.002 },
    { V(R4G4B4A4_UNORM_PACK16), 2, F, { 0x8f03 }, { 0.53333, 1, 0, 0.2 }, 0.002 },
    /* comprimidos (un bloque de 4×4 de un color): BC7 modo 6 y BC6H modo 11 hechos a mano; BC6H/BC7 van
@@ -439,6 +440,12 @@ p_bloques(void)
 int
 main(int argc, char **argv)
 {
+   static const char *const ext[] = { "VK_EXT_4444_formats" };
+   ext_dispositivo = ext;
+   n_ext_dispositivo = 1;
+   pnext_dispositivo = &(VkPhysicalDevice4444FormatsFeaturesEXT){
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT, .formatA4R4G4B4 = VK_TRUE,
+      .formatA4B4G4R4 = VK_TRUE };
    iniciar(&(VkPhysicalDeviceFeatures){ .textureCompressionBC = VK_TRUE });
 
    /* (aquí y no global: FL no es una constante) */
