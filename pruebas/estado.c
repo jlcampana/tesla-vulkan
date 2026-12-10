@@ -12,6 +12,8 @@
  *   recorte         gl_ClipDistance quita la mitad izquierda
  *   eliminacion     gl_CullDistance negativa en los tres vértices quita el triángulo
  *   doble_fuente    mezcla con SRC1_COLOR (segunda salida del fragment shader)
+ *   cache           un shader con un bucle, guardado en una caché de pipelines y cargado en otra
+ *                   (con TVK_DEBUG_CACHE=1 el driver dice cuándo lo carga de la caché)
  * Uso: VK_DRIVER_FILES=~/vk/tesla/tesla_icd.json ./estado [prueba] */
 #include <vulkan/vulkan.h>
 
@@ -22,6 +24,7 @@
 #include "est_pto_frag.spv.h"
 #include "est_clip_vert.spv.h"
 #include "est_dual_frag.spv.h"
+#include "est_bucle_frag.spv.h"
 
 #define L 64
 
@@ -80,6 +83,8 @@ struct cfg {
    VkRenderPass rp;
 };
 
+static VkPipelineCache cache_actual;
+
 static VkPipeline
 tuberia_e(const struct cfg *c)
 {
@@ -90,7 +95,7 @@ tuberia_e(const struct cfg *c)
       if (!bl[i].colorWriteMask && !bl[i].blendEnable)
          bl[i].colorWriteMask = 0xf;
    VkPipeline p;
-   MIRA(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+   MIRA(vkCreateGraphicsPipelines(dev, cache_actual, 1, &(VkGraphicsPipelineCreateInfo){
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
         .pStages = (VkPipelineShaderStageCreateInfo[]){
            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -496,6 +501,42 @@ p_doble_fuente(void)
    return resultado("doble_fuente", cerca(px[0][32 * L + 32], 0xff668099, 1), d);
 }
 
+static int
+p_cache(void)
+{
+   const struct vtx v[] = CUAD(0.5, 0, 1, 0, 1);
+   struct pasada p = { .c = { .top = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .pl = pl_vacio,
+                              .fs = est_bucle_frag, .fs_tam = sizeof(est_bucle_frag) }, .v = v, .nv = 3 };
+   int mal = 0;
+   size_t tam = 0;
+   void *datos = NULL;
+   for (int vez = 0; vez < 2; vez++) {
+      /* 1.ª vez: caché vacía (se compila); 2.ª: otra caché creada con los datos de la primera */
+      MIRA(vkCreatePipelineCache(dev, &(VkPipelineCacheCreateInfo){
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = tam, .pInitialData = datos },
+           NULL, &cache_actual));
+      dibujar(1, false, 1, negro, &p, 1, VK_NULL_HANDLE);
+      uint32_t a = px[0][32 * L + 32], b = px[0][10 * L + 63];
+      char d[128];
+      snprintf(d, sizeof(d), "%s: (32,32)=%08x quería ff00ff80, (63,10)=%08x quería ff00fffb",
+               vez ? "desde la caché" : "compilado", a, b);
+      mal += resultado(vez ? "cache" : "cache_compila", cerca(a, 0xff00ff80, 1) && cerca(b, 0xff00fffb, 1), d);
+      if (!vez) {
+         MIRA(vkGetPipelineCacheData(dev, cache_actual, &tam, NULL));
+         datos = malloc(tam);
+         MIRA(vkGetPipelineCacheData(dev, cache_actual, &tam, datos));
+         if (tam < 256) {
+            printf("cache            MAL: la caché solo tiene %zu bytes\n", tam);
+            mal++;
+         }
+      }
+      vkDestroyPipelineCache(dev, cache_actual, NULL);
+      cache_actual = VK_NULL_HANDLE;
+   }
+   free(datos);
+   return mal;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -524,6 +565,7 @@ main(int argc, char **argv)
    if (SI("recorte")) fallos += p_recorte(false);
    if (SI("eliminacion")) fallos += p_recorte(true);
    if (SI("doble_fuente")) fallos += p_doble_fuente();
+   if (SI("cache")) fallos += p_cache();
 
    vkDestroyPipelineLayout(dev, pl_vacio, NULL);
    acabar();

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "tvk_private.h"
+#include "vk_pipeline_cache.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -656,15 +657,26 @@ tvk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_chan;
    dev->vk.shader_ops = &tvk_device_shader_ops;
 
+   /* caché de los pipelines creados sin caché propia (la que va a disco) */
+   dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk,
+                                                &(struct vk_pipeline_cache_create_info){ .weak_ref = true },
+                                                NULL);
+   if (!dev->vk.mem_cache) {
+      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto fail_chan;
+   }
+
    if (pCreateInfo->queueCreateInfoCount > 0) {
       result = tvk_queue_init(dev, &dev->queue, &pCreateInfo->pQueueCreateInfos[0]);
       if (result != VK_SUCCESS)
-         goto fail_chan;
+         goto fail_cache;
    }
 
    *pDevice = tvk_device_to_handle(dev);
    return VK_SUCCESS;
 
+fail_cache:
+   vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
 fail_chan:
    tvk_device_free_bos(dev);
    tvk_device_free_rings(dev);
@@ -687,6 +699,7 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (dev->queue.vk.base.device)
       tvk_queue_finish(dev, &dev->queue);
+   vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
    tvk_device_free_bos(dev);
    tvk_device_free_rings(dev);
    simple_mtx_destroy(&dev->code_lock);

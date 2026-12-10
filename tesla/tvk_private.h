@@ -342,6 +342,9 @@ struct tvk_shader {
    uint32_t *code;
    uint32_t code_size;
    uint32_t code_base;     /* dentro de su segmento (VP, FP; el cálculo va en el FP) */
+   void *reloc;            /* saltos absolutos del codegen (RelocInfo): para recolocar al cargar de la caché */
+   uint32_t reloc_size;
+   /* desde aquí, datos sin punteros: se guardan tal cual en la caché */
    uint32_t max_gpr;
    uint32_t smem_size;
    uint32_t tls_space;

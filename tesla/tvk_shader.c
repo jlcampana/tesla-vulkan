@@ -19,6 +19,7 @@
 #include "codegen/nv50_ir_driver.h"
 #include "nv50/nv50_3d.xml.h"
 #include "pipe/p_shader_tokens.h"
+#include "util/blob.h"
 #include "util/mesa-blake3.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -586,15 +587,35 @@ tvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
 {
    struct tvk_shader *sh = container_of(vk_shader, struct tvk_shader, vk);
    free(sh->code);
+   free(sh->reloc);
    vk_shader_free(vk_dev, pAllocator, &sh->vk);
 }
 
+/* Tamaño de los datos de recolocación del codegen: RelocInfo (4 palabras) + RelocEntry de 20 bytes
+ * (data, mask, offset, int8 bitPos, enum type) */
+static uint32_t
+tvk_reloc_size(const void *reloc)
+{
+   return reloc ? 16 + ((const uint32_t *)reloc)[3] * 20 : 0;
+}
+
+#define TVK_SHADER_DATA_OFFSET offsetof(struct tvk_shader, max_gpr)
+
+/* Para la caché: el código final (las correcciones de interpolación no cambian) y su recolocación, que
+ * se vuelve a aplicar al cargarlo en otra posición (RelocEntry::apply borra los bits antes) */
 static bool
 tvk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
                      struct blob *blob)
 {
-   /* El código lleva saltos absolutos ya recolocados: no se guarda en caché (aún) */
-   return false;
+   const struct tvk_shader *sh = container_of(vk_shader, struct tvk_shader, vk);
+   blob_write_uint32(blob, sh->vk.stage);
+   blob_write_uint32(blob, sh->code_size);
+   blob_write_bytes(blob, sh->code, sh->code_size);
+   blob_write_uint32(blob, sh->reloc_size);
+   blob_write_bytes(blob, sh->reloc, sh->reloc_size);
+   blob_write_bytes(blob, (const char *)sh + TVK_SHADER_DATA_OFFSET,
+                    sizeof(*sh) - TVK_SHADER_DATA_OFFSET);
+   return !blob->out_of_memory;
 }
 
 static const struct vk_shader_ops tvk_shader_ops = {
@@ -602,11 +623,60 @@ static const struct vk_shader_ops tvk_shader_ops = {
    .serialize = tvk_shader_serialize,
 };
 
+static VkResult tvk_alloc_code(struct tvk_device *dev, struct tvk_shader *sh);
+static void tvk_write_code(struct tvk_device *dev, struct tvk_shader *sh);
+
 static VkResult
 tvk_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint32_t binary_version,
                 const VkAllocationCallbacks *pAllocator, struct vk_shader **shader_out)
 {
-   return vk_error(vk_dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   struct tvk_device *dev = container_of(vk_dev, struct tvk_device, vk);
+   const mesa_shader_stage stage = blob_read_uint32(blob);
+   if (blob->overrun || (stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT &&
+                         stage != MESA_SHADER_COMPUTE))
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   struct tvk_shader *sh = vk_shader_zalloc(&dev->vk, &tvk_shader_ops, stage, pAllocator, sizeof(*sh));
+   if (!sh)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   sh->code_size = blob_read_uint32(blob);
+   const void *code = blob_read_bytes(blob, sh->code_size);
+   sh->reloc_size = blob_read_uint32(blob);
+   const void *reloc = blob_read_bytes(blob, sh->reloc_size);
+   blob_copy_bytes(blob, (char *)sh + TVK_SHADER_DATA_OFFSET, sizeof(*sh) - TVK_SHADER_DATA_OFFSET);
+   if (blob->overrun || !sh->code_size || (sh->reloc_size && tvk_reloc_size(reloc) != sh->reloc_size)) {
+      vk_shader_free(&dev->vk, pAllocator, &sh->vk);
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   }
+   sh->code = malloc(sh->code_size);
+   sh->reloc = sh->reloc_size ? malloc(sh->reloc_size) : NULL;
+   if (!sh->code || (sh->reloc_size && !sh->reloc)) {
+      tvk_shader_destroy(&dev->vk, &sh->vk, pAllocator);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   memcpy(sh->code, code, sh->code_size);
+   if (sh->reloc_size)
+      memcpy(sh->reloc, reloc, sh->reloc_size);
+   sh->vk.scratch_size = sh->tls_space;
+
+   VkResult result = VK_SUCCESS;
+   if (sh->tls_space > dev->tls_bytes)
+      result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                         "el shader necesita %u bytes de memoria local por hilo", sh->tls_space);
+   if (result == VK_SUCCESS)
+      result = tvk_alloc_code(dev, sh);
+   if (result != VK_SUCCESS) {
+      tvk_shader_destroy(&dev->vk, &sh->vk, pAllocator);
+      return result;
+   }
+   if (sh->reloc)
+      nv50_ir_relocate_code(sh->reloc, sh->code, sh->code_base, 0, 0);
+   tvk_write_code(dev, sh);
+   if (getenv("TVK_DEBUG_CACHE"))
+      fprintf(stderr, "tesla: shader %s de la caché (%u bytes en 0x%x)\n", mesa_shader_stage_name(stage),
+              sh->code_size, sh->code_base);
+   *shader_out = &sh->vk;
+   return VK_SUCCESS;
 }
 
 static unsigned
@@ -749,7 +819,9 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
          nv50_ir_apply_fixups(po.bin.fixupData, sh->code, false, false, 0xff, false);
       tvk_write_code(dev, sh);
    }
-   free(po.bin.relocData);
+   /* la recolocación se guarda para la caché */
+   sh->reloc = po.bin.relocData;
+   sh->reloc_size = tvk_reloc_size(po.bin.relocData);
    free(po.bin.fixupData);
    if (result != VK_SUCCESS) {
       tvk_shader_destroy(&dev->vk, &sh->vk, pAllocator);

@@ -15,6 +15,7 @@
 
 #include "drm-uapi/nouveau_drm.h"
 #include "git_sha1.h"
+#include "util/disk_cache.h"
 #include "util/os_misc.h"
 #include "util/u_debug.h"
 #include "vk_drm_syncobj.h"
@@ -242,6 +243,8 @@ tvk_get_device_properties(const struct tvk_instance *instance,
             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 " · driver Vulkan para Tesla (nouveau, experimental)");
 
    memcpy(p->pipelineCacheUUID, instance->driver_build_sha, VK_UUID_SIZE);
+   memcpy(p->shaderBinaryUUID, instance->driver_build_sha, VK_UUID_SIZE);
+   p->shaderBinaryVersion = 0;
    memcpy(p->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
    memset(p->deviceUUID, 0, VK_UUID_SIZE);
    memcpy(p->deviceUUID, &(uint16_t){ TVK_VENDOR_ID }, 2);
@@ -397,6 +400,15 @@ tvk_create_drm_physical_device(struct vk_instance *vk_instance,
    pdev->wsi_device.force_bgra8_unorm_first = true;
    pdev->vk.wsi_device = &pdev->wsi_device;
 
+#ifdef ENABLE_SHADER_CACHE
+   /* caché de shaders en disco (~/.cache/mesa_shader_cache_db): la clave es la compilación del driver */
+   char renderer[16], build_id[41];
+   snprintf(renderer, sizeof(renderer), "tesla_%02x", pdev->chipset);
+   for (unsigned i = 0; i < 20; i++)
+      snprintf(build_id + 2 * i, 3, "%02x", instance->driver_build_sha[i]);
+   pdev->vk.disk_cache = disk_cache_create(renderer, build_id, 0);
+#endif
+
    close(fd);
    *out = &pdev->vk;
    return VK_SUCCESS;
@@ -408,6 +420,11 @@ tvk_physical_device_destroy(struct vk_physical_device *vk_pdev)
    struct tvk_physical_device *pdev = container_of(vk_pdev, struct tvk_physical_device, vk);
    pdev->vk.wsi_device = NULL;
    wsi_device_finish(&pdev->wsi_device, &pdev->vk.instance->alloc);
+#ifdef ENABLE_SHADER_CACHE
+   if (pdev->vk.disk_cache)
+      disk_cache_destroy(pdev->vk.disk_cache);
+   pdev->vk.disk_cache = NULL;
+#endif
    vk_physical_device_finish(&pdev->vk);
    vk_free(&pdev->vk.instance->alloc, pdev);
 }

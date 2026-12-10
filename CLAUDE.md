@@ -93,6 +93,9 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   dualSrcBlend sin cambios en el driver (el codegen pone el índice 1 en COLOR1; prueba doble_fuente).
   VK_KHR_draw_indirect_count: como los indirectos, con `count_bo` leído por la CPU al enviar (pruebas ind_cuenta,
   ind_cuenta_idx).
-  Falta: storage images,
-  multimuestreo, distancias de recorte, caché de shaders.
+  Caché de shaders: `serialize`/`deserialize` guardan el código final y la recolocación del codegen (RelocInfo +
+  RelocEntry de 20 B; RelocEntry::apply borra los bits, así que se recoloca otra vez en la nueva posición);
+  `dev->vk.mem_cache` (la de los pipelines sin caché) y disco (`disk_cache_create("tesla_af", sha de compilación)`).
+  Prueba estado `cache` (shader con bucle cargado en otra posición); `TVK_DEBUG_CACHE=1` avisa al cargar.
+  Falta: storage images, multimuestreo, shaders de geometría, robustBufferAccess.
 
