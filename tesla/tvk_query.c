@@ -214,6 +214,18 @@ query_get(struct tvk_cmd_buffer *cmd, struct tvk_query_pool *pool, uint32_t quer
    p[3] = get;
 }
 
+/* Multiview: una consulta en un render pass con N vistas ocupa N seguidas. Las vistas se dibujan en bucle, así que
+ * el total ya está en la primera; las demás quedan disponibles con 0 (el reinicio las dejó a cero) */
+static void
+query_vistas_extra(struct tvk_cmd_buffer *cmd, struct tvk_query_pool *pool, uint32_t query)
+{
+   if (!cmd->gfx.rp.active || !cmd->gfx.rp.view_mask)
+      return;
+   const uint32_t n = util_bitcount(cmd->gfx.rp.view_mask);
+   for (uint32_t k = 1; k < n; k++)
+      query_get(cmd, pool, query + k, 0, 0x00005010);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tvk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query,
                             VkQueryControlFlags flags, uint32_t index)
@@ -279,6 +291,7 @@ tvk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, 
          query_get(cmd, pool, query, 16 + 16 * i, stat_get[i]);
       query_get(cmd, pool, query, 0, 0x00005010);
    }
+   query_vistas_extra(cmd, pool, query);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -291,6 +304,10 @@ tvk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stag
    if (stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
       tvk_cmd_serialize(cmd);
    query_get(cmd, pool, query, 0, 0x00005002);
+   /* multiview: N marcas de tiempo, todas con el mismo instante */
+   if (cmd->gfx.rp.active && cmd->gfx.rp.view_mask)
+      for (uint32_t k = 1; k < util_bitcount(cmd->gfx.rp.view_mask); k++)
+         query_get(cmd, pool, query + k, 0, 0x00005002);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

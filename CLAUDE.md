@@ -433,3 +433,5 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   multisample_interpolation + min_sample_shading: 75/77 (quedan nonuniform_interpolant_indexing.offset/sample).
 - DXVK con monitor (2026-12-10): `WINE_GRAFICOS=wayland pruebas/dxvk.sh` → 64 y 32 bits «todo bien», presentando
   por una swapchain Vulkan real de tesla en la sesión niri (R8G8B8A8_UNORM, MAILBOX y FIFO, 5 imágenes).
+- Multiview y consultas: una consulta (o marca de tiempo) dentro de un render pass con N vistas ocupa N seguidas;
+  el total va en la primera y las demás se marcan disponibles con 0 (`query_vistas_extra`). multiview *queries*: 84/84.
