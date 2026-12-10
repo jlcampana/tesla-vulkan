@@ -351,6 +351,19 @@ tvk_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    const struct tvk_format *f = tvk_format(pInfo->format);
    bool linear = pInfo->tiling == VK_IMAGE_TILING_LINEAR;
    VkFormatFeatureFlags2 feat = tvk_format_features(f, linear);
+   /* EXTENDED_USAGE: basta con que el uso lo tenga algún formato compatible (las vistas lo cubrirán) */
+   if ((pInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) && !vk_format_is_depth_or_stencil(pInfo->format)) {
+      const enum pipe_format pf = vk_format_to_pipe_format(pInfo->format);
+      const bool comp = util_format_is_compressed(pf);
+      for (unsigned i = 0; i < ARRAY_SIZE(tvk_formats); i++) {
+         const enum pipe_format g = vk_format_to_pipe_format(tvk_formats[i].vk);
+         if (vk_format_is_depth_or_stencil(tvk_formats[i].vk) || util_format_is_compressed(g) != comp)
+            continue;
+         if (comp ? util_format_linear(g) == util_format_linear(pf)
+                  : util_format_get_blocksize(g) == util_format_get_blocksize(pf))
+            feat |= tvk_format_features(&tvk_formats[i], linear);
+      }
+   }
 
    pProps->imageFormatProperties = (VkImageFormatProperties) { 0 };
    if (!feat || pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
