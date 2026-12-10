@@ -132,6 +132,7 @@ tvk_get_device_features(struct vk_features *f)
       .shaderCullDistance = true,         /* estado: eliminacion */
       .imageCubeArray = true,             /* triangulo: cubo_array */
       .dualSrcBlend = true,               /* estado: doble_fuente */
+      .alphaToOne = true,                 /* muestras: alfa_uno, alfa_uno_1 */
       .shaderImageGatherExtended = true,  /* triangulo: gather (desplazamiento calculado) */
       .shaderStorageImageExtendedFormats = true, /* imagenes: formatos */
       .occlusionQueryPrecise = true,      /* triangulo: consultas (cuenta exacta) */

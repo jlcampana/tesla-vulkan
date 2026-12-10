@@ -8,6 +8,7 @@
  *   por_muestra    gl_SampleID y gl_SamplePosition (sampleRateShading), leídos muestra a muestra
  *   mascara        pSampleMask = 1: solo la muestra 0
  *   alfa_cobertura alpha to coverage con alfa 0.5
+ *   alfa_uno       alphaToOne con alfa 0.25, con 4 muestras y con 1
  *   profundidad    profundidad D24S8 con 4 muestras
  *   borrar         ClearColorImage + ResolveImage
  *   copia          CopyImage entre imágenes con muestras + ResolveImage
@@ -25,7 +26,9 @@
 #define MS VK_SAMPLE_COUNT_4_BIT
 #define RGBA8 VK_FORMAT_R8G8B8A8_UNORM
 
-static const float pos4[4][2] = { { 0.375f, 0.125f }, { 0.875f, 0.375f }, { 0.125f, 0.625f }, { 0.625f, 0.875f } };
+/* las 4 posiciones estándar y, como «muestra» 4, el centro del píxel (1 muestra) */
+static const float pos4[5][2] = { { 0.375f, 0.125f }, { 0.875f, 0.375f }, { 0.125f, 0.625f }, { 0.625f, 0.875f },
+                                  { 0.5f, 0.5f } };
 /* triángulo con bordes inclinados (NDC) */
 static const float tri[3][2] = { { -0.9f, -0.95f }, { 0.95f, -0.4f }, { -0.3f, 0.9f } };
 
@@ -112,12 +115,15 @@ imagen_ms(VkFormat f, VkSampleCountFlagBits m, VkImageUsageFlags uso)
 }
 
 /* adjunto 0: color con muestras; 1: resolución (si hay); 2 (o 1): profundidad con muestras (si hay) */
+/* muestras de los adjuntos y las tuberías (MS salvo en alfa_uno_1) */
+static VkSampleCountFlagBits ms_n = MS;
+
 static VkRenderPass
 rp_ms(bool resolver, bool prof)
 {
    VkAttachmentDescription a[3];
    unsigned n = 0;
-   a[n++] = (VkAttachmentDescription){ 0, RGBA8, MS, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+   a[n++] = (VkAttachmentDescription){ 0, RGBA8, ms_n, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
                                        VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL };
    if (resolver)
@@ -127,7 +133,7 @@ rp_ms(bool resolver, bool prof)
                                           VK_IMAGE_LAYOUT_GENERAL };
    const uint32_t zi = n;
    if (prof)
-      a[n++] = (VkAttachmentDescription){ 0, VK_FORMAT_D24_UNORM_S8_UINT, MS, VK_ATTACHMENT_LOAD_OP_CLEAR,
+      a[n++] = (VkAttachmentDescription){ 0, VK_FORMAT_D24_UNORM_S8_UINT, ms_n, VK_ATTACHMENT_LOAD_OP_CLEAR,
                                           VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                           VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
                                           VK_IMAGE_LAYOUT_GENERAL };
@@ -159,6 +165,7 @@ struct opc {
    float min_muestras;     /* > 0: sampleShadingEnable */
    uint32_t mascara;       /* 0 = todas */
    bool alfa;
+   bool uno;               /* alphaToOneEnable */
    bool prof;
 };
 
@@ -195,9 +202,10 @@ tuberia_ms(VkRenderPass rp, const struct opc *o)
            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
            .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1 },
         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
-           .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = MS,
+           .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = ms_n,
            .sampleShadingEnable = o->min_muestras > 0, .minSampleShading = o->min_muestras,
-           .pSampleMask = o->mascara ? &mask : NULL, .alphaToCoverageEnable = o->alfa },
+           .pSampleMask = o->mascara ? &mask : NULL, .alphaToCoverageEnable = o->alfa,
+           .alphaToOneEnable = o->uno },
         .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){
            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
            .depthTestEnable = o->prof, .depthWriteEnable = o->prof,
@@ -480,6 +488,48 @@ p_todo(const char *nombre, uint32_t mascara, bool alfa, int rmin, int rmax)
    return resultado(nombre, malos, primero);
 }
 
+/* alphaToOne: rojo con alfa 0.25; tiene que quedar alfa 1. Con 4 muestras sobre todo el destino; con 1, el
+ * triángulo inclinado, porque el driver enciende MULTISAMPLE_ENABLE y los bordes tienen que seguir igual */
+static int
+p_alfa_uno(const char *nombre, VkSampleCountFlagBits n)
+{
+   ms_n = n;
+   const bool res_ = n != VK_SAMPLE_COUNT_1_BIT;
+   struct img c = imagen_ms(RGBA8, n, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   struct img res = res_ ? imagen_ms(RGBA8, VK_SAMPLE_COUNT_1_BIT,
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT) : c;
+   VkRenderPass rp = rp_ms(res_, false);
+   VkFramebuffer fb = fb_de(rp, res_ ? 2 : 1, (VkImageView[]){ c.v, res.v });
+   VkPipeline p = tuberia_ms(rp, &(struct opc){ ms_vert, ms_frag, sizeof(ms_vert), sizeof(ms_frag), .vbuf = true,
+                                               .uno = true });
+   struct buf vb = vertices(res_, 0.5f);
+   VkCommandBuffer cb = empezar();
+   empezar_rp(cb, rp, fb, res_ ? 2 : 1);
+   dibujar_con(cb, p, &vb, 1, 0, 0, 0.25f);
+   vkCmdEndRenderPass(cb);
+   struct buf b = leer(cb, res.i);
+   terminar(cb);
+   int malos = 0;
+   char primero[128] = "";
+   const uint32_t *px = b.p;
+   for (int i = 0; i < L * L; i++) {
+      const int d = res_ ? 1 : dentro(i % L, i / L, 4);
+      const uint32_t esp = d ? 0xff0000ff : 0xff000000;
+      if (d >= 0 && px[i] != esp)
+         FALLO("(%d,%d)=%08x en vez de %08x", i % L, i / L, px[i], esp);
+   }
+   vkDestroyPipeline(dev, p, NULL);
+   vkDestroyFramebuffer(dev, fb, NULL);
+   vkDestroyRenderPass(dev, rp, NULL);
+   buffer_fin(&b);
+   buffer_fin(&vb);
+   if (res_)
+      imagen_fin(&res);
+   imagen_fin(&c);
+   ms_n = MS;
+   return resultado(nombre, malos, primero);
+}
+
 static int
 p_profundidad(void)
 {
@@ -589,7 +639,7 @@ p_copia(void)
 int
 main(int argc, char **argv)
 {
-   iniciar(&(VkPhysicalDeviceFeatures){ .sampleRateShading = VK_TRUE });
+   iniciar(&(VkPhysicalDeviceFeatures){ .sampleRateShading = VK_TRUE, .alphaToOne = VK_TRUE });
    MIRA(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1,
         .pPushConstantRanges = &(VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16 } }, NULL, &pl_ms));
@@ -600,6 +650,7 @@ main(int argc, char **argv)
    if (SI("por_muestra")) fallos += p_por_muestra();
    if (SI("mascara")) fallos += p_todo("mascara", 0x1, false, 62, 65);
    if (SI("alfa_cobertura")) fallos += p_todo("alfa_cobertura", 0, true, 60, 195);
+   if (SI("alfa_uno")) fallos += p_alfa_uno("alfa_uno", MS) + p_alfa_uno("alfa_uno_1", VK_SAMPLE_COUNT_1_BIT);
    if (SI("profundidad")) fallos += p_profundidad();
    if (SI("borrar")) fallos += p_borrar();
    if (SI("copia")) fallos += p_copia();

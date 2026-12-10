@@ -610,13 +610,14 @@ tvk_emit_blend(struct tvk_cmd_buffer *cmd, const struct vk_dynamic_graphics_stat
       p[i] = fui(cb->blend_constants[i]);
    /* muestras: máscara (repetida en los 4 cuadrantes, como nv50), alfa a cobertura / a uno */
    const bool ms = dyn->ms.rasterization_samples > 1;
-   tvk_cmd_1(cmd, S3D, NV50_3D_MULTISAMPLE_ENABLE, ms);
+   /* sin MULTISAMPLE_ENABLE el hardware no hace caso de ALPHA_TO_ONE (prueba muestras alfa_uno_1) */
+   tvk_cmd_1(cmd, S3D, NV50_3D_MULTISAMPLE_ENABLE, ms || dyn->ms.alpha_to_one_enable);
    p = tvk_cmd_mthd(cmd, S3D, NV50_3D_MSAA_MASK(0), 4);
    for (uint32_t i = 0; i < 4; i++)
       p[i] = dyn->ms.sample_mask & 0xffff;
    tvk_cmd_1(cmd, S3D, NV50_3D_MULTISAMPLE_CTRL,
              (ms && dyn->ms.alpha_to_coverage_enable ? NV50_3D_MULTISAMPLE_CTRL_ALPHA_TO_COVERAGE : 0) |
-             (ms && dyn->ms.alpha_to_one_enable ? NV50_3D_MULTISAMPLE_CTRL_ALPHA_TO_ONE : 0));
+             (dyn->ms.alpha_to_one_enable ? NV50_3D_MULTISAMPLE_CTRL_ALPHA_TO_ONE : 0));
 }
 
 /* Atributos: cada uno con su propio flujo de lectura (como nv50), dirección = buffer + offset */
