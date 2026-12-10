@@ -18,7 +18,7 @@
  *   estadisticas  invocaciones de cálculo (pipelineStatisticsQuery, 1.0): dispatch directo e indirecto dentro
  *                 de la consulta y uno fuera; el command buffer se envía dos veces
  *   condicional   VK_EXT_conditional_rendering en cálculo: dispatch directo e indirecto con la condición falsa
- *                 (no escriben) y uno con la verdadera
+ *                 (no escriben) y los dos con la verdadera; las invocaciones de cálculo solo cuentan los que pasan
  * SPDX-License-Identifier: MIT
  */
 #define L 16
@@ -395,6 +395,13 @@ p_condicional(void)
    struct buf o = buffer(64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
    struct buf ind = buffer(12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
    struct buf cv = buffer(8, VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT);
+   struct buf ind1 = buffer(12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+   ((uint32_t *)ind1.p)[0] = 1, ((uint32_t *)ind1.p)[1] = 1, ((uint32_t *)ind1.p)[2] = 1;
+   /* invocaciones de cálculo: solo las de los dispatch que pasan (16 + 4) */
+   VkQueryPool qp;
+   MIRA(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS, .queryCount = 1,
+        .pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT }, NULL, &qp));
    ((uint32_t *)ind.p)[0] = 4, ((uint32_t *)ind.p)[1] = 4, ((uint32_t *)ind.p)[2] = 1;
    ((uint32_t *)cv.p)[0] = 0, ((uint32_t *)cv.p)[1] = 1;
    for (int i = 0; i < 64; i++)
@@ -404,6 +411,8 @@ p_condicional(void)
    VkCommandBuffer cb = empezar();
    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.p);
    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pl, 0, 1, &ds, 0, NULL);
+   vkCmdResetQueryPool(cb, qp, 0, 1);
+   vkCmdBeginQuery(cb, qp, 0, 0);
    /* falsa: todo el buffer (4×4 grupos de 4) por las dos vías */
    begin_cond(cb, &(VkConditionalRenderingBeginInfoEXT){
       .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT, .buffer = cv.b, .offset = 0 });
@@ -414,8 +423,15 @@ p_condicional(void)
    begin_cond(cb, &(VkConditionalRenderingBeginInfoEXT){
       .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT, .buffer = cv.b, .offset = 4 });
    vkCmdDispatch(cb, 4, 1, 1);
+   vkCmdDispatchIndirect(cb, ind1.b, 0);   /* el grupo (0,0) otra vez */
    end_cond(cb);
+   vkCmdEndQuery(cb, qp, 0);
    terminar(cb);
+   uint64_t inv = 0;
+   MIRA(vkGetQueryPoolResults(dev, qp, 0, 1, 8, &inv, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+   igual("invocaciones", (uint32_t)inv, 20);
+   vkDestroyQueryPool(dev, qp, NULL);
+   buffer_fin(&ind1);
    const uint32_t *v = o.p;
    for (uint32_t y = 0; y < 4; y++)
       for (uint32_t x = 0; x < 16; x++) {

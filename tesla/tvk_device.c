@@ -259,6 +259,22 @@ tvk_decodificar(const struct tvk_cmd_indirect *ind, const uint8_t *src)
    }
 }
 
+/* ¿Pasa la condición del renderizado condicional? (la gráfica ya acabó: el valor está copiado en la palabra 1) */
+static bool
+tvk_cond_pasa(struct tvk_device *dev, const struct tvk_cmd_indirect *ind)
+{
+   struct tvk_bo *cbo = ind->cond_bo;
+   if (!cbo)
+      return true;
+   const bool cmapped = cbo->map != NULL;
+   if (!cmapped && tvk_bo_map(dev->fd, cbo))
+      return true;
+   const uint32_t v = ((const uint32_t *)((const char *)cbo->map + ind->cond_off))[1];
+   if (!cmapped)
+      tvk_bo_unmap(cbo);
+   return ind->cond_mode == NV50_3D_COND_MODE_EQUAL ? v == 0 : v != 0;
+}
+
 /* Draw indirecto: la gráfica ya acabó lo anterior; se leen los argumentos y se mandan los draws */
 static int
 tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struct tvk_cmd_indirect *ind)
@@ -266,6 +282,12 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
    int ret = tvk_device_wait_idle(dev);
    if (ret)
       return ret;
+
+   if (ind->kind == TVK_IND_COND_STAT) {
+      if (tvk_cond_pasa(dev, ind))
+         *ind->stat_cell += ind->invocations;
+      return 0;
+   }
 
    /* BeginTransformFeedback con contadores: desde dónde sigue cada buffer */
    if (ind->kind == TVK_IND_XFB) {
@@ -341,7 +363,7 @@ tvk_run_indirect(struct tvk_device *dev, struct tvk_cmd_buffer *cmd, const struc
       const uint32_t *a = (const uint32_t *)((const char *)bo->map + ind->offset + (uint64_t)k * ind->stride);
       if (ind->dispatch) {
          tvk_emit_dispatch(tmp, a[0], a[1], a[2]);
-         if (ind->stat_cell)
+         if (ind->stat_cell && tvk_cond_pasa(dev, ind))
             *ind->stat_cell += (uint64_t)a[0] * a[1] * a[2] * ind->threads;
          continue;
       }

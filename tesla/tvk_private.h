@@ -558,6 +558,8 @@ struct tvk_cmd_buffer {
    struct {
       bool active;
       uint32_t mode;
+      struct tvk_bo *bo;   /* el bloque (el valor en la palabra 1), para las estadísticas de cálculo */
+      uint32_t off;
    } cond;
    struct vk_vertex_input_state dyn_vi;
    struct vk_sample_locations_state dyn_sl;
@@ -683,6 +685,7 @@ enum tvk_indirect_kind {
    TVK_IND_XFB,              /* BeginTransformFeedback: desplazamientos de los contadores */
    TVK_IND_BYTE_COUNT,       /* DrawIndirectByteCount: vértices = (contador − count) / stride */
    TVK_IND_DECODE,           /* BC6H/BC7 emulados: descomprimir bloques del buffer en la memoria de subida */
+   TVK_IND_COND_STAT,        /* dispatch con renderizado condicional y estadísticas: invocations si pasa */
 };
 
 struct tvk_cmd_indirect {
@@ -692,6 +695,10 @@ struct tvk_cmd_indirect {
    bool dispatch;            /* DispatchIndirect: {x, y, z} */
    uint64_t *stat_cell;      /* DispatchIndirect con estadísticas: suma x·y·z·threads aquí */
    uint32_t threads;
+   uint64_t invocations;     /* TVK_IND_COND_STAT */
+   struct tvk_bo *cond_bo;   /* con estadísticas bajo renderizado condicional: solo suman si pasa */
+   uint32_t cond_off;
+   uint32_t cond_mode;
    struct tvk_bo *xfb_bo[4]; /* TVK_IND_XFB: contador de cada buffer (o NULL) */
    uint64_t xfb_offset[4];
    struct tvk_draw draw;     /* plantilla: primitiva e índices */

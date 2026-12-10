@@ -568,7 +568,23 @@ tvk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX, uint32_t base
    tvk_emit_dispatch_base(cmd, baseX, baseY, baseZ, gx, gy, gz);
    if (cmd->stat.cell) {
       const struct tvk_shader *sh = cmd->cs.shader;
-      cmd->stat.sum += (uint64_t)gx * gy * gz * sh->block[0] * sh->block[1] * sh->block[2];
+      const uint64_t n = (uint64_t)gx * gy * gz * sh->block[0] * sh->block[1] * sh->block[2];
+      if (!cmd->cond.active) {
+         cmd->stat.sum += n;
+      } else {
+         /* la condición solo se sabe en la gráfica: al enviar, parada y se suma si pasa */
+         struct tvk_cmd_indirect ind = {
+            .at = util_dynarray_num_elements(&cmd->cmds, uint32_t),
+            .ib_at = util_dynarray_num_elements(&cmd->ibs, struct tvk_cmd_ib),
+            .kind = TVK_IND_COND_STAT,
+            .stat_cell = cmd->stat.cell,
+            .invocations = n,
+            .cond_bo = cmd->cond.bo,
+            .cond_off = cmd->cond.off,
+            .cond_mode = cmd->cond.mode,
+         };
+         util_dynarray_append(&cmd->indirect, ind);
+      }
    }
 }
 
@@ -586,6 +602,9 @@ tvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer, VkDevic
       .dispatch = true,
       .stat_cell = cmd->stat.cell,
       .threads = cmd->cs.shader->block[0] * cmd->cs.shader->block[1] * cmd->cs.shader->block[2],
+      .cond_bo = cmd->cond.active ? cmd->cond.bo : NULL,
+      .cond_off = cmd->cond.off,
+      .cond_mode = cmd->cond.mode,
       .bo = &buf->mem->bo,
       .offset = buf->offset + offset,
       .count = 1,
@@ -631,6 +650,8 @@ tvk_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
    tvk_cmd_serialize(cmd);
 
    cmd->cond.active = true;
+   cmd->cond.bo = bo;
+   cmd->cond.off = off;
    cmd->cond.mode = (pInfo->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) ? NV50_3D_COND_MODE_EQUAL
                                                                                  : NV50_3D_COND_MODE_NOT_EQUAL;
    uint32_t *p = tvk_cmd_mthd(cmd, TVK_SUBC_3D, NV50_3D_COND_ADDRESS_HIGH, 3);
