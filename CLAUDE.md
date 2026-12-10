@@ -107,5 +107,9 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   la vista (las vistas con uso STORAGE también tienen TIC); escrituras y atómicos se quitan con aviso.
   vkmark (extraído en ~/vk/raiz, LD_LIBRARY_PATH a su lib) va entero sin ventana (`--winsys headless`, 129 puntos);
   con `--winsys wayland` se cae su plugin al crear la ventana con niri (wl_proxy_get_version de NULL), no el driver.
-  Falta: multimuestreo, shaders de geometría, robustBufferAccess.
+  robustBufferAccess (`pruebas/robusto.c`): las ranuras g[] ya cortan en su límite, pero cada acceso fuera da una
+  trampa (TRAP_MP GLOBAL_LIMIT_READ en el dmesg), así que con la robustez del pipeline activada los SSBO pasan por
+  nir_lower_robust_access (tamaño de AUX con BUFQ; lectura fuera → desplazamiento 0, escritura/atómico en un if).
+  UBO (fuera del buffer de constantes da 0) y vértices (VERTEX_ARRAY_LIMIT) no dan trampa.
+  Falta: multimuestreo, shaders de geometría.
 

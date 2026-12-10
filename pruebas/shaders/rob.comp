@@ -1,0 +1,18 @@
+#version 450
+// Accesos fuera de rango (robustBufferAccess): lecturas y escrituras de SSBO y lecturas de UBO
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer A { uint a[]; };
+layout(set = 0, binding = 1) buffer B { uint o[]; };
+layout(set = 0, binding = 2) uniform U { uvec4 u[64]; };
+layout(push_constant) uniform P { uint lejos; };
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;   // 0..511
+   o[i] = a[i];
+   o[512 + i] = u[i & 63].x;
+   o[1024 + i] = a[i * 4096u + lejos];
+   memoryBarrierBuffer();
+   barrier();
+   a[i + 16] = 0xaaaa0000u + i;
+   a[i * 4096u + lejos] = 0xbbbb0000u + i;
+}

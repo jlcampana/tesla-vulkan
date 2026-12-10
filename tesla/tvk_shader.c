@@ -25,6 +25,7 @@
 #include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_nir.h"
+#include "vk_pipeline.h"
 #include "vk_graphics_state.h"
 
 static const struct nir_shader_compiler_options *
@@ -438,8 +439,24 @@ tvk_offset_no_inmediato(const nir_instr *instr, const void *data)
    return i >= 0 && !nir_src_is_const(tex->src[i].src);
 }
 
+/* robustBufferAccess en los SSBO: el hardware ya no deja pasar de la ranura g[], pero cada acceso fuera
+ * salta como trampa (TRAP_MP GLOBAL_LIMIT_READ en el dmesg); se acotan en el shader con el tamaño de AUX */
+static bool
+tvk_robust_filter(const nir_intrinsic_instr *intr, const void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static void
-tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map)
+tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo)
 {
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_descriptors_instr,
             nir_metadata_control_flow, (void *)map);
@@ -452,6 +469,8 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map)
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
             nir_address_format_32bit_index_offset);
+   if (robust_ssbo)
+      NIR_PASS(_, nir, nir_lower_robust_access, tvk_robust_filter, NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
 
@@ -835,7 +854,8 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    struct tvk_slot_map map;
    tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts);
    map.sh = sh;
-   tvk_lower_nir(nir, &map);
+   tvk_lower_nir(nir, &map, info->robustness &&
+                 info->robustness->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
 
    if (stage == MESA_SHADER_COMPUTE) {
       sh->block[0] = nir->info.workgroup_size[0];
