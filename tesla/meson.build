@@ -60,6 +60,7 @@ tvk_files = files(
   'tvk_cmd_draw.c',
   'tvk_cmd_image.c',
   'tvk_cmd_meta.c',
+  'tvk_meta.c',
   'tvk_event.c',
   'tvk_descriptor.c',
   'tvk_device.c',

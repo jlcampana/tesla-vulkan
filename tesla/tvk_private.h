@@ -16,6 +16,7 @@
 #include "vk_image.h"
 #include "vk_graphics_state.h"
 #include "vk_command_buffer.h"
+#include "vk_meta.h"
 #include "util/u_dynarray.h"
 #include "util/format/u_formats.h"
 #include "util/hash_table.h"
@@ -202,6 +203,7 @@ struct tvk_device {
    struct tvk_bo uniforms;   /* 64 KiB para PCP (constantes de empuje) y 64 KiB para AUX; los UBO van directos */
    struct tvk_bo txc;        /* tablas TIC/TSC */
    struct tvk_bo ceros;      /* 256 bytes a cero: los UBO nulos (nullDescriptor) */
+   struct vk_meta_device meta;   /* blits que el motor 2D no hace (tvk_meta.c) */
    uint32_t tls_bytes;       /* por hilo */
    /* Memoria local mayor para un shader que la pide (tvk_tls_crecer): el BO nuevo espera en tls_nuevo hasta el
     * siguiente envío, que lo pone en LOCAL_ADDRESS (en el hilo de la cola, con la gráfica parada) */
@@ -506,7 +508,7 @@ tvk_view_image(const struct tvk_image_view *view)
 /* Entradas de las tablas de texturas (TIC) y samplers (TSC); 0 = ninguna */
 uint16_t tvk_txc_alloc(struct tvk_device *dev, bool tsc, const uint32_t words[8]);
 void tvk_txc_free(struct tvk_device *dev, bool tsc, uint16_t id);
-bool tvk_format_eng2d(const struct tvk_format *f);
+extern const uint32_t tvk_tic_estarcido;
 uint16_t tvk_default_tsc(struct tvk_device *dev);
 uint16_t tvk_view_gather_tic(struct tvk_device *dev, struct tvk_image_view *view, unsigned comp);
 void tvk_storage_info(const struct tvk_descriptor *d, uint32_t global[5], uint32_t info[12]);
@@ -577,6 +579,7 @@ struct tvk_cmd_buffer {
    struct util_dynarray cmds;    /* uint32_t: órdenes grabadas */
    struct util_dynarray refs;    /* struct tvk_submit_bo: BOs que usan las órdenes */
    struct util_dynarray owned;   /* struct tvk_bo *: BOs propios (temporales y el de órdenes) */
+   struct util_dynarray meta_mems; /* struct tvk_device_memory *: las de mentira de los buffers de vk_meta */
    bool usa_global;              /* algún shader usa direcciones de buffer (todas las memorias con dirección) */
    struct util_dynarray ibs;     /* struct tvk_cmd_ib: trozos que el FIFO lee de otro BO */
    struct util_dynarray indirect; /* struct tvk_cmd_indirect: draws que se completan al enviar */
@@ -693,6 +696,10 @@ const struct tvk_descriptor *tvk_cmd_slot_desc(const struct tvk_desc_state *ds,
 void tvk_cmd_ref_bo(struct tvk_cmd_buffer *cmd, struct tvk_bo *bo, bool write);
 struct tvk_descriptor_set *tvk_push_set_alloc(struct tvk_device *dev, struct tvk_descriptor_set_layout *layout);
 void tvk_push_set_free(struct tvk_device *dev, struct tvk_descriptor_set *set);
+VkResult tvk_meta_init(struct tvk_device *dev);
+void tvk_meta_finish(struct tvk_device *dev);
+void tvk_meta_free_cmd(struct tvk_cmd_buffer *cmd);
+void tvk_meta_blit(struct tvk_cmd_buffer *cmd, const VkBlitImageInfo2 *info);
 VkResult tvk_cmd_upload(struct tvk_cmd_buffer *cmd, uint32_t size, uint32_t align,
                         struct tvk_bo **bo_out, uint32_t *offset_out, void **map_out);
 void tvk_cmd_m2mf_copy(struct tvk_cmd_buffer *cmd, uint64_t dst, uint64_t src, uint64_t size);

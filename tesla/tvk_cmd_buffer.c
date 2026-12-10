@@ -93,6 +93,7 @@ tvk_cmd_free_owned(struct tvk_cmd_buffer *cmd)
       free(*bo);
    }
    util_dynarray_clear(&cmd->owned);
+   tvk_meta_free_cmd(cmd);
    for (unsigned i = 0; i < 2; i++) {
       if (cmd->push_set[i])
          tvk_push_set_free(dev, cmd->push_set[i]);
@@ -127,6 +128,7 @@ tvk_cmd_destroy(struct vk_command_buffer *vk_cmd)
    struct tvk_cmd_buffer *cmd = container_of(vk_cmd, struct tvk_cmd_buffer, vk);
    tvk_cmd_free_owned(cmd);
    util_dynarray_fini(&cmd->owned);
+   util_dynarray_fini(&cmd->meta_mems);
    util_dynarray_fini(&cmd->cmds);
    util_dynarray_fini(&cmd->refs);
    util_dynarray_fini(&cmd->ibs);
@@ -160,6 +162,7 @@ tvk_cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    util_dynarray_init(&cmd->cmds, NULL);
    util_dynarray_init(&cmd->refs, NULL);
    util_dynarray_init(&cmd->owned, NULL);
+   util_dynarray_init(&cmd->meta_mems, NULL);
    util_dynarray_init(&cmd->ibs, NULL);
    util_dynarray_init(&cmd->indirect, NULL);
    util_dynarray_init(&cmd->stat_cells, NULL);

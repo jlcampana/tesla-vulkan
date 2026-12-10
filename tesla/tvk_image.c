@@ -342,12 +342,14 @@ tvk_view_tic(const struct tvk_image_view *view, uint32_t tic[8])
    const struct tvk_image *img = tvk_view_image(view);
    const struct tvk_format *fmt = tvk_format(view->vk.format);
    const uint32_t src_mask = 0x7ffc0000;   /* fuentes X/Y/Z/W */
+   const uint32_t ftic = (fmt->flags & TVK_FMT_STENCIL) && view->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT
+                            ? tvk_tic_estarcido : fmt->tic;
 
-   tic[0] = (fmt->tic & ~src_mask) |
-            (tvk_tic_source(fmt->tic, view->vk.swizzle.r, 0) << G80_TIC_0_X_SOURCE__SHIFT) |
-            (tvk_tic_source(fmt->tic, view->vk.swizzle.g, 1) << G80_TIC_0_Y_SOURCE__SHIFT) |
-            (tvk_tic_source(fmt->tic, view->vk.swizzle.b, 2) << G80_TIC_0_Z_SOURCE__SHIFT) |
-            (tvk_tic_source(fmt->tic, view->vk.swizzle.a, 3) << G80_TIC_0_W_SOURCE__SHIFT);
+   tic[0] = (ftic & ~src_mask) |
+            (tvk_tic_source(ftic, view->vk.swizzle.r, 0) << G80_TIC_0_X_SOURCE__SHIFT) |
+            (tvk_tic_source(ftic, view->vk.swizzle.g, 1) << G80_TIC_0_Y_SOURCE__SHIFT) |
+            (tvk_tic_source(ftic, view->vk.swizzle.b, 2) << G80_TIC_0_Z_SOURCE__SHIFT) |
+            (tvk_tic_source(ftic, view->vk.swizzle.a, 3) << G80_TIC_0_W_SOURCE__SHIFT);
 
    uint64_t addr = img->addr + img->layer_stride * view->vk.base_array_layer;
    tic[2] = 0x00001000 | G80_TIC_2_BORDER_SOURCE_COLOR | G80_TIC_2_NORMALIZED_COORDS;

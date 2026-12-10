@@ -951,6 +951,13 @@ tvk_CreateDevice(VkPhysicalDevice physicalDevice,
          goto fail_cache;
    }
 
+   result = tvk_meta_init(dev);
+   if (result != VK_SUCCESS) {
+      if (dev->queue.vk.base.device)
+         tvk_queue_finish(dev, &dev->queue);
+      goto fail_cache;
+   }
+
    *pDevice = tvk_device_to_handle(dev);
    return VK_SUCCESS;
 
@@ -976,6 +983,7 @@ tvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!dev)
       return;
 
+   tvk_meta_finish(dev);
    if (dev->queue.vk.base.device)
       tvk_queue_finish(dev, &dev->queue);
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);

@@ -8,8 +8,10 @@ cd "$(dirname "$0")"
 MAC=${MAC:?pon MAC=usuario@equipo (o créalo en local.env)}
 strip --strip-debug -o fuentes/salida/libvulkan_tesla.min.so fuentes/salida/libvulkan_tesla.so
 ssh "$MAC" 'mkdir -p ~/vk/tesla'
-scp -q fuentes/salida/libvulkan_tesla.min.so "$MAC":vk/tesla/libvulkan_tesla.so
-ssh "$MAC" 'cat > ~/vk/tesla/tesla_icd.json <<FIN
+# a un temporal y luego mv: los procesos que tienen cargada la anterior (el CTS) siguen con ella
+scp -q fuentes/salida/libvulkan_tesla.min.so "$MAC":vk/tesla/libvulkan_tesla.so.nueva
+ssh "$MAC" 'mv -f ~/vk/tesla/libvulkan_tesla.so.nueva ~/vk/tesla/libvulkan_tesla.so
+cat > ~/vk/tesla/tesla_icd.json.nuevo <<FIN
 {
     "ICD": {
         "api_version": "1.3.0",
@@ -18,4 +20,5 @@ ssh "$MAC" 'cat > ~/vk/tesla/tesla_icd.json <<FIN
     "file_format_version": "1.0.0"
 }
 FIN
+mv -f ~/vk/tesla/tesla_icd.json.nuevo ~/vk/tesla/tesla_icd.json
 ls -la ~/vk/tesla'

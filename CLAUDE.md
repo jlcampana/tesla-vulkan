@@ -353,3 +353,12 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
     `colocado`.
   - deviceUUID como nv_device_uuid (chipset, fabricante, dispositivo, PCI) y VK_EXT_pci_bus_info: Wine empareja la
     GPU de Vulkan con la de EGL (nouveau GL) por UUID.
+- **BlitImage con vk_meta** (`tvk_meta.c`): el motor 2D fallaba en 91 de 675 casos del CTS de blit de color (16 bits,
+  snorm, RG, 565, emulados, enteros; DATA_ERROR) y no separaba los aspectos de D24S8; vk_meta (dynamic rendering, push
+  descriptors, `use_rect_list_pipeline`: su VS + GS para la capa y la topología META_RECT_LIST = 11 cae en TRIANGLES
+  en `tvk_prim`) los pasa todos. Sus buffers (`cmd_bind_map_buffer`) van a la memoria de subida con una
+  tvk_device_memory de mentira (`cmd->meta_mems`). Antes y después se guarda/repone el estado gráfico (cmd->gfx, el
+  estado dinámico, vi/sl y el push set 0, que se aparta); todo se reemite en cada draw. Sin stencil export: el
+  estarcido va por pasadas de discard. Vista de solo estarcido de D24S8 → `tvk_tic_estarcido` (G24R8 UINT, fuente R;
+  antes leía la profundidad). BLIT_SRC/DST en todo lo muestreable/dibujable en mosaico. Resolución sigue con el 2D.
+  desplegar.sh copia a un temporal y hace mv (no pisa la .so que tiene cargada un CTS en marcha).

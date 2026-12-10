@@ -46,12 +46,6 @@ eng2d_format(const struct tvk_format *f, bool same)
    }
 }
 
-bool
-tvk_format_eng2d(const struct tvk_format *f)
-{
-   return eng2d_format(f, false) != 0;
-}
-
 /* Superficie de origen (0) o destino (1) del motor 2D: un nivel y una capa */
 static void
 eng2d_surface(struct tvk_cmd_buffer *cmd, bool dst, struct tvk_image *img, uint32_t level,
@@ -89,87 +83,13 @@ eng2d_surface(struct tvk_cmd_buffer *cmd, bool dst, struct tvk_image *img, uint3
    }
 }
 
+/* BlitImage con shaders (vk_meta): el motor 2D fallaba en muchos formatos y conversiones (16 bits, snorm, RG, 565,
+ * emulados, enteros…: 91 de 675 casos del CTS y DATA_ERROR) y no separa los aspectos de D24S8; vk_meta pasa todos */
 VKAPI_ATTR void VKAPI_CALL
 tvk_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(tvk_image, src, pInfo->srcImage);
-   VK_FROM_HANDLE(tvk_image, dst, pInfo->dstImage);
-
-   const bool same = src->fmt == dst->fmt;
-   const uint32_t sfmt = eng2d_format(src->fmt, same), dfmt = eng2d_format(dst->fmt, same);
-   if (!sfmt || !dfmt) {
-      fprintf(stderr, "tesla: BlitImage de %d a %d sin hacer (el motor 2D no convierte esos formatos)\n",
-              src->vk.format, dst->vk.format);
-      return;
-   }
-
-   /* lo anterior (dibujos, copias) tiene que haber terminado */
-   tvk_cmd_serialize(cmd);
-
-   uint32_t mode = pInfo->filter == VK_FILTER_LINEAR ? NV50_2D_BLIT_CONTROL_FILTER_BILINEAR
-                                                     : NV50_2D_BLIT_CONTROL_FILTER_POINT_SAMPLE;
-   mode |= NV50_2D_BLIT_CONTROL_ORIGIN_CENTER;
-   tvk_cmd_1(cmd, S2D, NV50_2D_BLIT_CONTROL, mode);
-
-   for (uint32_t r = 0; r < pInfo->regionCount; r++) {
-      const VkImageBlit2 *b = &pInfo->pRegions[r];
-      int32_t sx0 = b->srcOffsets[0].x, sx1 = b->srcOffsets[1].x;
-      int32_t sy0 = b->srcOffsets[0].y, sy1 = b->srcOffsets[1].y;
-      int32_t dx0 = b->dstOffsets[0].x, dx1 = b->dstOffsets[1].x;
-      int32_t dy0 = b->dstOffsets[0].y, dy1 = b->dstOffsets[1].y;
-      /* destino siempre creciente; si estaba al revés, se da la vuelta al origen */
-      if (dx0 > dx1) {
-         int32_t t = dx0; dx0 = dx1; dx1 = t;
-         t = sx0; sx0 = sx1; sx1 = t;
-      }
-      if (dy0 > dy1) {
-         int32_t t = dy0; dy0 = dy1; dy1 = t;
-         t = sy0; sy0 = sy1; sy1 = t;
-      }
-      const int32_t dw = dx1 - dx0, dh = dy1 - dy0, sw = sx1 - sx0, sh = sy1 - sy0;
-      if (dw == 0 || dh == 0 || sw == 0 || sh == 0)
-         continue;
-
-      const int64_t du_dx = ((int64_t)sw << 32) / dw;
-      const int64_t dv_dy = ((int64_t)sh << 32) / dh;
-      const int64_t srcx = (int64_t)(sx0 + (sw < 0 ? -1 : 0)) << 32;
-      const int64_t srcy = (int64_t)(sy0 + (sh < 0 ? -1 : 0)) << 32;
-
-      /* capas, o rebanadas z de una imagen 3D (sin escalar en z: la del origen que cae en el centro) */
-      const bool d3 = dst->vk.image_type == VK_IMAGE_TYPE_3D, s3 = src->vk.image_type == VK_IMAGE_TYPE_3D;
-      int32_t dz0 = b->dstOffsets[0].z, dz1 = b->dstOffsets[1].z;
-      int32_t sz0 = b->srcOffsets[0].z, sz1 = b->srcOffsets[1].z;
-      if (dz0 > dz1) {
-         int32_t t = dz0; dz0 = dz1; dz1 = t;
-         t = sz0; sz0 = sz1; sz1 = t;
-      }
-      const uint32_t layers = d3 ? (uint32_t)(dz1 - dz0)
-                                 : vk_image_subresource_layer_count(&dst->vk, &b->dstSubresource);
-      for (uint32_t l = 0; l < layers; l++) {
-         uint32_t dl = d3 ? dz0 + l : b->dstSubresource.baseArrayLayer + l;
-         uint32_t sl = s3 ? (uint32_t)floorf(sz0 + (l + 0.5f) * (sz1 - sz0) / layers)
-                          : b->srcSubresource.baseArrayLayer + l;
-         eng2d_surface(cmd, true, dst, b->dstSubresource.mipLevel, dl, dfmt);
-         eng2d_surface(cmd, false, src, b->srcSubresource.mipLevel, sl, sfmt);
-         uint32_t *p = tvk_cmd_mthd(cmd, S2D, NV50_2D_BLIT_DST_X, 4);
-         p[0] = dx0;
-         p[1] = dy0;
-         p[2] = dw;
-         p[3] = dh;
-         p = tvk_cmd_mthd(cmd, S2D, NV50_2D_BLIT_DU_DX_FRACT, 4);
-         p[0] = du_dx;
-         p[1] = du_dx >> 32;
-         p[2] = dv_dy;
-         p[3] = dv_dy >> 32;
-         p = tvk_cmd_mthd(cmd, S2D, NV50_2D_BLIT_SRC_X_FRACT, 4);   /* el último dispara */
-         p[0] = srcx;
-         p[1] = srcx >> 32;
-         p[2] = srcy;
-         p[3] = srcy >> 32;
-      }
-   }
-   tvk_cmd_serialize(cmd);
+   tvk_meta_blit(cmd, pInfo);
 }
 
 /* Resolución con el motor 2D (como nv50_blit_eng2d): las 2x2 muestras de cada píxel son un bloque de la

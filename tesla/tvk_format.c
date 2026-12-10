@@ -186,6 +186,9 @@ static const struct tvk_format tvk_formats[] = {
      TVK_FMT_ZS | TX },
 };
 
+/* Vista de solo estarcido de D24S8 (la palabra es Z24 << 8 | S8): el byte bajo como entero (S8X24_UINT de nv50) */
+const uint32_t tvk_tic_estarcido = C(G24R8, UINT, R, ZERO, ZERO, ONE_INT);
+
 const struct tvk_format *
 tvk_format(VkFormat format)
 {
@@ -292,11 +295,11 @@ tvk_format_features(const struct tvk_format *f, bool linear)
       feat |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
    if (((f->flags & (TVK_FMT_ZS | TVK_FMT_EMUL)) || f->blk) && linear)
       feat = 0;
-   /* BlitImage con el motor 2D: en mosaico, formatos que entiende (los de profundidad, copia en bruto) */
-   if (!linear && (f->flags & TVK_FMT_TEX) && !(f->flags & TVK_FMT_INT)) {
+   /* BlitImage (con shaders, vk_meta) en mosaico: origen si se puede muestrear, destino si se puede dibujar */
+   if (!linear && (f->flags & TVK_FMT_TEX)) {
       if (f->flags & TVK_FMT_ZS)
          feat |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
-      else if (tvk_format_eng2d(f))
+      else
          feat |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
                  ((f->flags & TVK_FMT_RT) ? VK_FORMAT_FEATURE_2_BLIT_DST_BIT : 0);
    }
