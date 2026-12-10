@@ -44,6 +44,8 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   el equipo de pruebas, calculo.c imprime la pila (addr2line con fuentes/salida/libvulkan_tesla.so). Falta: DispatchIndirect, scratch
   > 256 B/hilo, imágenes/texturas, caché de shaders.
 - Fase 4 (gráficos) funcionando (2026-12-09): **vkcube --wsi wayland bien en el Mac mini** (~83 fps con MAILBOX).
+  X11 (2026-12-10): `DISPLAY=:0 vkcube --wsi xcb|xlib` bien con Xwayland (xwayland-satellite de niri) en IMMEDIATE y
+  MAILBOX; con FIFO va a 1 fps porque la ventana queda fuera de la vista (Xwayland frena sus fotogramas), no el driver.
   Formatos en `tvk_format.c`; el tipo de almacenamiento (kind) va en el BO → un tipo de memoria Vulkan por kind
   (lineal + 5 en mosaico) y cada imagen pide el suyo. Imágenes en mosaico (`tvk_image.c`, TIC/TSC escritos por la BAR
   al crear vista/sampler), copias imagen↔buffer por M2MF (`tvk_cmd_image.c`), render passes del runtime, dibujado

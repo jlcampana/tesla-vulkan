@@ -11,7 +11,7 @@ parte de Mesa ni se va a proponer allí.
 
 ## Estado
 
-Vulkan 1.2 (anunciado; sin conformidad). Funciona `vkcube` (Wayland), unos 90 fotogramas por segundo en la 320M.
+Vulkan 1.2 (anunciado; sin conformidad). Funciona `vkcube` (Wayland, y X11 por xcb y xlib con Xwayland), unos 90 fotogramas por segundo en la 320M.
 
 - **Probado**: memoria (VRAM, GART, mapeable por la BAR, un tipo por cada «kind» de mosaico), buffers, copias y
   rellenos (M2MF), shaders de cálculo, imágenes 2D en mosaico, texturas y samplers (también separados e
@@ -28,7 +28,7 @@ Vulkan 1.2 (anunciado; sin conformidad). Funciona `vkcube` (Wayland), unos 90 fo
   calculados). Imágenes y texel buffers de almacenamiento en los shaders de cálculo (`imageLoad`, `imageStore`,
   atómicos en r32, `imageSize`; 2D, mip, arrays, 3D, formatos extendidos, también sin formato en el shader), texturas en los shaders de cálculo, lectura de SSBO en los shaders gráficos (como textura de buffer), índices calculados en arrays de UBO, SSBO, texturas e imágenes, y lectura de imágenes de almacenamiento en
   los gráficos (`pruebas/imagenes.c`). `robustBufferAccess` (`pruebas/robusto.c`). Multimuestreo 4x: render passes con resolución, `ResolveImage`, `sampler2DMS`, `gl_SampleID` y `gl_SamplePosition` (`sampleRateShading`), máscara de muestras, alpha to coverage, alpha to one (también con 1 muestra), profundidad con muestras (`pruebas/muestras.c`). Shaders de geometría: amplificación, líneas y puntos, gl_Layer, gl_PrimitiveID, adyacencia, invocaciones, gl_PointSize, varios viewports con gl_ViewportIndex, multiview, consultas de estadísticas del pipeline (`pruebas/geometria.c`; las invocaciones de cálculo en `pruebas/v11.c`). Vulkan 1.1: `vkCmdDispatchBase`, plantillas de descriptores, subgrupos de una invocación en cálculo; Vulkan 1.2 con SPIR-V 1.5, enteros de 64 bits (`shaderInt64`) y findMSB/findLSB/bitCount/bitfieldReverse (`pruebas/v11.c`). Extensiones sueltas: dynamic_rendering, depth_stencil_resolve (muestra 0), push_descriptor, vertex_attribute_divisor (también 0), sampler_mirror_clamp_to_edge (`pruebas/estado.c`), extended_dynamic_state 1 y 2 (también el logic op), imageless_framebuffer, create_renderpass2, timeline_semaphore (con espera antes de la señal), host_query_reset, index_type_uint8, conditional_rendering (draws, dispatch y ClearAttachments; `pruebas/v11.c` para el cálculo) y otras sin código propio (`pruebas/extensiones.c`). Copias de un solo aspecto (profundidad o estarcido) de D24S8, también entre imágenes; `ClearDepthStencilImage` por aspectos. VK_EXT_transform_feedback: varios buffers, contadores para reanudar, `DrawIndirectByteCount`, desde el VS o el GS, con o sin rasterizado, con consultas de primitivas escritas y necesarias; VK_EXT_primitives_generated_query (`pruebas/xfb.c`; sin varios flujos). `vkmark` completa todas las escenas (129 puntos, sin ventana).
-- **Escrito pero sin probar**: presentación en X11, importar memoria dma-buf.
+- **Escrito pero sin probar**: importar memoria dma-buf.
 - **Falta**: escrituras y atómicos en shaders gráficos (Tesla solo tiene memoria global en cálculo), multimuestreo de 2 y 8 muestras (sus posiciones no son las estándar de Vulkan).
   El envío a la gráfica es síncrono (se espera a que termine cada envío).
 
