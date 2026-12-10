@@ -425,3 +425,9 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   fallaba todos los simple.* por eso). Con un buffer (intercalado) el paso llega a 2048; con varios (separado) el
   hardware solo da 64 atributos por buffer (256 bytes): limitación conocida. transform_feedback: 2 fallos en ~250.
 - Repetición de los 374 fallos de la pasada amplia (2026-12-10): 254 Pass, 117 Fail, 2 Crash (antes 183/175/11).
+- interpolateAtSample/AtOffset: from_nir usa PIXLD e interpolación con desplazamiento (nv50 no los tiene: abortaba).
+  `tvk_lower_interp_at_instr`: valor + ddx·dx + ddy·dy (posición de muestra de AUX SAMPLE_OFFSET; sin ffma, nv50
+  no la tiene). Las entradas centroid/sample se leen de una copia sin centroid que comparte driver_location.
+  sample_interpolate_at_* y sample_interpolation_consistency: 18/18. Pendiente: min_sample_shading (12 fallos;
+  forzar per-sample en los fixups lo arregla pero rompe lo anterior: habría que restar la posición de la muestra
+  actual) y nonuniform_interpolant_indexing.

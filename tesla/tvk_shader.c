@@ -961,6 +961,61 @@ tvk_lower_final_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static nir_deref_instr *
+tvk_rehacer_deref(nir_builder *b, nir_deref_instr *d, nir_variable *var)
+{
+   if (d->deref_type == nir_deref_type_var)
+      return nir_build_deref_var(b, var);
+   nir_deref_instr *p = tvk_rehacer_deref(b, nir_deref_instr_parent(d), var);
+   if (d->deref_type == nir_deref_type_struct)
+      return nir_build_deref_struct(b, p, d->strct.index);
+   return nir_build_deref_array(b, p, d->arr.index.ssa);
+}
+
+/* interpolateAtSample/AtOffset: from_nir usa PIXLD e interpolación con desplazamiento, que nv50 no tiene (abortaba o
+ * daba basura). Valor en el centro + derivadas por el desplazamiento (la posición de la muestra está en AUX) */
+static bool
+tvk_lower_interp_at_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_interp_deref_at_sample &&
+       intr->intrinsic != nir_intrinsic_interp_deref_at_offset)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *off;
+   if (intr->intrinsic == nir_intrinsic_interp_deref_at_offset) {
+      off = intr->src[1].ssa;
+   } else {
+      nir_def *pos = nir_load_ubo(b, 2, 32, nir_imm_int(b, 15),
+                                  nir_iadd_imm(b, nir_imul_imm(b, intr->src[1].ssa, 8), TVK_CB_AUX_SAMPLE_OFFSET),
+                                  .align_mul = 8, .align_offset = 0, .range_base = 0, .range = ~0);
+      off = nir_fadd_imm(b, pos, -0.5f);
+   }
+   /* centroid/sample no cuentan: se lee una copia de la variable sin ellos (from_nir la interpola en el centro
+    * con el modo explícito de su barycentric; tvk_compile_fs le da el mismo driver_location) */
+   nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+   nir_variable *var = nir_deref_instr_get_variable(d);
+   if (var && (var->data.centroid || var->data.sample)) {
+      struct hash_table *copias = data;
+      struct hash_entry *he = _mesa_hash_table_search(copias, var);
+      nir_variable *c;
+      if (he) {
+         c = he->data;
+      } else {
+         c = nir_variable_clone(var, b->shader);
+         c->data.centroid = c->data.sample = false;
+         nir_shader_add_variable(b->shader, c);
+         _mesa_hash_table_insert(copias, var, c);
+      }
+      d = tvk_rehacer_deref(b, d, c);
+   }
+   nir_def *v = nir_load_deref(b, d);
+   /* sin ffma: nv50 no la tiene (from_nir aborta) */
+   nir_def *r = nir_fadd(b, v, nir_fadd(b, nir_fmul(b, nir_ddx(b, v), nir_channel(b, off, 0)),
+                                        nir_fmul(b, nir_ddy(b, v), nir_channel(b, off, 1))));
+   nir_def_replace(&intr->def, r);
+   return true;
+}
+
 /* nv50 solo sabe leer el grupo y el hilo local: el ID global se calcula */
 static bool
 tvk_lower_global_id_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -1375,6 +1430,9 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
          NIR_PASS(_, nir, nir_lower_halt_to_return);
          NIR_PASS(_, nir, nir_lower_returns);
       }
+      struct hash_table *copias = _mesa_pointer_hash_table_create(NULL);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_interp_at_instr, nir_metadata_control_flow, copias);
+      _mesa_hash_table_destroy(copias, NULL);
       NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir), nir_var_shader_out);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_lower_var_copies);
@@ -1470,7 +1528,28 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
       }
       nir->num_inputs = n;
    } else if (nir->info.stage != MESA_SHADER_COMPUTE) {
+      /* las copias sin centroid de interpolateAt* (misma location que otra entrada) comparten su ranura */
+      nir_variable *copias[32];
+      unsigned nc = 0;
+      nir_foreach_shader_in_variable_safe(var, nir) {
+         nir_foreach_shader_in_variable(o, nir) {
+            if (o == var)
+               break;
+            if (o->data.location == var->data.location && o->data.location_frac == var->data.location_frac &&
+                nc < ARRAY_SIZE(copias)) {
+               exec_node_remove(&var->node);
+               copias[nc++] = var;
+               break;
+            }
+         }
+      }
       nir_assign_io_var_locations(nir, nir_var_shader_in);
+      for (unsigned i = 0; i < nc; i++) {
+         nir_foreach_shader_in_variable(o, nir)
+            if (o->data.location == copias[i]->data.location && o->data.location_frac == copias[i]->data.location_frac)
+               copias[i]->data.driver_location = o->data.driver_location;
+         nir_shader_add_variable(nir, copias[i]);
+      }
    }
    if (nir->info.stage != MESA_SHADER_COMPUTE)
       nir_assign_io_var_locations(nir, nir_var_shader_out);
@@ -1977,7 +2056,8 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    if (result == VK_SUCCESS)
       result = tvk_alloc_code(dev, sh);
    if (result == VK_SUCCESS) {
-      /* saltos absolutos: se recolocan a la posición final; interpolación sin cambios */
+      /* saltos absolutos: se recolocan a la posición final; interpolación sin cambios (forzarla por muestra con
+       * minSampleShading arregla min_sample_shading pero rompe la emulación de interpolateAtSample: pendiente) */
       if (po.bin.relocData)
          nv50_ir_relocate_code(po.bin.relocData, sh->code, sh->code_base, 0, 0);
       if (po.bin.fixupData)
