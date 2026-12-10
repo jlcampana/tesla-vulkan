@@ -86,9 +86,23 @@ static bool
 tvk_lower_gs_invocations(nir_shader *nir)
 {
    const unsigned n = nir->info.gs.invocations;
-   if (n <= 1)
-      return false;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (n <= 1) {
+      /* una sola invocación: gl_InvocationID = 0 (el codegen no tiene registro para leerlo) */
+      bool progress = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_load_invocation_id)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_def_replace(&intr->def, nir_imm_zero(&b, 1, intr->def.bit_size));
+            progress = true;
+         }
+      }
+      return nir_progress(progress, impl, nir_metadata_control_flow);
+   }
    nir_variable *iv = nir_local_variable_create(impl, glsl_uint_type(), "invocacion");
 
    /* gl_InvocationID → la variable del bucle */

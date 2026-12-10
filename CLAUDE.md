@@ -418,3 +418,6 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - Pendiente (raro en la práctica): imágenes de almacenamiento con capas en niveles > 0 y cubos con capa base
   (shader_access storage_image *_base_mip / cube*_base_slice, 78 casos); descriptorset_random con 12 UBO + bloques
   inline en 3-4 conjuntos (faltan ranuras: c0 son las constantes de empuje).
+- GS con una sola invocación que lee gl_InvocationID: = 0 (el codegen no tiene sreg y abortaba). geometry.instanced
+  pasan. Pendiente: invocaciones emuladas en bucle cuyo total pasa de 1024 componentes de salida
+  (output_vary_by_*_instancing); haría falta repetir el draw por invocación.
