@@ -362,3 +362,6 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
   estarcido va por pasadas de discard. Vista de solo estarcido de D24S8 → `tvk_tic_estarcido` (G24R8 UINT, fuente R;
   antes leía la profundidad). BLIT_SRC/DST en todo lo muestreable/dibujable en mosaico. Resolución sigue con el 2D.
   desplegar.sh copia a un temporal y hace mv (no pisa la .so que tiene cargada un CTS en marcha).
+- ClearColorImage: el color se empaqueta con la CPU (`util_format_pack_rgba`: sRGB, 565, 4444, e5b9g9r9… exactos) y se
+  borra con un RT entero del mismo tamaño (R8/R16/R32/RG32/RGBA32_UINT), que escribe los bits tal cual; vale también
+  para formatos que no son render target. CTS image_clearing clear_color_image: 723 bien (antes 24 mal).

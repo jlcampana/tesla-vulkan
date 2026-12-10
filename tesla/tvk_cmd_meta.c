@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "util/format/u_format.h"
+#include "vk_format.h"
+
 #include "nv50/g80_defs.xml.h"
 #include "nv50/nv50_2d.xml.h"
 #include "nv50/nv50_3d.xml.h"
@@ -165,7 +168,7 @@ tvk_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *p
 /* Deja el nivel y capa de la imagen como único destino (RT0 o zeta) y la borra entera */
 static void
 clear_level(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, uint32_t layer,
-            bool zs, uint32_t mode)
+            bool zs, uint32_t mode, uint32_t rt)
 {
    const uint32_t w = level_size(img->vk.extent.width, level);
    const uint32_t h = level_size(img->vk.extent.height, level);
@@ -194,7 +197,7 @@ clear_level(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, u
       p = tvk_cmd_mthd(cmd, S3D, NV50_3D_RT_ADDRESS_HIGH(0), 5);
       p[0] = addr >> 32;
       p[1] = addr;
-      p[2] = img->fmt->rt;
+      p[2] = rt;
       if (img->linear) {
          p[3] = 0;
          p[4] = 0;
@@ -225,7 +228,7 @@ clear_level(struct tvk_cmd_buffer *cmd, struct tvk_image *img, uint32_t level, u
 
 static void
 clear_image(struct tvk_cmd_buffer *cmd, struct tvk_image *img, const VkImageSubresourceRange *range,
-            bool zs, uint32_t mode)
+            bool zs, uint32_t mode, uint32_t rt)
 {
    const uint32_t levels = vk_image_subresource_level_count(&img->vk, range);
    const uint32_t layers = vk_image_subresource_layer_count(&img->vk, range);
@@ -236,7 +239,7 @@ clear_image(struct tvk_cmd_buffer *cmd, struct tvk_image *img, const VkImageSubr
       /* 3D: todas las rebanadas del nivel */
       const uint32_t n = is_3d ? u_minify(img->vk.extent.depth, level) : layers;
       for (uint32_t ly = 0; ly < n; ly++)
-         clear_level(cmd, img, level, (is_3d ? 0 : range->baseArrayLayer) + ly, zs, mode);
+         clear_level(cmd, img, level, (is_3d ? 0 : range->baseArrayLayer) + ly, zs, mode, rt);
    }
    tvk_cond_pausa(cmd, false);
 }
@@ -249,15 +252,34 @@ tvk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image, VkImageLayo
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tvk_image, img, image);
 
-   if (!(img->fmt->flags & TVK_FMT_RT)) {
-      fprintf(stderr, "tesla: ClearColorImage de un formato sin render target (%d)\n", img->vk.format);
+   /* el color se empaqueta con la CPU (util_format: sRGB, 565, 4444, e5b9g9r9, 10/11 bits… exactos) y se borra con
+    * un formato entero del mismo tamaño, que escribe los bits tal cual: vale también para los que no son render
+    * target. Comprimidos y emulados no se pueden borrar (no tienen COLOR_ATTACHMENT ni TRANSFER_DST de borrado) */
+   uint32_t rt;
+   switch (img->fmt->blk || (img->fmt->flags & TVK_FMT_EMUL) ? 0 : img->fmt->bpp) {
+   case 1:  rt = G80_SURFACE_FORMAT_R8_UINT; break;
+   case 2:  rt = G80_SURFACE_FORMAT_R16_UINT; break;
+   case 4:  rt = G80_SURFACE_FORMAT_R32_UINT; break;
+   case 8:  rt = G80_SURFACE_FORMAT_RG32_UINT; break;
+   case 16: rt = G80_SURFACE_FORMAT_RGBA32_UINT; break;
+   default:
+      fprintf(stderr, "tesla: ClearColorImage de un formato que no se puede borrar (%d)\n", img->vk.format);
       return;
    }
+   uint32_t bits[4] = { 0 };
+   util_format_pack_rgba(vk_format_to_pipe_format(img->vk.format), bits, pColor->uint32, 1);
+
    tvk_cmd_serialize(cmd);
    uint32_t *p = tvk_cmd_mthd(cmd, S3D, NV50_3D_CLEAR_COLOR(0), 4);
-   memcpy(p, pColor->float32, 16);
+   if (img->fmt->bpp <= 4) {
+      const uint32_t v = img->fmt->bpp == 1 ? (bits[0] & 0xff) : img->fmt->bpp == 2 ? (bits[0] & 0xffff) : bits[0];
+      p[0] = v;
+      p[1] = p[2] = p[3] = 0;
+   } else {
+      memcpy(p, bits, 16);
+   }
    for (uint32_t r = 0; r < rangeCount; r++)
-      clear_image(cmd, img, &pRanges[r], false, 0x3c);
+      clear_image(cmd, img, &pRanges[r], false, 0x3c, rt);
    tvk_cmd_serialize(cmd);
 }
 
@@ -279,7 +301,7 @@ tvk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, VkIm
       if ((pRanges[r].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) && (img->fmt->flags & TVK_FMT_STENCIL))
          mode |= NV50_3D_CLEAR_BUFFERS_S;
       if (mode)
-         clear_image(cmd, img, &pRanges[r], true, mode);
+         clear_image(cmd, img, &pRanges[r], true, mode, img->fmt->rt);
    }
    tvk_cmd_serialize(cmd);
 }
