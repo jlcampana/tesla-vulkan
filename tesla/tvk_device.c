@@ -1111,6 +1111,8 @@ tvk_AllocateMemory(VkDevice device,
          return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "dirección de buffer por encima de 2 GiB");
       }
       mem->bda = true;
+      if (getenv("TVK_DEBUG_BDA"))
+         fprintf(stderr, "tesla: bda 0x%" PRIx64 " +0x%" PRIx64 " dominio %u tipo %u\n", mem->bo.offset, size, domain, pAllocateInfo->memoryTypeIndex);
       simple_mtx_lock(&dev->bda_lock);
       list_addtail(&mem->bda_link, &dev->bda);
       dev->bda_count++;

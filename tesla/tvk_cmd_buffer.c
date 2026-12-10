@@ -478,6 +478,11 @@ tvk_flush_compute(struct tvk_cmd_buffer *cmd)
          p[2] = 0;
          p[3] = 0xffffffff;
          p[4] = NV50_COMPUTE_GLOBAL_MODE_LINEAR;
+         /* tamaño para las comprobaciones de límites del compilador: todo (si no, queda el de otra ranura) */
+         p = tvk_cmd_mthd(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_ADDR, 1);
+         p[0] = (TVK_CB_AUX_BUF_INFO(i) << (8 - 2)) | TVK_CB_AUX;
+         p = tvk_cmd_mthd_ni(cmd, TVK_SUBC_CP, NV50_COMPUTE_CB_DATA(0), 1);
+         p[0] = 0xffffffff;
          continue;
       }
       uint64_t addr = 0;

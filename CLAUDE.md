@@ -394,3 +394,9 @@ En el equipo de pruebas el usuario va en el grupo `render` (la gráfica sin sesi
 - Resolución multimuestra de color con vk_meta (`tvk_meta_resolve`, una región por capa); el motor 2D promediaba
   mal snorm y otros formatos. Profundidad/estarcido siguen con el 2D (muestra 0). Los 59 casos de resolve pasan.
 - bind_point graphics_compute: escriben en SSBO desde gráficos (Tesla no puede); sin arreglo.
+- Memoria global (direcciones de buffer): alguna pasada del nivel 1 del codegen nv50 estropea los accesos a g[]
+  (escrituras perdidas, datos en el registro de dirección → fallos de página, a veces VK_ERROR_UNKNOWN al compilar).
+  Los shaders con memoria global se compilan con optLevel 0 (`TVK_GOPT=1` para volver al 3, `TVK_OPT=n` fuerza
+  cualquiera). La ranura global escribe tamaño 0xffffffff en AUX. ssbo.phys: todos pasan. Los BDA de fragmentos
+  usan imageStore desde fragmentos (Tesla no puede). `TVK_DEBUG_BDA=1` imprime dirección/dominio de cada memoria BDA.
+- Ojo al probar con variables: `VAR=$e` con e vacío deja VAR definida (getenv no es NULL).

@@ -1804,7 +1804,8 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    }
 
    struct tvk_slot_map map;
-   tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts, tvk_usa_global(nir));
+   const bool global = tvk_usa_global(nir);
+   tvk_build_slots(sh, &map, info->set_layout_count, info->set_layouts, global);
    map.sh = sh;
    /* con nullDescriptor se acota siempre: un descriptor nulo tiene tamaño 0 y su ranura no lleva a ninguna memoria */
    const bool nulos = dev->vk.enabled_features.nullDescriptor;
@@ -1831,7 +1832,9 @@ tvk_compile_shader(struct tvk_device *dev, struct vk_shader_compile_info *info,
    pi.target = pdev->chipset;
    pi.bin.nir = nir;
    pi.bin.smemSize = stage == MESA_SHADER_COMPUTE ? nir->info.shared_size + TVK_SHARED_BASE : 0;
-   pi.optLevel = 3;
+   /* con memoria global (direcciones de buffer) alguna pasada del nivel 1 del codegen estropea los accesos (datos en
+    * el registro de dirección, escrituras perdidas): sin optimizar van bien. TVK_OPT: para depurar el codegen */
+   pi.optLevel = getenv("TVK_OPT") ? atoi(getenv("TVK_OPT")) : global && !getenv("TVK_GOPT") ? 0 : 3;
    pi.dbgFlags = (getenv("TVK_DEBUG_SHADER") ? NV50_IR_DEBUG_BASIC : 0);
    pi.io.auxCBSlot = 15;
    pi.io.bufInfoBase = TVK_CB_AUX_BUF_INFO(0);
