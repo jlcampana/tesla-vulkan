@@ -211,6 +211,21 @@ tvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *p
 {
    VK_FROM_HANDLE(tvk_cmd_buffer, cmd, commandBuffer);
    tvk_cmd_serialize(cmd);
+   /* TIC/TSC invalidan descriptores, no el contenido de las texturas.
+    * Como nv50_memory_barrier, invalidar los datos después de SERIALIZE. */
+   VkAccessFlags2 dst = 0;
+   for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++)
+      dst |= pDependencyInfo->pMemoryBarriers[i].dstAccessMask;
+   for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++)
+      dst |= pDependencyInfo->pBufferMemoryBarriers[i].dstAccessMask;
+   for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++)
+      dst |= pDependencyInfo->pImageMemoryBarriers[i].dstAccessMask;
+   if (dst & (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
+              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+              VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)) {
+      tvk_cmd_1(cmd, TVK_SUBC_3D, NV50_3D_TEX_CACHE_CTL, 0x20);
+      tvk_cmd_1(cmd, TVK_SUBC_CP, NV50_COMPUTE_TEX_CACHE_CTL, 0x20);
+   }
 }
 
 /* ---- Copias con M2MF ---- */
