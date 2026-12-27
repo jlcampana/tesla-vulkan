@@ -1,0 +1,15 @@
+#version 450
+// SPDX-License-Identifier: MIT
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2DArray src;
+layout(set = 0, binding = 2, std430) writeonly buffer Result { uint pixels[]; };
+layout(push_constant) uniform Params { uint w, h, level, base, first; } pc;
+void main()
+{
+   uvec3 p = gl_GlobalInvocationID;
+   if (p.x >= pc.w || p.y >= pc.h)
+      return;
+   vec2 uv = (vec2(p.xy) + 0.5) / vec2(pc.w, pc.h);
+   vec4 color = textureLod(src, vec3(uv, float(p.z + pc.first)), float(pc.level));
+   pixels[pc.base + (p.z * pc.h + p.y) * pc.w + p.x] = packUnorm4x8(color);
+}
