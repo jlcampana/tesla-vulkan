@@ -73,9 +73,11 @@ tvk_image_layout(struct tvk_image *img)
    if (img->vk.array_layers > 1) {
       uint32_t tm = img->level[0].tile_mode;
       img->layer_stride = align64(total, TVK_TILE_W(tm) * TVK_TILE_H(tm) * TVK_TILE_D(tm));
-      /* almacenamiento: el shader llega a la capa k sumando k·layer_stride/pitch filas al y del nivel 0,
-       * así que el paso entre capas tiene que ser un número entero de filas de bloques */
-      if (img->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+      /* La TIC calcula el paso entre capas 2D a partir de los mipmaps.
+       * Redondearlo al ancho de fila rompe el muestreo de STORAGE|SAMPLED
+       * (p.ej. RGBA8 64x64 con 7 niveles: 24576 bytes, no 32768).
+       * Para 2D, tvk_storage_info y tvk_array_coords corrigen el resto. */
+      if (img->vk.image_type == VK_IMAGE_TYPE_1D && (img->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
          uint64_t fila = (uint64_t)img->level[0].pitch * TVK_TILE_H(tm);
          img->layer_stride = DIV_ROUND_UP(img->layer_stride, fila) * fila;
       }
@@ -745,7 +747,8 @@ tvk_storage_info(const struct tvk_descriptor *d, uint32_t g[5], uint32_t info[12
    const uint32_t w = u_minify(img->vk.extent.width, level);
    const uint32_t h = u_minify(img->vk.extent.height, level);
    const uint32_t th = img->linear ? 1 : TVK_TILE_H(lvl->tile_mode);
-   uint32_t depth, rows_layer;
+   uint32_t pitch = lvl->pitch;
+   uint32_t depth, rows_layer, extra_rows = 0;
 
    if (is_3d) {
       /* rebanadas seguidas (mosaico sin profundidad): como un array de rebanadas de un bloque de alto */
@@ -753,13 +756,36 @@ tvk_storage_info(const struct tvk_descriptor *d, uint32_t g[5], uint32_t info[12
       rows_layer = align(h, th);
    } else {
       depth = view->vk.layer_count;
-      rows_layer = img->layer_stride / lvl->pitch;
-      if (depth > 1 && (img->layer_stride % ((uint64_t)lvl->pitch * th)))
-         mesa_logw_once("tesla: imagen de almacenamiento con capas en un nivel > 0: el paso entre capas "
-                        "no es un número entero de filas de bloques");
+      /* NV50 suma z * STRIDE_Y con aritmética de 16 bits. En los mipmaps
+       * pequeños de un array profundo, conservar el pitch de la TIC puede
+       * desbordar Y (64x64 RGBA8, mip 2: 171 * 384 = 65664).
+       * Si cada capa sólo ocupa una fila de mosaicos, se puede ensanchar
+       * esa fila hasta el paso EXACTO de la capa sin cambiar ni un texel.
+       * Sólo cambia la vista GLOBAL de cálculo, no el layout ni la TIC.
+       * La coordenada X es en bytes y también tiene 16 bits. */
+      if (depth > 1 && !img->linear && img->vk.image_type == VK_IMAGE_TYPE_2D &&
+          !img->ms_x && !img->ms_y && h <= th &&
+          img->layer_stride % (64u * th) == 0 &&
+          img->layer_stride / th >= pitch && img->layer_stride / th <= 0x10000 &&
+          (uint64_t)depth * th <= 0x10000)
+         pitch = img->layer_stride / th;
+      rows_layer = img->layer_stride / pitch;
+      const uint64_t row = (uint64_t)pitch * th;
+      const uint64_t rem = img->layer_stride % row;
+      if (depth > 1 && rem && img->vk.image_type == VK_IMAGE_TYPE_2D) {
+         /* En imágenes 2D en array (también cubos) se pueden usar las
+          * palabras de mosaico Z del codegen 3D para el paso horizontal.
+          * Un resto es un número entero de bloques de 64 x th bytes. */
+         const uint32_t bpp = vk_format_get_blocksize(view->vk.view_format);
+         assert(rem % (64u * th) == 0);
+         info[10] = pitch / bpp;
+         info[11] = rem / (th * bpp);
+         rows_layer = (img->layer_stride / row) * th;
+         extra_rows = DIV_ROUND_UP(rem * (depth - 1), row) * th;
+      }
    }
    const uint64_t addr = tvk_image_addr(img, level, is_3d ? 0 : view->vk.base_array_layer);
-   const uint32_t rows = MIN2((uint64_t)rows_layer * (depth - 1) + align(h, th), 0x10000);
+   const uint32_t rows = MIN2((uint64_t)rows_layer * (depth - 1) + extra_rows + align(h, th), 0x10000);
 
    g[0] = addr >> 32;
    g[1] = addr;
@@ -768,8 +794,8 @@ tvk_storage_info(const struct tvk_descriptor *d, uint32_t g[5], uint32_t info[12
       g[3] = align(lvl->pitch * h, 0x100) - 1;
       g[4] = NV50_COMPUTE_GLOBAL_MODE_LINEAR;
    } else {
-      g[2] = lvl->pitch * th;
-      g[3] = ((rows - 1) << 16) | (lvl->pitch - 1);
+      g[2] = pitch * th;
+      g[3] = ((rows - 1) << 16) | (pitch - 1);
       g[4] = (lvl->tile_mode & 0xff) << 4;
    }
 
@@ -782,6 +808,4 @@ tvk_storage_info(const struct tvk_descriptor *d, uint32_t g[5], uint32_t info[12
    info[TVK_SU_INFO_FORMAT / 4] = vk_format_to_pipe_format(view->vk.view_format);
    info[8] = 6;
    info[9] = img->linear ? 0 : ((lvl->tile_mode >> 4) & 0xf) + 2;
-   info[10] = 0;
-   info[11] = 0;
 }

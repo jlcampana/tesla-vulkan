@@ -875,6 +875,41 @@ struct tvk_img_dyn {
    struct tvk_deref_unit u;
 };
 
+/* La capa de una superficie de cálculo empieza en la fila de bloques
+ * z * STRIDE_Y más un posible desplazamiento horizontal. La parte entera
+ * ya la añade nv50_ir. Sumar sólo el resto y el acarreo a la fila siguiente.
+ * Las comprobaciones de robustez se han hecho con la coordenada original. */
+static nir_def *
+tvk_array_coords(nir_builder *b, nir_intrinsic_instr *intr, unsigned g)
+{
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   if (!(dim == GLSL_SAMPLER_DIM_CUBE ||
+         (dim == GLSL_SAMPLER_DIM_2D && nir_intrinsic_image_array(intr))) ||
+       intr->intrinsic == nir_intrinsic_image_deref_size ||
+       intr->intrinsic == nir_intrinsic_image_deref_samples)
+      return NULL;
+
+   nir_def *pos = intr->src[1].ssa;
+   nir_def *info = nir_load_ubo(b, 3, 32, nir_imm_int(b, 15),
+                                nir_imm_int(b, TVK_CB_AUX_BUF_INFO(g) + 9 * 4),
+                                .align_mul = 4, .align_offset = 0, .range_base = 0, .range = ~0);
+   nir_def *shift = nir_channel(b, info, 0);
+   nir_def *pitch = nir_channel(b, info, 1);
+   nir_def *step = nir_channel(b, info, 2);
+   nir_push_if(b, nir_ine_imm(b, step, 0));
+   nir_def *z = nir_channel(b, pos, 2);
+   nir_def *x = nir_iadd(b, nir_channel(b, pos, 0), nir_imul(b, z, step));
+   nir_def *carry = nir_udiv(b, x, pitch);
+   nir_def *xy = nir_vec2(b, nir_isub(b, x, nir_imul(b, carry, pitch)),
+                          nir_iadd(b, nir_channel(b, pos, 1), nir_ishl(b, carry, shift)));
+   nir_push_else(b, NULL);
+   nir_def *original = nir_trim_vector(b, pos, 2);
+   nir_pop_if(b, NULL);
+   nir_def *out = nir_if_phi(b, xy, original);
+   return nir_vec4(b, nir_channel(b, out, 0), nir_channel(b, out, 1),
+                   nir_channel(b, pos, 2), nir_channel(b, pos, 3));
+}
+
 /* El acceso al elemento i del array (unit + i): en cálculo, una copia con el índice de la imagen */
 static nir_def *
 tvk_image_emite(nir_builder *b, unsigned i, void *data)
@@ -886,8 +921,11 @@ tvk_image_emite(nir_builder *b, unsigned i, void *data)
    if (d->sh->ssbo_count + unit >= TVK_MAX_SSBOS)
       mesa_logw("tesla: demasiados SSBO e imágenes de almacenamiento (%u + %u)", d->sh->ssbo_count, unit + 1);
    nir_def *idx = nir_imm_int(b, unit);   /* antes de la copia, que lo usa */
+   nir_def *coords = tvk_array_coords(b, d->intr, d->sh->ssbo_count + unit);
    nir_intrinsic_instr *c = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &d->intr->instr));
    nir_builder_instr_insert(b, &c->instr);
+   if (coords)
+      nir_src_rewrite(&c->src[1], coords);
    nir_rewrite_image_intrinsic(c, idx, false);
    return tvk_lower_image_sin_formato(b, c, d->sh->ssbo_count + unit);
 }
@@ -1510,7 +1548,7 @@ tvk_lower_nir(nir_shader *nir, const struct tvk_slot_map *map, bool robust_ssbo,
    NIR_PASS(_, nir, nir_shader_instructions_pass, tvk_lower_gather_cmp_instr,
             nir_metadata_control_flow, map->sh);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, tvk_lower_image_instr,
-            nir_metadata_control_flow, (void *)map);
+            nir_metadata_none, (void *)map);
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
